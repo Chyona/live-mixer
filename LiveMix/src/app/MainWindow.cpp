@@ -1304,7 +1304,11 @@ void MainWindow::wireSignals()
     connect(m_material, &MaterialPage::toastRequested, this, &MainWindow::showToast);
 
     connect(m_recording.get(), &RecordingService::sourceAdded, this,
-            [this](qint64 sourceId) {
+            [this](qint64 sourceId, qint64 pendingId) {
+                // 素材已落库：移除开始阶段的占位卡片，换成真实卡片。
+                if (pendingId >= 0 && m_material) {
+                    m_material->removePendingSource(pendingId);
+                }
                 refreshMaterialLibrary();
                 // 素材真正开始录制/下载后定位到对应卡片；用户已切走时不再打扰。
                 if (m_stack && m_material
@@ -1325,7 +1329,11 @@ void MainWindow::wireSignals()
                 m_material->updateDownloadStatus(sourceId, text);
             });
     connect(m_recording.get(), &RecordingService::recordingFinished, this,
-            [this](qint64, bool success, const QString &message) {
+            [this](qint64, qint64 pendingId, bool success, const QString &message) {
+                // 连接/解析失败时清掉对应的占位卡片。
+                if (pendingId >= 0 && m_material) {
+                    m_material->removePendingSource(pendingId);
+                }
                 refreshMaterialLibrary();
                 QString toastText = message;
                 if (toastText.isEmpty()) {
@@ -1486,7 +1494,8 @@ void MainWindow::navigateTo(const QString &pageId)
         refreshTasks();
     } else if (pageId == QLatin1String("material")) {
         // 草稿数量会随成片任务变化，进入视频库时重新读取以更新卡片入口。
-        refreshMaterialLibrary();
+        // 页面已先滚到顶部，这里不恢复旧位置。
+        refreshMaterialLibrary(false);
     }
 
     static const QSet<QString> primaryPages = {
@@ -1722,10 +1731,14 @@ bool MainWindow::startOnlineRecording(const QString &uri, const QString &title)
         return false;
     }
     // 确定后切回视频库并定位到新素材，方便用户查看录制状态。
-    // HTTP 链接要等探测/解析完成才创建素材，届时由 sourceAdded 完成定位。
     navigateTo(QStringLiteral("material"));
     if (result.sourceId >= 0) {
         m_material->revealSource(result.sourceId);
+    } else if (result.pendingId >= 0) {
+        // 链接探测/直播间解析要等后台完成才落库；先显示占位卡片给出即时反馈，
+        // sourceAdded / recordingFinished 再替换或移除它。
+        m_material->addPendingSource(
+            result.pendingId, RecordingService::deriveTitle(uri, title));
     }
     showToast(QStringLiteral("已开始获取视频，完成后保存到本地。"));
     return true;
@@ -1768,7 +1781,7 @@ bool MainWindow::importLocalVideo(const QString &filePath, const QString &note)
     return true;
 }
 
-void MainWindow::refreshMaterialLibrary()
+void MainWindow::refreshMaterialLibrary(bool preserveScroll)
 {
     if (!m_material || !m_repository || !m_repository->isOpen()) {
         return;
@@ -1778,7 +1791,7 @@ void MainWindow::refreshMaterialLibrary()
     if (!error.isEmpty()) {
         showToast(error);
     }
-    m_material->setSources(sources);
+    m_material->setSources(sources, preserveScroll);
     if (m_sideBar) {
         m_sideBar->setBadge(QStringLiteral("material"),
                             sources.isEmpty() ? QString()
