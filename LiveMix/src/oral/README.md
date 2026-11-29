@@ -69,7 +69,7 @@
    - `OralCoverClient` / `OralCoverPrompts`：两步生成封面。
      第一步用内置提示词 1 + 口播内容调用 `deepseek-flash` 生成提示词 2；
      第二步把口播首帧先上传到剪映小助手拿到公网 URL，再用提示词 2 + URL
-     调用 `doubao-seedream-5-0-flash` 图生图（网关当前会把 data URI 里的
+     调用 `gemini-3.1-flash-lite-image` 图生图（网关当前会把 data URI 里的
      base64 当 URL 解析并返回 invalid url）。
      提示词 2 与封面每次成片都重新生成，重新包装会得到不同的封面；
      图生图请求携带随机种子，避免相同提示词产出完全相同的图片。
@@ -97,13 +97,13 @@
 | `OralAudioAssetsClient.*` | 独立签名的 BGM / 音效素材服务 |
 | `OralSfxCatalog.*` | 内置音效目录 |
 | `OralCoverPrompts.*` | 内置封面提示词 1（视觉导演，不提供配置） |
-| `OralCoverClient.*` | 提示词 2 生成（deepseek-flash）+ 首帧图生图封面（doubao-seedream-5-0-flash） |
+| `OralCoverClient.*` | 提示词 2 生成（deepseek-flash）+ 首帧图生图封面（gemini-3.1-flash-lite-image） |
 | `OralCapCutClient.*` | capcut-mate 接口与草稿本地化 |
 | `OralEditPlanBuilder.*` | 字幕系统与镜头规划 |
 | `OralTrimPlan.*` | 剪口气：语气词 + 长静音的保留区间计算 |
 | `OralPipelineService.*` | 工作线程编排、缓存、进度与结果 |
 | `../media/AudioDenoiser.*` | 本地 STFT 频域降噪 DSP（供降噪阶段调用） |
-| `OralDraftDownloadTask.*` | 结果页「生成草稿」下载任务 |
+| `OralDraftDownloadTask.*` | 结果页「导出草稿到剪映」下载任务 |
 
 ## 与 UI 的映射
 

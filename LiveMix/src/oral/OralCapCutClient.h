@@ -149,7 +149,7 @@ public:
                          QString *error);
 
     // 下载完整草稿并本地化素材路径；先写隐藏暂存目录，成功后原子改名，
-    // 剪映无需重启即可收录。progress 回调用于结果页「生成草稿」按钮。
+    // 剪映无需重启即可收录。progress 回调用于结果页「导出草稿到剪映」按钮。
     bool downloadDraft(const QString &draftId, const QString &draftTitle,
                        const QString &targetRoot, QString *localPath,
                        QString *error, const DownloadProgress &progress = {});

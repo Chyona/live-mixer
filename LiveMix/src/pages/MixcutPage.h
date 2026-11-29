@@ -33,6 +33,10 @@ namespace Mixcut {
 class PipelineService;
 }
 
+namespace Oral {
+class DraftDownloadTask;
+}
+
 namespace Studio {
 class MixPosterWidget;
 class StageSummaryCard;
@@ -123,6 +127,14 @@ private:
     void destroyPipeline();
     void loadHistory();
     void saveHistory();
+    // 剪映草稿根目录：取「设置 → 存储与输出 → 剪映草稿目录」。
+    QString draftRootDir() const;
+    // 结果页按需导出剪映草稿（流水线自动下载失败后也可重试）。
+    void startDraftExport();
+    void onDraftProgress(int percent, const QString &detail);
+    void onDraftFinished(bool success, const QString &localPath,
+                         const QString &error);
+    void openDraftFolder();
     void openRecent(const StudioData::MixcutResult &result);
     void restartFromResult();
     void togglePlayback();
@@ -250,6 +262,13 @@ private:
     QAudioOutput *m_resultAudio = nullptr;
     QString m_resultFilePath;
     QString m_resultDraftPath;
+    // 结果页「导出草稿到剪映」下载任务。
+    QThread *m_draftThread = nullptr;
+    Oral::DraftDownloadTask *m_draftTask = nullptr;
+    Button *m_resultDraftButton = nullptr;
+    QLabel *m_resultDraftHint = nullptr;
+    int m_draftState = 0; // 0 idle / 1 running / 2 done
+    int m_draftProgress = 0;
     bool m_resultHasVideo = false;
     bool m_playing = false;
     int m_playProgress = 0;
