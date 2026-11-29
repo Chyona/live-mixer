@@ -1585,6 +1585,8 @@ void OralPage::rebuildHub()
                                       QFont::Normal, Theme::Text2, ratio));
     tipLayout->addWidget(ratio, 0, Qt::AlignVCenter);
     m_hubLayout->addWidget(tip);
+    // 剩余高度留在底部，避免记录少时列表被拉伸、卡片偏离所属分区。
+    m_hubLayout->addStretch(1);
 }
 
 QWidget *OralPage::buildHubHeader()
