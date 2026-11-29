@@ -2698,59 +2698,6 @@ QWidget *OralPage::buildSetupStepTwo()
         voiceLayout->addWidget(panel);
     }
 
-    if (m_project.denoise) {
-        voiceLayout->addSpacing(m_project.breathCut ? 6 : 8);
-        auto *panel = new QWidget(voiceCard);
-        panel->setObjectName(QStringLiteral("denoisePanel"));
-        panel->setStyleSheet(
-            QStringLiteral("#denoisePanel { background:%1; border:1px solid %2;"
-                           " border-radius:8px; }")
-                .arg(Theme::alpha(Theme::Surface2, 0.4).name(QColor::HexArgb),
-                     Theme::Border.name()));
-        auto *panelLayout = new QVBoxLayout(panel);
-        panelLayout->setContentsMargins(10, 8, 10, 8);
-        panelLayout->setSpacing(0);
-
-        auto *head = new QWidget(panel);
-        auto *headLayout = new QHBoxLayout(head);
-        headLayout->setContentsMargins(0, 0, 0, 0);
-        headLayout->setSpacing(6);
-        headLayout->addWidget(Studio::iconLabel(Icons::Glyph::Mic, 10,
-                                                Theme::Primary, head));
-        headLayout->addWidget(Ui::label(QStringLiteral("降噪强度"), 10,
-                                        QFont::Medium, Theme::Text1, head));
-        auto *levels = new Studio::SegmentedControl(head);
-        levels->setOptions({QStringLiteral("轻度"), QStringLiteral("标准"),
-                            QStringLiteral("强力")});
-        levels->setCompact(true);
-        levels->setFixedWidth(164);
-        levels->setCurrentIndex(
-            m_project.denoiseLevel == StudioData::OralDenoiseLevel::Light
-                ? 0
-                : (m_project.denoiseLevel == StudioData::OralDenoiseLevel::Strong
-                       ? 2
-                       : 1));
-        connect(levels, &Studio::SegmentedControl::currentChanged, this,
-                [this](int index) {
-                    m_project.denoiseLevel =
-                        index == 0 ? StudioData::OralDenoiseLevel::Light
-                        : (index == 2 ? StudioData::OralDenoiseLevel::Strong
-                                      : StudioData::OralDenoiseLevel::Standard);
-                    rebuildSetup();
-                });
-        headLayout->addWidget(levels);
-        headLayout->addStretch(1);
-        headLayout->addWidget(Studio::tagLabel(
-            QStringLiteral("仅人声轨"), Theme::Text3, Theme::Surface3, 8, head));
-        panelLayout->addWidget(head);
-        panelLayout->addSpacing(4);
-        auto *description = Ui::label(
-            StudioData::oralDenoiseLevelDescription(m_project.denoiseLevel), 9,
-            QFont::Normal, Theme::Text3, panel);
-        description->setWordWrap(true);
-        panelLayout->addWidget(description);
-        voiceLayout->addWidget(panel);
-    }
     voiceCard->bodyLayout()->addLayout(voiceLayout);
     rightLayout->addWidget(voiceCard);
 

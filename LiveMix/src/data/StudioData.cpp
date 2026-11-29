@@ -602,19 +602,6 @@ QString oralDenoiseLevelName(OralDenoiseLevel level)
     }
 }
 
-QString oralDenoiseLevelDescription(OralDenoiseLevel level)
-{
-    switch (level) {
-    case OralDenoiseLevel::Light:
-        return QStringLiteral("只压制持续底噪，保留环境氛围与呼吸感。");
-    case OralDenoiseLevel::Strong:
-        return QStringLiteral("更彻底地去除底噪，适合嘈杂室内。");
-    case OralDenoiseLevel::Standard:
-    default:
-        return QStringLiteral("抑制环境底噪，保留齿音与人声细节。");
-    }
-}
-
 QString oralDenoiseLevelKey(OralDenoiseLevel level)
 {
     switch (level) {
