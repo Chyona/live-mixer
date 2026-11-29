@@ -103,9 +103,9 @@ struct OralProject {
     // 额外删除指令由用户在生成前选填，生成时与默认规则一起执行。
     bool breathCut = true;
     QString breathCutInstruction;
-    // 降噪默认关闭；开启后按强度处理人声音轨。
+    // 降噪默认关闭；开启后按强力强度处理人声音轨。
     bool denoise = false;
-    OralDenoiseLevel denoiseLevel = OralDenoiseLevel::Standard;
+    OralDenoiseLevel denoiseLevel = OralDenoiseLevel::Strong;
     QString ratio = QStringLiteral("9:16");
     bool outputBoth = false;
 };
@@ -132,7 +132,7 @@ struct OralResult {
     bool breathCut = true;
     QString breathCutInstruction;
     bool denoise = false;
-    OralDenoiseLevel denoiseLevel = OralDenoiseLevel::Standard;
+    OralDenoiseLevel denoiseLevel = OralDenoiseLevel::Strong;
     // 智能口播真实产物路径：成片 MP4、剪映草稿目录、草稿 ID 与剪辑计划 JSON。
     // 示例历史记录保持为空，界面会退回原型展示。
     QString filePath;
@@ -206,7 +206,6 @@ QString shortOralCaption(const QString &text, int maxLength = 20);
 int oralBrollCount(OralDensity density);
 QString oralDensityName(OralDensity density);
 QString oralDenoiseLevelName(OralDenoiseLevel level);
-QString oralDenoiseLevelDescription(OralDenoiseLevel level);
 QString oralDenoiseLevelKey(OralDenoiseLevel level);
 OralDenoiseLevel oralDenoiseLevelFromKey(const QString &key);
 

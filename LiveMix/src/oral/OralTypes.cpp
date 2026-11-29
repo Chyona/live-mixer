@@ -1090,7 +1090,7 @@ StudioData::OralResult oralResultFromJson(const QJsonObject &object)
     result.denoise = object.value(QStringLiteral("denoise")).toBool();
     result.denoiseLevel = StudioData::oralDenoiseLevelFromKey(
         readString(object, QStringLiteral("denoiseLevel"),
-                   QStringLiteral("standard")));
+                   QStringLiteral("strong")));
     for (const QJsonValue &value :
          object.value(QStringLiteral("materials")).toArray()) {
         StudioData::OralMaterial material =
