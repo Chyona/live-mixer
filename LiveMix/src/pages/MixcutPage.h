@@ -262,7 +262,7 @@ private:
     QAudioOutput *m_resultAudio = nullptr;
     QString m_resultFilePath;
     QString m_resultDraftPath;
-    // 结果页「导出草稿到剪映」下载任务。
+    // 结果页「导出到剪映」下载任务。
     QThread *m_draftThread = nullptr;
     Oral::DraftDownloadTask *m_draftTask = nullptr;
     Button *m_resultDraftButton = nullptr;

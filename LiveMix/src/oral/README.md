@@ -103,7 +103,7 @@
 | `OralTrimPlan.*` | 剪口气：语气词 + 长静音的保留区间计算 |
 | `OralPipelineService.*` | 工作线程编排、缓存、进度与结果 |
 | `../media/AudioDenoiser.*` | 本地 STFT 频域降噪 DSP（供降噪阶段调用） |
-| `OralDraftDownloadTask.*` | 结果页「导出草稿到剪映」下载任务 |
+| `OralDraftDownloadTask.*` | 结果页「导出到剪映」下载任务 |
 
 ## 与 UI 的映射
 

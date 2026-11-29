@@ -4296,7 +4296,7 @@ void MixcutPage::onDraftFinished(bool success, const QString &localPath,
     if (!success) {
         m_draftState = 0;
         if (m_resultDraftButton) {
-            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
+            m_resultDraftButton->setText(QStringLiteral("导出到剪映"));
             m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
             m_resultDraftButton->setEnabled(true);
         }
@@ -4338,7 +4338,7 @@ void MixcutPage::openDraftFolder()
         // 草稿目录被移动或删除时恢复为可重新导出的状态。
         m_draftState = 0;
         if (m_resultDraftButton) {
-            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
+            m_resultDraftButton->setText(QStringLiteral("导出到剪映"));
             m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
             m_resultDraftButton->setEnabled(true);
         }
@@ -4894,7 +4894,7 @@ void MixcutPage::rebuildResult()
         openFile, output));
     m_resultDraftButton = new Button(
         m_draftState == 2 ? QStringLiteral("打开草稿")
-                          : QStringLiteral("导出草稿到剪映"),
+                          : QStringLiteral("导出到剪映"),
         Button::Default, output);
     m_resultDraftButton->setCompact(true);
     m_resultDraftButton->setLeadingGlyph(m_draftState == 2 ? Icons::Glyph::Folder
