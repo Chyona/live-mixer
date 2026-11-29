@@ -26,6 +26,9 @@ public:
         bool ok = false;
         qint64 sourceId = -1;
         qint64 sessionId = -1;
+        // 异步开始流程（链接探测 / 直播间解析）的临时任务 ID。
+        // 该阶段素材尚未落库，UI 可先用它展示占位卡片；同步创建时为 -1。
+        qint64 pendingId = -1;
         QString error;
     };
 
@@ -39,14 +42,20 @@ public:
     void stopAllAndWait(int timeoutMs = 8000);
     void shutdown();
 
+    // 由链接与可选标题推导展示名称；录制占位卡片与后台落库共用同一规则。
+    static QString deriveTitle(const QString &uri, const QString &title);
+
 signals:
-    void sourceAdded(qint64 sourceId);
+    // pendingId 对应异步开始流程的占位任务；同步创建素材时为 -1。
+    void sourceAdded(qint64 sourceId, qint64 pendingId);
     void recordingProgress(qint64 sourceId, qint64 durationMs);
     // 直链下载进度：totalBytes 未知时为 -1。
     void downloadProgress(qint64 sourceId, qint64 receivedBytes, qint64 totalBytes);
     // 下载后的处理阶段（如音频转码）提示。
     void downloadStatus(qint64 sourceId, const QString &text);
-    void recordingFinished(qint64 sourceId, bool success, const QString &message);
+    // 异步开始阶段若失败，sourceId 为 -1、pendingId 指向对应的占位卡片。
+    void recordingFinished(qint64 sourceId, qint64 pendingId, bool success,
+                           const QString &message);
 
 private:
     struct Job;
@@ -57,13 +66,14 @@ private:
     Job *findJob(qint64 sourceId) const;
 
     // 先探测链接内容：mp4 直链走下载，其余交给 ffmpeg 录制。
-    void beginLinkProbe(const QString &uri, const QString &title);
+    void beginLinkProbe(const QString &uri, const QString &title, qint64 pendingId);
     void finishLinkProbe(Probe *probe, bool timedOut);
     void abortPendingProbes();
 
     // 抖音直播间：页面里的流地址带签名且会变化，因此每次录制都重新
     // 拉取页面解析 FLV / HLS 地址，并先确认流可播放再开始录制。
-    void beginDouyinResolve(const QString &pageUri, const QString &title);
+    void beginDouyinResolve(const QString &pageUri, const QString &title,
+                            qint64 pendingId);
     void finishDouyinPage(DouyinResolve *resolve, bool timedOut);
     void beginDouyinStreamProbe(DouyinResolve *resolve);
     void finishDouyinStreamProbe(DouyinResolve *resolve, bool timedOut);
@@ -73,7 +83,8 @@ private:
     // 视频号直播间：页面是 SPA，流地址由 finder-preview 接口下发且带签名，
     // 因此每次录制都重新调用 live/get_live_info 解析 HLS / FLV 地址，
     // 并先确认流可播放再开始录制。
-    void beginWechatChannelsResolve(const QString &pageUri, const QString &title);
+    void beginWechatChannelsResolve(const QString &pageUri, const QString &title,
+                                    qint64 pendingId);
     void finishWechatChannelsInfo(WechatChannelsResolve *resolve, bool timedOut);
     void beginWechatChannelsStreamProbe(WechatChannelsResolve *resolve);
     void finishWechatChannelsStreamProbe(WechatChannelsResolve *resolve, bool timedOut);
@@ -84,10 +95,13 @@ private:
     // forceHls：探测已确认内容是 HLS 播放列表时显式指定 demuxer，
     // 避免无扩展名 / 非标准 MIME 的链接被 ffmpeg 拒绝。
     // inputUri：实际交给 ffmpeg 的流地址（抖音解析结果）；为空时使用 sourceUri。
+    // pendingId：异步开始流程的占位任务 ID；同步调用时为 -1。
     StartResult startStreamRecording(const QString &sourceUri, const QString &title,
                                      bool forceHls = false,
-                                     const QString &inputUri = QString());
-    void startDownloadJob(const QString &sourceUri, const QString &title);
+                                     const QString &inputUri = QString(),
+                                     qint64 pendingId = -1);
+    void startDownloadJob(const QString &sourceUri, const QString &title,
+                          qint64 pendingId = -1);
     void handleDownloadReadyRead(Job *job);
     void handleDownloadFinished(Job *job);
     void beginAudioNormalization(Job *job);
@@ -100,13 +114,14 @@ private:
     void handleFinished(Job *job, int exitCode, QProcess::ExitStatus exitStatus);
     void finalize(Job *job, bool success, const QString &message);
 
-    static QString deriveTitle(const QString &uri, const QString &title);
     static bool isHttpUrl(const QString &uri);
 
     ConfigStore *m_configStore = nullptr;
     MediaRepository *m_repository = nullptr;
     QNetworkAccessManager *m_network = nullptr;
     QHash<qint64, Job *> m_jobs;
+    // 异步开始流程的占位任务自增 ID（不会为 -1）。
+    qint64 m_nextPendingId = 1;
     QSet<Probe *> m_probes;
     QSet<DouyinResolve *> m_douyinResolves;
     QSet<WechatChannelsResolve *> m_wechatChannelsResolves;

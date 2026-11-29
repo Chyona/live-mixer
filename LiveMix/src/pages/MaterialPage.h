@@ -17,7 +17,12 @@ class MaterialPage : public Page
 public:
     explicit MaterialPage(QWidget *parent = nullptr);
 
-    void setSources(const QVector<MediaSource> &sources);
+    // preserveScroll：重建卡片后恢复滚动位置；进入页面等需要回到顶部时传 false。
+    void setSources(const QVector<MediaSource> &sources, bool preserveScroll = true);
+    // 链接探测/直播间解析期间的占位卡片：先给出即时反馈，素材落库后由
+    // removePendingSource 移除并换成真实卡片。
+    void addPendingSource(qint64 pendingId, const QString &title);
+    void removePendingSource(qint64 pendingId);
     void updateRecordingProgress(qint64 sourceId, qint64 durationMs);
     void updateDownloadProgress(qint64 sourceId, qint64 receivedBytes, qint64 totalBytes);
     void updateDownloadStatus(qint64 sourceId, const QString &text);
@@ -34,7 +39,15 @@ signals:
     void toastRequested(const QString &message);
 
 private:
-    void rebuildCards();
+    struct PendingSource
+    {
+        qint64 pendingId = -1;
+        QString title;
+    };
+
+    void rebuildCards(bool preserveScroll = true);
+    // 重建后布局尚未生效，延迟到下一轮事件循环再恢复滚动条数值。
+    void scheduleScrollRestore(int scrollValue);
     void applyFilter();
 
     QGridLayout *m_grid = nullptr;
@@ -42,6 +55,8 @@ private:
     QWidget *m_emptyState = nullptr;
     QLineEdit *m_searchEdit = nullptr;
     QVector<MediaSource> m_sources;
+    QVector<PendingSource> m_pendingSources;
     QHash<qint64, QWidget *> m_cards;
     QString m_filter;
+    int m_scrollRestoreGeneration = 0;
 };

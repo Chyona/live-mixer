@@ -488,6 +488,7 @@ struct RecordingService::Probe
 {
     QString uri;
     QString title;
+    qint64 pendingId = -1;
     QNetworkReply *reply = nullptr;
     QTimer *timer = nullptr;
     QByteArray head;
@@ -508,6 +509,7 @@ struct RecordingService::DouyinResolve
     QString roomId;
     QString streamUri;
     QString streamKind; // flv / hls
+    qint64 pendingId = -1;
     QNetworkReply *reply = nullptr;
     QTimer *timer = nullptr;
     QByteArray body;
@@ -529,6 +531,7 @@ struct RecordingService::WechatChannelsResolve
     QString streamUri;
     QString streamKind; // flv / hls
     QString authorName;
+    qint64 pendingId = -1;
     QNetworkReply *reply = nullptr;
     QTimer *timer = nullptr;
     bool decided = false;
@@ -640,7 +643,8 @@ RecordingService::StartResult RecordingService::startOnlineRecording(
             result.error = QStringLiteral("无法识别抖音直播间号，请检查链接。");
             return result;
         }
-        beginDouyinResolve(sourceUri, title.trimmed());
+        result.pendingId = m_nextPendingId++;
+        beginDouyinResolve(sourceUri, title.trimmed(), result.pendingId);
         result.ok = true;
         return result;
     }
@@ -651,13 +655,15 @@ RecordingService::StartResult RecordingService::startOnlineRecording(
             result.error = QStringLiteral("无法识别视频号直播间号，请检查链接。");
             return result;
         }
-        beginWechatChannelsResolve(sourceUri, title.trimmed());
+        result.pendingId = m_nextPendingId++;
+        beginWechatChannelsResolve(sourceUri, title.trimmed(), result.pendingId);
         result.ok = true;
         return result;
     }
     if (httpScheme) {
         // 先嗅探响应，再决定是直链下载还是 ffmpeg 录制。
-        beginLinkProbe(sourceUri, title.trimmed());
+        result.pendingId = m_nextPendingId++;
+        beginLinkProbe(sourceUri, title.trimmed(), result.pendingId);
         result.ok = true;
         return result;
     }
@@ -670,11 +676,13 @@ RecordingService::StartResult RecordingService::startOnlineRecording(
     return result;
 }
 
-void RecordingService::beginLinkProbe(const QString &uri, const QString &title)
+void RecordingService::beginLinkProbe(const QString &uri, const QString &title,
+                                      qint64 pendingId)
 {
     auto *probe = new Probe;
     probe->uri = uri;
     probe->title = title;
+    probe->pendingId = pendingId;
 
     QNetworkRequest request{QUrl(uri)};
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
@@ -746,6 +754,7 @@ void RecordingService::finishLinkProbe(Probe *probe, bool timedOut)
 
     const QString uri = probe->uri;
     const QString title = probe->title;
+    const qint64 pendingId = probe->pendingId;
     m_probes.remove(probe);
     delete probe;
 
@@ -760,16 +769,17 @@ void RecordingService::finishLinkProbe(Probe *probe, bool timedOut)
     }
 
     if (kind == OnlineLinkKind::DirectFile) {
-        startDownloadJob(uri, title);
+        startDownloadJob(uri, title, pendingId);
         return;
     }
 
     // 无扩展名或 MIME 不标准的 HLS 链接，ffmpeg 不会按内容自动识别，
     // 这里把探测结果作为显式 demuxer 传下去。
     const bool forceHls = !fallback && looksLikeHlsPlaylist(head, contentType);
-    const StartResult result = startStreamRecording(uri, title, forceHls);
+    const StartResult result =
+        startStreamRecording(uri, title, forceHls, QString(), pendingId);
     if (!result.ok) {
-        emit recordingFinished(-1, false, result.error);
+        emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
 
@@ -798,12 +808,14 @@ void RecordingService::abortPendingProbes()
     }
 }
 
-void RecordingService::beginDouyinResolve(const QString &pageUri, const QString &title)
+void RecordingService::beginDouyinResolve(const QString &pageUri, const QString &title,
+                                         qint64 pendingId)
 {
     auto *resolve = new DouyinResolve;
     resolve->pageUri = pageUri;
     resolve->title = title;
     resolve->roomId = douyinRoomIdFromUrl(QUrl(pageUri));
+    resolve->pendingId = pendingId;
 
     QNetworkRequest request{QUrl(pageUri)};
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
@@ -1042,6 +1054,7 @@ void RecordingService::finishDouyinStreamProbe(DouyinResolve *resolve, bool time
     const QString title = resolve->title;
     const QString streamUri = resolve->streamUri;
     const QString streamKind = resolve->streamKind;
+    const qint64 pendingId = resolve->pendingId;
     m_douyinResolves.remove(resolve);
     delete resolve;
 
@@ -1050,9 +1063,9 @@ void RecordingService::finishDouyinStreamProbe(DouyinResolve *resolve, bool time
     const QString resolvedTitle =
         title.isEmpty() ? QStringLiteral("抖音直播 %1").arg(roomId) : title;
     const StartResult result =
-        startStreamRecording(roomUri, resolvedTitle, false, streamUri);
+        startStreamRecording(roomUri, resolvedTitle, false, streamUri, pendingId);
     if (!result.ok) {
-        emit recordingFinished(-1, false, result.error);
+        emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
 
@@ -1062,6 +1075,7 @@ void RecordingService::failDouyinResolve(DouyinResolve *resolve, const QString &
         return;
     }
     resolve->decided = true;
+    const qint64 pendingId = resolve->pendingId;
     m_douyinResolves.remove(resolve);
 
     if (resolve->timer) {
@@ -1078,7 +1092,7 @@ void RecordingService::failDouyinResolve(DouyinResolve *resolve, const QString &
     }
     delete resolve;
 
-    emit recordingFinished(-1, false, message);
+    emit recordingFinished(-1, pendingId, false, message);
 }
 
 void RecordingService::abortPendingDouyinResolves()
@@ -1107,11 +1121,13 @@ void RecordingService::abortPendingDouyinResolves()
 }
 
 void RecordingService::beginWechatChannelsResolve(const QString &pageUri,
-                                                  const QString &title)
+                                                  const QString &title,
+                                                  qint64 pendingId)
 {
     auto *resolve = new WechatChannelsResolve;
     resolve->pageUri = pageUri;
     resolve->title = title;
+    resolve->pendingId = pendingId;
     wechatChannelsIdsFromUrl(QUrl(pageUri), &resolve->exportId, &resolve->shortUri);
 
     QJsonObject payload;
@@ -1395,6 +1411,7 @@ void RecordingService::finishWechatChannelsStreamProbe(
     const QString streamUri = resolve->streamUri;
     const QString streamKind = resolve->streamKind;
     const QString authorName = resolve->authorName;
+    const qint64 pendingId = resolve->pendingId;
     m_wechatChannelsResolves.remove(resolve);
     delete resolve;
 
@@ -1405,9 +1422,10 @@ void RecordingService::finishWechatChannelsStreamProbe(
                                 : QStringLiteral("视频号直播 %1").arg(authorName))
         : title;
     const StartResult result = startStreamRecording(
-        pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri);
+        pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
+        pendingId);
     if (!result.ok) {
-        emit recordingFinished(-1, false, result.error);
+        emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
 
@@ -1418,6 +1436,7 @@ void RecordingService::failWechatChannelsResolve(WechatChannelsResolve *resolve,
         return;
     }
     resolve->decided = true;
+    const qint64 pendingId = resolve->pendingId;
     m_wechatChannelsResolves.remove(resolve);
 
     if (resolve->timer) {
@@ -1434,7 +1453,7 @@ void RecordingService::failWechatChannelsResolve(WechatChannelsResolve *resolve,
     }
     delete resolve;
 
-    emit recordingFinished(-1, false, message);
+    emit recordingFinished(-1, pendingId, false, message);
 }
 
 void RecordingService::abortPendingWechatChannelsResolves()
@@ -1465,7 +1484,7 @@ void RecordingService::abortPendingWechatChannelsResolves()
 
 RecordingService::StartResult RecordingService::startStreamRecording(
     const QString &sourceUri, const QString &title, bool forceHls,
-    const QString &inputUri)
+    const QString &inputUri, qint64 pendingId)
 {
     StartResult result;
     if (!m_repository || !m_repository->isOpen()) {
@@ -1617,7 +1636,7 @@ RecordingService::StartResult RecordingService::startStreamRecording(
                 }
             });
 
-    emit sourceAdded(handle.sourceId);
+    emit sourceAdded(handle.sourceId, pendingId);
     process->start();
 
     result.ok = true;
@@ -1626,10 +1645,12 @@ RecordingService::StartResult RecordingService::startStreamRecording(
     return result;
 }
 
-void RecordingService::startDownloadJob(const QString &sourceUri, const QString &title)
+void RecordingService::startDownloadJob(const QString &sourceUri, const QString &title,
+                                        qint64 pendingId)
 {
     if (!m_repository || !m_repository->isOpen() || !m_configStore) {
-        emit recordingFinished(-1, false, QStringLiteral("本地数据库或配置不可用，无法下载。"));
+        emit recordingFinished(-1, pendingId, false,
+                               QStringLiteral("本地数据库或配置不可用，无法下载。"));
         return;
     }
 
@@ -1639,7 +1660,7 @@ void RecordingService::startDownloadJob(const QString &sourceUri, const QString 
     QString dirError;
     if (!prepareOutputDirectory(config.storage.recordingDir, resolvedTitle, &outputDir,
                                 &dirError)) {
-        emit recordingFinished(-1, false, dirError);
+        emit recordingFinished(-1, pendingId, false, dirError);
         return;
     }
 
@@ -1653,7 +1674,7 @@ void RecordingService::startDownloadJob(const QString &sourceUri, const QString 
         &dbError);
     if (handle.sourceId < 0 || handle.sessionId < 0) {
         QDir(outputDir).removeRecursively();
-        emit recordingFinished(-1, false,
+        emit recordingFinished(-1, pendingId, false,
                                dbError.isEmpty() ? QStringLiteral("无法创建下载记录。")
                                                  : dbError);
         return;
@@ -1670,7 +1691,7 @@ void RecordingService::startDownloadJob(const QString &sourceUri, const QString 
     job->startedAtMs = startedAtMs;
     m_jobs.insert(job->sourceId, job);
 
-    emit sourceAdded(job->sourceId);
+    emit sourceAdded(job->sourceId, pendingId);
 
     job->downloadFile = new QFile(tempPath);
     if (!job->downloadFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -2283,7 +2304,7 @@ void RecordingService::finalize(Job *job, bool success, const QString &message)
     m_jobs.remove(sourceId);
     delete job;
 
-    emit recordingFinished(sourceId, success, finalMessage);
+    emit recordingFinished(sourceId, -1, success, finalMessage);
 }
 
 QString RecordingService::deriveTitle(const QString &uri, const QString &title)

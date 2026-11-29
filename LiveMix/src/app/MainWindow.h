@@ -78,7 +78,8 @@ private:
                        const QString &localFilePath = QString());
     bool startOnlineRecording(const QString &uri, const QString &title);
     bool importLocalVideo(const QString &filePath, const QString &note);
-    void refreshMaterialLibrary();
+    // preserveScroll：刷新后恢复视频库滚动位置；进入页面时传 false 回到顶部。
+    void refreshMaterialLibrary(bool preserveScroll = true);
     void openResultsForSource(qint64 sourceId);
     void refreshResults();
     void refreshTasks();

@@ -22,6 +22,7 @@
 #include <QProcess>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -189,11 +190,12 @@ public:
 
     MaterialCard(const MediaSource &source, QWidget *parent, Callback openResults,
                  Callback startPipeline, Callback previewVideo, Callback stopRecording,
-                 Callback remove)
+                 Callback remove, bool pending = false)
         : Card(Theme::Surface1, Theme::Border, 10, parent)
         , m_recording(source.isRecording())
         , m_download(source.isOnlineDownload())
-        , m_canDelete(!source.isRecording())
+        , m_pending(pending)
+        , m_canDelete(!source.isRecording() && !pending)
         , m_openResults(std::move(openResults))
         , m_startPipeline(std::move(startPipeline))
         , m_previewVideo(std::move(previewVideo))
@@ -210,8 +212,11 @@ public:
                                      this);
         m_thumb->setTopRadius(9);
         if (m_recording) {
-            m_thumb->setRecordingLabel(m_download ? QStringLiteral("DL · 0%")
-                                                  : QStringLiteral("REC · 00:00"));
+            m_thumb->setRecordingLabel(
+                m_pending
+                    ? QStringLiteral("REC · 连接中")
+                    : (m_download ? QStringLiteral("DL · 0%")
+                                  : QStringLiteral("REC · 00:00")));
         } else {
             m_thumb->setDuration(MediaUtils::formatDuration(source.durationMs));
         }
@@ -236,8 +241,9 @@ public:
         metaLayout->setSpacing(6);
         if (m_recording) {
             auto *live = new Chip(
-                m_download ? QStringLiteral("在线下载中")
-                           : QStringLiteral("直播录制中"),
+                m_pending ? QStringLiteral("正在连接直播")
+                          : (m_download ? QStringLiteral("在线下载中")
+                                        : QStringLiteral("直播录制中")),
                 Chip::Live, metaRow);
             live->setBlinking(true);
             metaLayout->addWidget(live);
@@ -260,7 +266,15 @@ public:
             bodyLayout->addSpacing(6);
         }
 
-        if (m_recording) {
+        if (m_pending) {
+            // 链接还在探测/解析：先显示占位卡片，素材落库后再换成真实卡片。
+            auto *hint = Ui::label(
+                QStringLiteral("正在解析直播地址，连接成功后自动开始录制。"),
+                11, 400, Theme::Text3, body);
+            hint->setWordWrap(true);
+            bodyLayout->addWidget(hint);
+            bodyLayout->addStretch(1);
+        } else if (m_recording) {
             auto *hint = Ui::label(
                 m_download
                     ? QStringLiteral("正在下载源视频；完成后到视频库点「一键成片」开始 AI 切片")
@@ -472,6 +486,7 @@ private:
 
     bool m_recording = false;
     bool m_download = false;
+    bool m_pending = false;
     bool m_canDelete = false;
     Callback m_openResults;
     Callback m_startPipeline;
@@ -544,10 +559,38 @@ MaterialPage::MaterialPage(QWidget *parent)
     });
 }
 
-void MaterialPage::setSources(const QVector<MediaSource> &sources)
+void MaterialPage::setSources(const QVector<MediaSource> &sources, bool preserveScroll)
 {
     m_sources = sources;
-    rebuildCards();
+    rebuildCards(preserveScroll);
+}
+
+void MaterialPage::addPendingSource(qint64 pendingId, const QString &title)
+{
+    if (pendingId < 0) {
+        return;
+    }
+    for (PendingSource &pending : m_pendingSources) {
+        if (pending.pendingId == pendingId) {
+            pending.title = title;
+            rebuildCards(true);
+            return;
+        }
+    }
+    m_pendingSources.append({pendingId, title});
+    rebuildCards(true);
+}
+
+void MaterialPage::removePendingSource(qint64 pendingId)
+{
+    for (int i = 0; i < m_pendingSources.size(); ++i) {
+        if (m_pendingSources.at(i).pendingId != pendingId) {
+            continue;
+        }
+        m_pendingSources.removeAt(i);
+        rebuildCards(true);
+        return;
+    }
 }
 
 void MaterialPage::updateRecordingProgress(qint64 sourceId, qint64 durationMs)
@@ -617,8 +660,13 @@ void MaterialPage::revealSource(qint64 sourceId)
     });
 }
 
-void MaterialPage::rebuildCards()
+void MaterialPage::rebuildCards(bool preserveScroll)
 {
+    int scrollValue = 0;
+    if (preserveScroll && scrollArea() && scrollArea()->verticalScrollBar()) {
+        scrollValue = scrollArea()->verticalScrollBar()->value();
+    }
+
     m_cards.clear();
     while (QLayoutItem *item = m_grid->takeAt(0)) {
         if (QWidget *widget = item->widget()) {
@@ -628,6 +676,18 @@ void MaterialPage::rebuildCards()
         delete item;
     }
 
+    int index = 0;
+    for (const PendingSource &pending : m_pendingSources) {
+        // 链接尚未落库：先按“录制中”渲染一张占位卡片。
+        MediaSource placeholder;
+        placeholder.title = pending.title;
+        placeholder.kind = SourceKind::Online;
+        placeholder.status = SourceStatus::Recording;
+        auto *card = new MaterialCard(placeholder, m_gridHost, {}, {}, {}, {}, {},
+                                      true);
+        m_grid->addWidget(card, index / 4, index % 4);
+        ++index;
+    }
     for (int i = 0; i < m_sources.size(); ++i) {
         const MediaSource source = m_sources.at(i);
         auto *card = new MaterialCard(
@@ -637,16 +697,48 @@ void MaterialPage::rebuildCards()
             [this, id = source.id] { emit previewVideoRequested(id); },
             [this, id = source.id] { emit stopRecordingRequested(id); },
             [this, id = source.id] { emit deleteSourceRequested(id); });
-        m_grid->addWidget(card, i / 4, i % 4);
+        m_grid->addWidget(card, index / 4, index % 4);
         m_cards.insert(source.id, card);
         card->setVisible(matchesFilter(source, m_filter));
+        ++index;
     }
     for (int column = 0; column < 4; ++column) {
         m_grid->setColumnStretch(column, 1);
     }
 
-    m_emptyState->setVisible(m_sources.isEmpty());
-    m_gridHost->setVisible(!m_sources.isEmpty());
+    const bool hasCards = !m_sources.isEmpty() || !m_pendingSources.isEmpty();
+    m_emptyState->setVisible(!hasCards);
+    m_gridHost->setVisible(hasCards);
+
+    // 录制结束时状态变化会重建卡片；恢复滚动条数值，避免列表位置跳动。
+    scheduleScrollRestore(preserveScroll ? scrollValue : -1);
+}
+
+void MaterialPage::scheduleScrollRestore(int scrollValue)
+{
+    const int generation = ++m_scrollRestoreGeneration;
+    if (scrollValue < 0) {
+        return;
+    }
+    // 卡片刚重建完成时布局尚未生效，等下一轮事件循环再滚动。
+    QTimer::singleShot(0, this, [this, generation, scrollValue] {
+        if (generation != m_scrollRestoreGeneration) {
+            return;
+        }
+        QScrollArea *area = scrollArea();
+        if (!area || !area->verticalScrollBar()) {
+            return;
+        }
+        if (QWidget *content = area->widget()) {
+            if (QLayout *layout = content->layout()) {
+                layout->activate();
+            }
+        }
+        if (m_grid) {
+            m_grid->activate();
+        }
+        area->verticalScrollBar()->setValue(scrollValue);
+    });
 }
 
 void MaterialPage::applyFilter()
