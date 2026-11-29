@@ -51,7 +51,7 @@ Built for **live commerce, knowledge sharing, and gaming & entertainment** teams
 
 | Step | You | AI |
 |:---:|------|------|
-| **1** | **Add material**<br>Paste a replay link or Douyin live room, or drop in a local video | Detects duration and resolution, generates a cover |
+| **1** | **Add material**<br>Paste a replay link, Douyin live room, or WeChat Channels live room, or drop in a local video | Detects duration and resolution, generates a cover |
 | **2** | **Describe what you want**<br>e.g. “pick the parts with a clear pitch and strong emotional beats” | Transcribes the session, selects highlights from your prompt, and cuts them precisely |
 | **3** | **Export**<br>Click “Export to CapCut” for finishing, or “Export video” for a ready MP4 | Generates a CapCut draft or renders the final video |
 
@@ -61,7 +61,7 @@ Built for **live commerce, knowledge sharing, and gaming & entertainment** teams
 
 | Feature | Description |
 |------|------|
-| **Multiple sources** | Replays, Douyin live rooms (URL or room ID), direct video links, and local files — drag and drop |
+| **Multiple sources** | Replays, Douyin live rooms (URL or room ID), WeChat Channels live rooms, direct video links, and local files — drag and drop |
 | **AI selection** | Speech-to-text plus an LLM that understands the content and picks highlights from your prompt — no more scrubbing the timeline |
 | **CapCut drafts** | One click generates a draft you can open in CapCut and keep editing captions, sound effects, BGM, and stickers |
 | **One-click export** | Skip CapCut and render an MP4 directly — built for batch output |
@@ -98,7 +98,7 @@ Yes. Speech recognition and AI selection run in the cloud; your media and projec
 <details>
 <summary><strong>What video sources are supported?</strong></summary>
 
-Live stream / replay links, Douyin live rooms (URL or room ID), direct video links, and local video files.
+Live stream / replay links, Douyin live rooms (URL or room ID), WeChat Channels live rooms (share links), direct video links, and local video files.
 
 </details>
 

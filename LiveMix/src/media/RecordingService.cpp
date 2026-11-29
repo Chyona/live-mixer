@@ -22,6 +22,7 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -44,6 +45,10 @@ constexpr int kProgressIntervalMs = 100;
 constexpr int kDouyinPageTimeoutMs = 25000;
 constexpr int kDouyinProbeTimeoutMs = 8000;
 constexpr int kDouyinPageLimitBytes = 16 * 1024 * 1024;
+// 视频号直播信息接口返回体很小，超时与流探测沿用抖音的节奏。
+constexpr int kWechatChannelsInfoTimeoutMs = 20000;
+constexpr int kWechatChannelsProbeTimeoutMs = 8000;
+constexpr int kWechatChannelsBodyLimitBytes = 2 * 1024 * 1024;
 
 enum class OnlineLinkKind {
     DirectFile, // 渐进式 mp4/mov，直接下载原文件
@@ -105,7 +110,7 @@ OnlineLinkKind classifyOnlineLink(const QByteArray &head, const QString &content
     return OnlineLinkKind::Stream;
 }
 
-QString douyinUserAgent()
+QString browserUserAgent()
 {
     return QStringLiteral(
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -278,6 +283,106 @@ DouyinStream douyinStreamFromHtml(const QByteArray &body)
     return stream;
 }
 
+QString wechatChannelsApiUrl()
+{
+    return QStringLiteral(
+        "https://channels.weixin.qq.com/finder-preview/api/live/get_live_info");
+}
+
+// 视频号直播分享链接形如：
+// https://channels.weixin.qq.com/finder-preview/pages/live?eid=<exportId>
+// 部分入口使用 ?id=<shortUri>，页面路径也可能是 /web/pages/live。
+bool isWechatChannelsLiveUrl(const QUrl &url)
+{
+    if (url.host().compare(QLatin1String("channels.weixin.qq.com"),
+                           Qt::CaseInsensitive) != 0) {
+        return false;
+    }
+    const QString path = url.path();
+    return path.endsWith(QLatin1String("/pages/live"), Qt::CaseInsensitive)
+        || path.contains(QLatin1String("/pages/live/"), Qt::CaseInsensitive);
+}
+
+bool wechatChannelsIdsFromUrl(const QUrl &url, QString *exportId, QString *shortUri)
+{
+    const QUrlQuery query(url);
+    const QString eid =
+        query.queryItemValue(QStringLiteral("eid"), QUrl::FullyDecoded).trimmed();
+    const QString id =
+        query.queryItemValue(QStringLiteral("id"), QUrl::FullyDecoded).trimmed();
+    if (exportId) {
+        *exportId = eid;
+    }
+    if (shortUri) {
+        *shortUri = id;
+    }
+    return !eid.isEmpty() || !id.isEmpty();
+}
+
+// 接口下发的 CDN 地址是 http://，页面会统一升级到 https://，这里保持一致。
+QString preferHttpsStreamUrl(const QString &url)
+{
+    QString result = url.trimmed();
+    if (result.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)) {
+        result.replace(0, 7, QStringLiteral("https://"));
+    }
+    return result;
+}
+
+struct WechatChannelsStream
+{
+    QString uri;
+    QString kind; // flv / hls
+    QString authorName;
+    bool open = false;
+    bool ended = false;
+    bool noPermission = false;
+    QString noPermissionWording;
+};
+
+WechatChannelsStream wechatChannelsStreamFromInfo(const QJsonObject &liveInfo)
+{
+    WechatChannelsStream stream;
+    stream.authorName =
+        liveInfo.value(QStringLiteral("authorInfo"))
+            .toObject()
+            .value(QStringLiteral("nickname"))
+            .toString()
+            .trimmed();
+    stream.noPermission =
+        liveInfo.value(QStringLiteral("noPermission")).toBool();
+    stream.noPermissionWording =
+        liveInfo.value(QStringLiteral("noPermissionWording")).toString().trimmed();
+
+    // MM_FINDER_LIVE_STATUS：1 = 直播中，2 = 已结束。
+    const int liveStatus = liveInfo.value(QStringLiteral("liveStatus")).toInt();
+    stream.open = liveStatus == 1;
+    stream.ended = liveStatus == 2;
+
+    // 优先 FLV：长连接更适合长时间录制；HLS 作为回退。
+    const QString flv =
+        liveInfo.value(QStringLiteral("flvStreamInfo"))
+            .toObject()
+            .value(QStringLiteral("liveCdnUrl"))
+            .toString();
+    if (!flv.trimmed().isEmpty()) {
+        stream.uri = preferHttpsStreamUrl(flv);
+        stream.kind = QStringLiteral("flv");
+        return stream;
+    }
+
+    const QString hls =
+        liveInfo.value(QStringLiteral("hlsStreamInfo"))
+            .toObject()
+            .value(QStringLiteral("liveCdnUrl"))
+            .toString();
+    if (!hls.trimmed().isEmpty()) {
+        stream.uri = preferHttpsStreamUrl(hls);
+        stream.kind = QStringLiteral("hls");
+    }
+    return stream;
+}
+
 QString downloadFileName(const QString &uri)
 {
     const QFileInfo urlInfo(QUrl(uri).path());
@@ -409,6 +514,26 @@ struct RecordingService::DouyinResolve
     bool decided = false;
 };
 
+struct RecordingService::WechatChannelsResolve
+{
+    enum class Phase {
+        Info,  // 调用 get_live_info 接口解析流地址
+        Probe, // 确认解析出的流地址可播放
+    };
+
+    Phase phase = Phase::Info;
+    QString pageUri;
+    QString title;
+    QString exportId;
+    QString shortUri;
+    QString streamUri;
+    QString streamKind; // flv / hls
+    QString authorName;
+    QNetworkReply *reply = nullptr;
+    QTimer *timer = nullptr;
+    bool decided = false;
+};
+
 struct RecordingService::Job
 {
     enum class Mode {
@@ -516,6 +641,17 @@ RecordingService::StartResult RecordingService::startOnlineRecording(
             return result;
         }
         beginDouyinResolve(sourceUri, title.trimmed());
+        result.ok = true;
+        return result;
+    }
+    if (httpScheme && isWechatChannelsLiveUrl(parsedUri)) {
+        QString exportId;
+        QString shortUri;
+        if (!wechatChannelsIdsFromUrl(parsedUri, &exportId, &shortUri)) {
+            result.error = QStringLiteral("无法识别视频号直播间号，请检查链接。");
+            return result;
+        }
+        beginWechatChannelsResolve(sourceUri, title.trimmed());
         result.ok = true;
         return result;
     }
@@ -672,7 +808,7 @@ void RecordingService::beginDouyinResolve(const QString &pageUri, const QString 
     QNetworkRequest request{QUrl(pageUri)};
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
-    request.setHeader(QNetworkRequest::UserAgentHeader, douyinUserAgent());
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
     request.setRawHeader(
         "Accept",
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
@@ -812,7 +948,7 @@ void RecordingService::beginDouyinStreamProbe(DouyinResolve *resolve)
     QNetworkRequest request{QUrl(resolve->streamUri)};
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
-    request.setHeader(QNetworkRequest::UserAgentHeader, douyinUserAgent());
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
     request.setRawHeader("Accept", "*/*");
     request.setRawHeader("Range", "bytes=0-4095");
     request.setRawHeader("Referer", "https://live.douyin.com/");
@@ -954,6 +1090,363 @@ void RecordingService::abortPendingDouyinResolves()
         }
         resolve->decided = true;
         m_douyinResolves.remove(resolve);
+        if (resolve->timer) {
+            resolve->timer->stop();
+            resolve->timer->disconnect(this);
+            resolve->timer->deleteLater();
+            resolve->timer = nullptr;
+        }
+        if (resolve->reply) {
+            resolve->reply->disconnect(this);
+            resolve->reply->abort();
+            resolve->reply->deleteLater();
+            resolve->reply = nullptr;
+        }
+        delete resolve;
+    }
+}
+
+void RecordingService::beginWechatChannelsResolve(const QString &pageUri,
+                                                  const QString &title)
+{
+    auto *resolve = new WechatChannelsResolve;
+    resolve->pageUri = pageUri;
+    resolve->title = title;
+    wechatChannelsIdsFromUrl(QUrl(pageUri), &resolve->exportId, &resolve->shortUri);
+
+    QJsonObject payload;
+    payload.insert(QStringLiteral("baseReq"), QJsonObject());
+    if (!resolve->exportId.isEmpty()) {
+        payload.insert(QStringLiteral("exportId"), resolve->exportId);
+    }
+    if (!resolve->shortUri.isEmpty()) {
+        payload.insert(QStringLiteral("shortUri"), resolve->shortUri);
+    }
+    // 桌面页会请求二维码 URL；录制不需要，保持 false 减小响应。
+    payload.insert(QStringLiteral("needQrcodeUrl"), false);
+
+    QNetworkRequest request{QUrl(wechatChannelsApiUrl())};
+    request.setHeader(QNetworkRequest::ContentTypeHeader,
+                      QStringLiteral("application/json"));
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
+    request.setRawHeader("Accept", "application/json, text/plain, */*");
+    request.setRawHeader("Origin", "https://channels.weixin.qq.com");
+    request.setRawHeader("Referer", pageUri.toUtf8());
+    resolve->reply = m_network->post(
+        request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_wechatChannelsResolves.insert(resolve);
+
+    resolve->timer = new QTimer(resolve->reply);
+    resolve->timer->setSingleShot(true);
+    connect(resolve->timer, &QTimer::timeout, this, [this, resolve] {
+        finishWechatChannelsInfo(resolve, true);
+    });
+    resolve->timer->start(kWechatChannelsInfoTimeoutMs);
+
+    connect(resolve->reply, &QNetworkReply::finished, this, [this, resolve] {
+        finishWechatChannelsInfo(resolve, false);
+    });
+}
+
+void RecordingService::finishWechatChannelsInfo(WechatChannelsResolve *resolve,
+                                                bool timedOut)
+{
+    if (!resolve || resolve->decided
+        || resolve->phase != WechatChannelsResolve::Phase::Info) {
+        return;
+    }
+    resolve->decided = true;
+
+    QNetworkReply *reply = resolve->reply;
+    resolve->reply = nullptr;
+    QByteArray body;
+    int status = 0;
+    bool networkError = false;
+    QString networkErrorText;
+    if (reply) {
+        body = reply->readAll();
+        if (body.size() > kWechatChannelsBodyLimitBytes) {
+            body.truncate(kWechatChannelsBodyLimitBytes);
+        }
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        networkError = reply->error() != QNetworkReply::NoError
+            && reply->error() != QNetworkReply::OperationCanceledError;
+        networkErrorText = reply->errorString();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+
+    if (timedOut) {
+        failWechatChannelsResolve(
+            resolve, QStringLiteral("视频号直播间解析失败：请求直播信息超时。"));
+        return;
+    }
+    if (status >= 400) {
+        failWechatChannelsResolve(
+            resolve,
+            QStringLiteral("视频号直播间解析失败：接口返回 HTTP %1（链接可能已失效）。")
+                .arg(status));
+        return;
+    }
+    if (networkError && body.isEmpty()) {
+        QString reason = networkErrorText;
+        // errorString 形如 "Error transferring <url> - <reason>"，去掉 URL。
+        const int dash = reason.lastIndexOf(QStringLiteral(" - "));
+        if (dash >= 0) {
+            reason = reason.mid(dash + 3);
+        }
+        failWechatChannelsResolve(
+            resolve,
+            QStringLiteral("视频号直播间解析失败：%1")
+                .arg(reason.isEmpty() ? QStringLiteral("网络错误") : reason));
+        return;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        failWechatChannelsResolve(
+            resolve, QStringLiteral("视频号直播间解析失败：直播信息格式异常。"));
+        return;
+    }
+
+    const QJsonObject root = document.object();
+    // 接口异常有两种形态：errCode/errMsg，或 HTTP 200 + error.message。
+    const int errCode = root.value(QStringLiteral("errCode")).toInt();
+    QString errMsg = root.value(QStringLiteral("errMsg")).toString().trimmed();
+    if (errMsg.isEmpty()) {
+        errMsg = root.value(QStringLiteral("error"))
+                     .toObject()
+                     .value(QStringLiteral("message"))
+                     .toString()
+                     .trimmed();
+    }
+    if (errCode != 0) {
+        failWechatChannelsResolve(
+            resolve,
+            QStringLiteral("视频号直播间解析失败：%1")
+                .arg(errMsg.isEmpty() ? QStringLiteral("接口返回错误。") : errMsg));
+        return;
+    }
+
+    const QJsonObject liveInfo =
+        root.value(QStringLiteral("data"))
+            .toObject()
+            .value(QStringLiteral("liveInfo"))
+            .toObject();
+    if (liveInfo.isEmpty()) {
+        failWechatChannelsResolve(
+            resolve,
+            errMsg.isEmpty()
+                ? QStringLiteral("视频号直播间解析失败：未获取到直播信息，可能未开播、"
+                                 "已下播，或链接已失效。")
+                : QStringLiteral("视频号直播间解析失败：%1（链接可能已失效）")
+                      .arg(errMsg));
+        return;
+    }
+
+    const WechatChannelsStream stream = wechatChannelsStreamFromInfo(liveInfo);
+    if (stream.noPermission) {
+        failWechatChannelsResolve(
+            resolve,
+            stream.noPermissionWording.isEmpty()
+                ? QStringLiteral("视频号直播间解析失败：当前链接没有观看权限。")
+                : QStringLiteral("视频号直播间解析失败：%1")
+                      .arg(stream.noPermissionWording));
+        return;
+    }
+    if (stream.ended) {
+        failWechatChannelsResolve(
+            resolve, QStringLiteral("视频号直播间解析失败：直播已结束。"));
+        return;
+    }
+    if (stream.uri.isEmpty()) {
+        failWechatChannelsResolve(
+            resolve,
+            stream.open
+                ? QStringLiteral("视频号直播间解析失败：暂未找到可用直播流，"
+                                 "可能主播尚未推流。")
+                : QStringLiteral("视频号直播间解析失败：当前未开播或直播已结束。"));
+        return;
+    }
+
+    resolve->streamUri = stream.uri;
+    resolve->streamKind = stream.kind;
+    resolve->authorName = stream.authorName;
+    beginWechatChannelsStreamProbe(resolve);
+}
+
+void RecordingService::beginWechatChannelsStreamProbe(WechatChannelsResolve *resolve)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->phase = WechatChannelsResolve::Phase::Probe;
+    resolve->decided = false;
+
+    QNetworkRequest request{QUrl(resolve->streamUri)};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
+    request.setRawHeader("Accept", "*/*");
+    request.setRawHeader("Range", "bytes=0-4095");
+    request.setRawHeader("Referer", "https://channels.weixin.qq.com/");
+    resolve->reply = m_network->get(request);
+
+    resolve->timer = new QTimer(resolve->reply);
+    resolve->timer->setSingleShot(true);
+    connect(resolve->timer, &QTimer::timeout, this, [this, resolve] {
+        finishWechatChannelsStreamProbe(resolve, true);
+    });
+    resolve->timer->start(kWechatChannelsProbeTimeoutMs);
+
+    // 直播流不会自行结束，拿到响应头即可判断流是否可播放。
+    connect(resolve->reply, &QNetworkReply::metaDataChanged, this,
+            [this, resolve] {
+                if (resolve->decided || !resolve->reply) {
+                    return;
+                }
+                const int status =
+                    resolve->reply
+                        ->attribute(QNetworkRequest::HttpStatusCodeAttribute)
+                        .toInt();
+                if ((status >= 200 && status < 300) || status >= 400) {
+                    finishWechatChannelsStreamProbe(resolve, false);
+                }
+            });
+    connect(resolve->reply, &QNetworkReply::finished, this, [this, resolve] {
+        finishWechatChannelsStreamProbe(resolve, false);
+    });
+}
+
+void RecordingService::finishWechatChannelsStreamProbe(
+    WechatChannelsResolve *resolve, bool timedOut)
+{
+    if (!resolve || resolve->decided
+        || resolve->phase != WechatChannelsResolve::Phase::Probe) {
+        return;
+    }
+    resolve->decided = true;
+
+    QNetworkReply *reply = resolve->reply;
+    resolve->reply = nullptr;
+    int status = 0;
+    bool networkError = false;
+    QString networkErrorText;
+    if (reply) {
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        networkError = reply->error() != QNetworkReply::NoError
+            && reply->error() != QNetworkReply::OperationCanceledError;
+        networkErrorText = reply->errorString();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+
+    if (timedOut) {
+        failWechatChannelsResolve(
+            resolve, QStringLiteral("视频号直播录制失败：连接直播间流超时。"));
+        return;
+    }
+    if (status == 403) {
+        failWechatChannelsResolve(
+            resolve,
+            QStringLiteral("视频号直播录制失败：直播间流拒绝访问（HTTP 403，"
+                           "可能已下播或链接已失效）。"));
+        return;
+    }
+    if (status >= 400) {
+        failWechatChannelsResolve(
+            resolve,
+            QStringLiteral("视频号直播录制失败：直播间流不可用（HTTP %1，"
+                           "可能已下播）。")
+                .arg(status));
+        return;
+    }
+    if (status < 200 || status >= 300) {
+        QString reason = networkErrorText;
+        const int dash = reason.lastIndexOf(QStringLiteral(" - "));
+        if (dash >= 0) {
+            reason = reason.mid(dash + 3);
+        }
+        if (!networkError || reason.isEmpty()) {
+            reason = QStringLiteral("无法连接直播间流。");
+        }
+        failWechatChannelsResolve(
+            resolve, QStringLiteral("视频号直播录制失败：%1").arg(reason));
+        return;
+    }
+
+    const QString pageUri = resolve->pageUri;
+    const QString title = resolve->title;
+    const QString streamUri = resolve->streamUri;
+    const QString streamKind = resolve->streamKind;
+    const QString authorName = resolve->authorName;
+    m_wechatChannelsResolves.remove(resolve);
+    delete resolve;
+
+    qInfo().noquote() << QStringLiteral("视频号直播间 %1：已解析 %2 流，开始录制")
+                             .arg(authorName, streamKind);
+    const QString resolvedTitle = title.isEmpty()
+        ? (authorName.isEmpty() ? QStringLiteral("视频号直播")
+                                : QStringLiteral("视频号直播 %1").arg(authorName))
+        : title;
+    const StartResult result = startStreamRecording(
+        pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri);
+    if (!result.ok) {
+        emit recordingFinished(-1, false, result.error);
+    }
+}
+
+void RecordingService::failWechatChannelsResolve(WechatChannelsResolve *resolve,
+                                                 const QString &message)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->decided = true;
+    m_wechatChannelsResolves.remove(resolve);
+
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+    if (resolve->reply) {
+        resolve->reply->disconnect(this);
+        resolve->reply->abort();
+        resolve->reply->deleteLater();
+        resolve->reply = nullptr;
+    }
+    delete resolve;
+
+    emit recordingFinished(-1, false, message);
+}
+
+void RecordingService::abortPendingWechatChannelsResolves()
+{
+    const QList<WechatChannelsResolve *> resolves =
+        m_wechatChannelsResolves.values();
+    for (WechatChannelsResolve *resolve : resolves) {
+        if (!resolve) {
+            continue;
+        }
+        resolve->decided = true;
+        m_wechatChannelsResolves.remove(resolve);
         if (resolve->timer) {
             resolve->timer->stop();
             resolve->timer->disconnect(this);
@@ -1526,6 +2019,7 @@ void RecordingService::stopAllAndWait(int timeoutMs)
 {
     abortPendingProbes();
     abortPendingDouyinResolves();
+    abortPendingWechatChannelsResolves();
 
     const QList<qint64> ids = m_jobs.keys();
     for (qint64 id : ids) {

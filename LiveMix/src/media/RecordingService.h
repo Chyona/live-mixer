@@ -13,7 +13,8 @@ class QNetworkReply;
 
 // Owns online sources: progressive mp4 links are downloaded over HTTP as the
 // original file, while live/HLS/unknown links are recorded with ffmpeg.
-// Douyin live room pages are resolved to their signed stream URL first.
+// Douyin and WeChat Channels live room pages are resolved to their signed
+// stream URL first.
 // Configuration is read from ConfigStore at job start.
 class RecordingService : public QObject
 {
@@ -51,6 +52,7 @@ private:
     struct Job;
     struct Probe;
     struct DouyinResolve;
+    struct WechatChannelsResolve;
 
     Job *findJob(qint64 sourceId) const;
 
@@ -67,6 +69,17 @@ private:
     void finishDouyinStreamProbe(DouyinResolve *resolve, bool timedOut);
     void failDouyinResolve(DouyinResolve *resolve, const QString &message);
     void abortPendingDouyinResolves();
+
+    // 视频号直播间：页面是 SPA，流地址由 finder-preview 接口下发且带签名，
+    // 因此每次录制都重新调用 live/get_live_info 解析 HLS / FLV 地址，
+    // 并先确认流可播放再开始录制。
+    void beginWechatChannelsResolve(const QString &pageUri, const QString &title);
+    void finishWechatChannelsInfo(WechatChannelsResolve *resolve, bool timedOut);
+    void beginWechatChannelsStreamProbe(WechatChannelsResolve *resolve);
+    void finishWechatChannelsStreamProbe(WechatChannelsResolve *resolve, bool timedOut);
+    void failWechatChannelsResolve(WechatChannelsResolve *resolve,
+                                   const QString &message);
+    void abortPendingWechatChannelsResolves();
 
     // forceHls：探测已确认内容是 HLS 播放列表时显式指定 demuxer，
     // 避免无扩展名 / 非标准 MIME 的链接被 ffmpeg 拒绝。
@@ -96,4 +109,5 @@ private:
     QHash<qint64, Job *> m_jobs;
     QSet<Probe *> m_probes;
     QSet<DouyinResolve *> m_douyinResolves;
+    QSet<WechatChannelsResolve *> m_wechatChannelsResolves;
 };
