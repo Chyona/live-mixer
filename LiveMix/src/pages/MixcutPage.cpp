@@ -3,6 +3,7 @@
 #include "../core/AppConfig.h"
 #include "../mixcut/MixcutPipelineService.h"
 #include "../mixcut/MixcutTypes.h"
+#include "../oral/OralDraftDownloadTask.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
 #include "../ui/Overlays.h"
@@ -768,6 +769,14 @@ MixcutPage::~MixcutPage()
     // 播放器的视频输出绑定在结果页控件上，先于页面子控件释放，避免悬空。
     resetResultPlayer();
     destroyPipeline();
+    if (m_draftThread) {
+        m_draftThread->quit();
+        if (!m_draftThread->wait(3000)) {
+            // 网络请求可能仍在进行；断开界面回调，线程结束后自行回收。
+            disconnect(m_draftThread, nullptr, this, nullptr);
+        }
+        m_draftThread = nullptr;
+    }
 }
 
 void MixcutPage::buildUi()
@@ -3368,8 +3377,7 @@ void MixcutPage::startGeneration()
     const QString baseDir = movies.isEmpty() ? QDir::homePath() : movies;
     const QString outputDir =
         QDir(baseDir).filePath(QStringLiteral("LiveMix/混剪成片"));
-    const QString draftRoot =
-        QDir(baseDir).filePath(QStringLiteral("LiveMix/CapDraft"));
+    const QString draftRoot = draftRootDir();
     QString cacheDir = QStandardPaths::writableLocation(
         QStandardPaths::CacheLocation);
     if (cacheDir.isEmpty()) {
@@ -4204,6 +4212,148 @@ void MixcutPage::saveHistory()
     file.commit();
 }
 
+QString MixcutPage::draftRootDir() const
+{
+    const AppConfig config =
+        m_config ? m_config->config() : ConfigStore::defaults();
+    const QString dir = config.storage.draftDir.trimmed();
+    return dir.isEmpty() ? ConfigStore::defaults().storage.draftDir : dir;
+}
+
+void MixcutPage::startDraftExport()
+{
+    if (m_draftState == 1) {
+        return;
+    }
+    if (!m_result.draftPath.isEmpty() && QFileInfo::exists(m_result.draftPath)) {
+        m_draftState = 2;
+        m_resultDraftPath = m_result.draftPath;
+        openDraftFolder();
+        return;
+    }
+    if (m_result.draftId.isEmpty()) {
+        emit toastRequested(QStringLiteral(
+            "这条结果没有可导出的剪映草稿，请重新生成并选择「成片 + 剪映草稿」"));
+        return;
+    }
+
+    m_draftState = 1;
+    m_draftProgress = 0;
+    if (m_resultDraftButton) {
+        m_resultDraftButton->setText(QStringLiteral("0%"));
+        m_resultDraftButton->setEnabled(false);
+    }
+
+    if (m_draftThread) {
+        m_draftThread->quit();
+        if (m_draftThread->wait(2000)) {
+            m_draftThread->deleteLater();
+        } else {
+            // 线程仍在收尾时不能删除 QThread 对象，等它自然结束后回收。
+            disconnect(m_draftThread, nullptr, this, nullptr);
+        }
+        m_draftThread = nullptr;
+    }
+    const QString title = m_result.title.trimmed().isEmpty()
+        ? m_result.projectName
+        : m_result.title;
+    auto *task =
+        new Oral::DraftDownloadTask(m_result.draftId, title, draftRootDir());
+    auto *thread = new QThread;
+    task->moveToThread(thread);
+    connect(thread, &QThread::started, task, &Oral::DraftDownloadTask::run);
+    connect(task, &Oral::DraftDownloadTask::progress, this,
+            &MixcutPage::onDraftProgress);
+    connect(task, &Oral::DraftDownloadTask::finished, this,
+            &MixcutPage::onDraftFinished);
+    connect(thread, &QThread::finished, task, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_draftTask = task;
+    m_draftThread = thread;
+    thread->start();
+}
+
+void MixcutPage::onDraftProgress(int percent, const QString &detail)
+{
+    m_draftProgress = qBound(0, percent, 100);
+    if (m_resultDraftButton) {
+        m_resultDraftButton->setText(QStringLiteral("%1%").arg(m_draftProgress));
+    }
+    if (m_resultDraftHint && !detail.isEmpty()) {
+        m_resultDraftHint->setText(detail);
+    }
+}
+
+void MixcutPage::onDraftFinished(bool success, const QString &localPath,
+                                 const QString &error)
+{
+    if (m_draftThread) {
+        m_draftThread->quit();
+        m_draftThread->wait(2000);
+        m_draftThread = nullptr;
+    }
+    m_draftTask = nullptr;
+    if (!success) {
+        m_draftState = 0;
+        if (m_resultDraftButton) {
+            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
+            m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
+            m_resultDraftButton->setEnabled(true);
+        }
+        if (m_resultDraftHint) {
+            m_resultDraftHint->setText(
+                QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"));
+        }
+        emit toastRequested(QStringLiteral("剪映草稿导出失败：%1").arg(error));
+        return;
+    }
+    m_draftState = 2;
+    m_result.draftPath = localPath;
+    m_result.draftGenerated = true;
+    m_resultDraftPath = localPath;
+    // 同步更新首页历史与持久化记录中的草稿路径，重启后仍可直接打开。
+    for (StudioData::MixcutResult &item : m_persistedHistory) {
+        if (item.id == m_result.id) {
+            item.draftPath = localPath;
+            item.draftGenerated = true;
+            break;
+        }
+    }
+    for (StudioData::MixcutResult &item : m_history) {
+        if (item.id == m_result.id) {
+            item.draftPath = localPath;
+            item.draftGenerated = true;
+            break;
+        }
+    }
+    saveHistory();
+    rebuildResult();
+    emit toastRequested(
+        QStringLiteral("剪映草稿已导出，可在剪映「本地草稿」中继续编辑"));
+}
+
+void MixcutPage::openDraftFolder()
+{
+    if (m_resultDraftPath.isEmpty() || !QFileInfo::exists(m_resultDraftPath)) {
+        // 草稿目录被移动或删除时恢复为可重新导出的状态。
+        m_draftState = 0;
+        if (m_resultDraftButton) {
+            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
+            m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
+            m_resultDraftButton->setEnabled(true);
+        }
+        if (m_resultDraftHint) {
+            m_resultDraftHint->setText(
+                QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"));
+        }
+        emit toastRequested(QStringLiteral("草稿目录不存在，请重新导出草稿"));
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(m_resultDraftPath))) {
+        emit toastRequested(QStringLiteral("无法打开草稿文件夹"));
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* 结果                                                                 */
 /* ------------------------------------------------------------------ */
@@ -4230,6 +4380,8 @@ void MixcutPage::rebuildResult()
     m_resultMediaStack = nullptr;
     m_resultVideoView = nullptr;
     m_resultVideoItem = nullptr;
+    m_resultDraftButton = nullptr;
+    m_resultDraftHint = nullptr;
 
     if (!m_hasResult) {
         auto *empty = new QWidget(m_resultScreen);
@@ -4260,6 +4412,8 @@ void MixcutPage::rebuildResult()
     m_playing = false;
     m_playProgress = 0;
     m_playTimer->stop();
+    m_draftState = m_result.draftGenerated ? 2 : 0;
+    m_draftProgress = 100 * (m_draftState == 2 ? 1 : 0);
 
     const StudioData::MixcutVoice voice =
         StudioData::getMixcutVoice(m_result.voiceId);
@@ -4277,8 +4431,8 @@ void MixcutPage::rebuildResult()
     if (!m_result.draftPath.trimmed().isEmpty()) {
         m_resultDraftPath = m_result.draftPath;
     } else {
-        m_resultDraftPath = QDir(baseDir).filePath(
-            QStringLiteral("LiveMix/CapDraft/%1_%2").arg(fileName, m_result.id));
+        m_resultDraftPath = QDir(draftRootDir()).filePath(
+            QStringLiteral("%1_%2").arg(fileName, m_result.id));
     }
     if (!m_resultFilePath.isEmpty()) {
         fileName = QFileInfo(m_resultFilePath).completeBaseName();
@@ -4738,28 +4892,40 @@ void MixcutPage::rebuildResult()
                  m_result.videoCodec.isEmpty() ? QStringLiteral("H.264")
                                                : m_result.videoCodec),
         openFile, output));
-    auto *openDraft = new Button(QStringLiteral("打开草稿"), Button::Ghost, output);
-    openDraft->setCompact(true);
-    openDraft->setLeadingGlyph(Icons::Glyph::Folder);
-    openDraft->setTextColor(Theme::Success);
-    connect(openDraft, &QAbstractButton::clicked, this, [this] {
-        const QString dir = m_result.draftPath.trimmed().isEmpty()
-            ? QFileInfo(m_resultDraftPath).absolutePath()
-            : m_result.draftPath;
-        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(dir))) {
-            emit toastRequested(QStringLiteral("无法打开剪映草稿目录：%1").arg(dir));
+    m_resultDraftButton = new Button(
+        m_draftState == 2 ? QStringLiteral("打开草稿")
+                          : QStringLiteral("导出草稿到剪映"),
+        Button::Default, output);
+    m_resultDraftButton->setCompact(true);
+    m_resultDraftButton->setLeadingGlyph(m_draftState == 2 ? Icons::Glyph::Folder
+                                                           : Icons::Glyph::Scissors);
+    if (m_draftState == 2) {
+        m_resultDraftButton->setTextColor(Theme::Success);
+    }
+    connect(m_resultDraftButton, &QAbstractButton::clicked, this, [this] {
+        if (m_draftState == 2) {
+            openDraftFolder();
+            return;
         }
+        startDraftExport();
     });
-    outputBody->addWidget(makeFileRow(
+    auto *draftRow = makeFileRow(
         Icons::Glyph::Scissors,
         m_result.draftGenerated ? QFileInfo(m_resultDraftPath).fileName()
                                 : QStringLiteral("剪映草稿"),
         QStringLiteral("草稿"),
-        m_result.draftGenerated
+        m_draftState == 2
             ? QStringLiteral("已写入剪映草稿目录，可继续修改文案、配音与镜头")
-            : QStringLiteral("本次草稿下载失败，可稍后在剪映小助手中重新导出"),
-        openDraft, output));
-    openDraft->setEnabled(m_result.draftGenerated);
+            : QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"),
+        m_resultDraftButton, output);
+    m_resultDraftHint = nullptr;
+    for (QLabel *label : draftRow->findChildren<QLabel *>()) {
+        if (label->text().startsWith(QStringLiteral("导出可二次编辑"))) {
+            m_resultDraftHint = label;
+            break;
+        }
+    }
+    outputBody->addWidget(draftRow);
     auto *pathRow = new QWidget(output);
     auto *pathLayout = new QHBoxLayout(pathRow);
     pathLayout->setContentsMargins(0, 2, 0, 0);

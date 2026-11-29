@@ -119,6 +119,8 @@ private:
     void destroyPipeline();
     void loadHistory();
     void saveHistory();
+    // 剪映草稿根目录：取「设置 → 存储与输出 → 剪映草稿目录」。
+    QString draftRootDir() const;
     void startDraftDownload();
     void onDraftProgress(int percent, const QString &detail);
     void onDraftFinished(bool success, const QString &localPath,
@@ -194,7 +196,7 @@ private:
     QThread *m_pipelineThread = nullptr;
     Oral::PipelineService *m_pipelineService = nullptr;
     bool m_pipelineRunning = false;
-    // 结果页「生成草稿」下载任务。
+    // 结果页「导出草稿到剪映」下载任务。
     QThread *m_draftThread = nullptr;
     Oral::DraftDownloadTask *m_draftTask = nullptr;
 

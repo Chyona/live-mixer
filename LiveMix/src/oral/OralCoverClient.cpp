@@ -21,11 +21,12 @@
 namespace {
 
 // 产品指定的封面生成模型。
-constexpr char kModel[] = "doubao-seedream-5-0-flash";
+constexpr char kModel[] = "gemini-3.1-flash-lite-image";
 // 提示词 2 使用与智能口播语义分析一致的文本模型。
 constexpr char kPromptModel[] = "deepseek-flash";
-// 网关同步等待出图；服务器预算约 240 秒，客户端多留余量。
-constexpr int kImageTimeoutMs = 5 * 60 * 1000;
+// Gemini 出图由网关异步轮询，服务器预算 600 秒；客户端多留余量，
+// 避免本地先超时，错过网关返回的 504 image_timeout。
+constexpr int kImageTimeoutMs = 11 * 60 * 1000;
 constexpr int kChatTimeoutMs = 5 * 60 * 1000;
 
 QUrl gatewayUrl(const QString &baseUrl, const QString &pathSuffix)

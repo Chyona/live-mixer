@@ -3410,8 +3410,7 @@ void OralPage::startGeneration()
         QStandardPaths::MoviesLocation);
     const QString outputDir =
         QDir(movies).filePath(QStringLiteral("LiveMix/口播成片"));
-    const QString draftRoot =
-        QDir(movies).filePath(QStringLiteral("LiveMix/CapDraft"));
+    const QString draftRoot = draftRootDir();
     QString cacheDir = QStandardPaths::writableLocation(
         QStandardPaths::CacheLocation);
     if (cacheDir.isEmpty()) {
@@ -4292,8 +4291,8 @@ void OralPage::rebuildResult()
         : m_result.filePath;
     m_resultDraftPath = !m_result.draftPath.isEmpty()
         ? m_result.draftPath
-        : QDir(movies).filePath(
-              QStringLiteral("LiveMix/CapDraft/%1_%2").arg(fileName, m_result.id));
+        : QDir(draftRootDir()).filePath(
+              QStringLiteral("%1_%2").arg(fileName, m_result.id));
     const QString videoFileName = QFileInfo(m_resultFilePath).fileName().isEmpty()
         ? fileName + QStringLiteral(".mp4")
         : QFileInfo(m_resultFilePath).fileName();
@@ -4778,8 +4777,8 @@ void OralPage::rebuildResult()
     auto *draftRightLayout = new QHBoxLayout(draftRight);
     draftRightLayout->setContentsMargins(0, 0, 0, 0);
     draftRightLayout->setSpacing(0);
-    m_resultDraftButton = new Button(QStringLiteral("生成草稿"), Button::Default,
-                                     draftRight);
+    m_resultDraftButton = new Button(QStringLiteral("导出草稿到剪映"),
+                                     Button::Default, draftRight);
     m_resultDraftButton->setCompact(true);
     m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
     if (m_draftState == 2) {
@@ -4803,11 +4802,11 @@ void OralPage::rebuildResult()
         QStringLiteral("草稿"),
         m_draftState == 2
             ? QStringLiteral("已写入剪映草稿目录，可继续修改文案、配音与镜头")
-            : QStringLiteral("生成可二次编辑的剪映草稿"),
+            : QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"),
         draftRight, output);
     m_resultDraftHint = nullptr;
     for (QLabel *label : draftRow->findChildren<QLabel *>()) {
-        if (label->text().startsWith(QStringLiteral("生成可二次编辑"))) {
+        if (label->text().startsWith(QStringLiteral("导出可二次编辑"))) {
             m_resultDraftHint = label;
             break;
         }
@@ -5177,7 +5176,18 @@ void OralPage::openResultVideoPreview()
 void OralPage::openDraftFolder()
 {
     if (m_resultDraftPath.isEmpty() || !QFileInfo::exists(m_resultDraftPath)) {
-        emit toastRequested(QStringLiteral("草稿目录不存在，请重新生成草稿"));
+        // 草稿目录被移动或删除时恢复为可重新导出的状态。
+        m_draftState = 0;
+        if (m_resultDraftButton) {
+            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
+            m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
+            m_resultDraftButton->setEnabled(true);
+        }
+        if (m_resultDraftHint) {
+            m_resultDraftHint->setText(
+                QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"));
+        }
+        emit toastRequested(QStringLiteral("草稿目录不存在，请重新导出草稿"));
         return;
     }
     if (!QDesktopServices::openUrl(QUrl::fromLocalFile(m_resultDraftPath))) {
@@ -5202,6 +5212,14 @@ void OralPage::openExportFolder()
     }
 }
 
+QString OralPage::draftRootDir() const
+{
+    const AppConfig config =
+        m_config ? m_config->config() : ConfigStore::defaults();
+    const QString dir = config.storage.draftDir.trimmed();
+    return dir.isEmpty() ? ConfigStore::defaults().storage.draftDir : dir;
+}
+
 void OralPage::startDraftDownload()
 {
     if (m_draftState == 1) {
@@ -5219,10 +5237,7 @@ void OralPage::startDraftDownload()
         return;
     }
 
-    const QString movies = QStandardPaths::writableLocation(
-        QStandardPaths::MoviesLocation);
-    const QString draftRoot =
-        QDir(movies).filePath(QStringLiteral("LiveMix/CapDraft"));
+    const QString draftRoot = draftRootDir();
     m_draftState = 1;
     m_draftProgress = 0;
     if (m_resultDraftButton) {
@@ -5280,14 +5295,15 @@ void OralPage::onDraftFinished(bool success, const QString &localPath,
     if (!success) {
         m_draftState = 0;
         if (m_resultDraftButton) {
-            m_resultDraftButton->setText(QStringLiteral("生成草稿"));
+            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
             m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
             m_resultDraftButton->setEnabled(true);
         }
         if (m_resultDraftHint) {
-            m_resultDraftHint->setText(QStringLiteral("生成可二次编辑的剪映草稿"));
+            m_resultDraftHint->setText(
+                QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"));
         }
-        emit toastRequested(QStringLiteral("剪映草稿下载失败：%1").arg(error));
+        emit toastRequested(QStringLiteral("剪映草稿导出失败：%1").arg(error));
         return;
     }
     m_draftState = 2;
@@ -5312,7 +5328,7 @@ void OralPage::onDraftFinished(bool success, const QString &localPath,
     saveHistory();
     rebuildResult();
     emit toastRequested(
-        QStringLiteral("剪映草稿已生成，可在剪映「本地草稿」中继续编辑"));
+        QStringLiteral("剪映草稿已导出，可在剪映「本地草稿」中继续编辑"));
 }
 
 void OralPage::updateGenerationClock()
