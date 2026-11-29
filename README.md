@@ -172,7 +172,7 @@ docker exec -it live-mixer /app/envinit reset-password -p 'YourStrongPassword'
 
 | 类型 | 方式 | 说明 |
 |------|------|------|
-| 📱 微信群 | <div align="center"><img src="./assets/LiveMix.jpg" width="200" alt="直播切片 LiveMix Studio 微信交流群"></div> | 直播切片 LiveMix Studio 交流群，扫码加入 |
+| 📱 微信群 | <div align="center"><img src="./assets/wechat-q.jpg" width="200" alt="直播切片 LiveMix Studio 微信交流群"></div> | 直播切片 LiveMix Studio 交流群，扫码加入 |
 | 💬 微信 | <div align="center"><img src="./assets/wechat.png" width="120" alt="微信二维码"></div> | 商务合作 |
 | 📧 邮箱 | taohongmin51@gmail.com | 技术支持 |
 

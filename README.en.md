@@ -172,7 +172,7 @@ docker exec -it live-mixer /app/envinit reset-password -p 'YourStrongPassword'
 
 | Type | Contact | Details |
 |------|------|------|
-| 📱 WeChat group | <div align="center"><img src="./assets/LiveMix.jpg" width="200" alt="LiveMix Studio WeChat group"></div> | Scan to join the LiveMix Studio community |
+| 📱 WeChat group | <div align="center"><img src="./assets/wechat-q.jpg" width="200" alt="LiveMix Studio WeChat group"></div> | Scan to join the LiveMix Studio community |
 | 💬 WeChat | <div align="center"><img src="./assets/wechat.png" width="120" alt="WeChat QR code"></div> | Business inquiries |
 | 📧 Email | taohongmin51@gmail.com | Technical support |
 
