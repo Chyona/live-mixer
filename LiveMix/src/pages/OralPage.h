@@ -196,7 +196,7 @@ private:
     QThread *m_pipelineThread = nullptr;
     Oral::PipelineService *m_pipelineService = nullptr;
     bool m_pipelineRunning = false;
-    // 结果页「导出草稿到剪映」下载任务。
+    // 结果页「导出到剪映」下载任务。
     QThread *m_draftThread = nullptr;
     Oral::DraftDownloadTask *m_draftTask = nullptr;
 

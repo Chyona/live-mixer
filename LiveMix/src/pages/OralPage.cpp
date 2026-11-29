@@ -4777,7 +4777,7 @@ void OralPage::rebuildResult()
     auto *draftRightLayout = new QHBoxLayout(draftRight);
     draftRightLayout->setContentsMargins(0, 0, 0, 0);
     draftRightLayout->setSpacing(0);
-    m_resultDraftButton = new Button(QStringLiteral("导出草稿到剪映"),
+    m_resultDraftButton = new Button(QStringLiteral("导出到剪映"),
                                      Button::Default, draftRight);
     m_resultDraftButton->setCompact(true);
     m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
@@ -5179,7 +5179,7 @@ void OralPage::openDraftFolder()
         // 草稿目录被移动或删除时恢复为可重新导出的状态。
         m_draftState = 0;
         if (m_resultDraftButton) {
-            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
+            m_resultDraftButton->setText(QStringLiteral("导出到剪映"));
             m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
             m_resultDraftButton->setEnabled(true);
         }
@@ -5295,7 +5295,7 @@ void OralPage::onDraftFinished(bool success, const QString &localPath,
     if (!success) {
         m_draftState = 0;
         if (m_resultDraftButton) {
-            m_resultDraftButton->setText(QStringLiteral("导出草稿到剪映"));
+            m_resultDraftButton->setText(QStringLiteral("导出到剪映"));
             m_resultDraftButton->setLeadingGlyph(Icons::Glyph::Scissors);
             m_resultDraftButton->setEnabled(true);
         }
