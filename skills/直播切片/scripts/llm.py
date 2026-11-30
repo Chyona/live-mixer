@@ -14,8 +14,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import http_client as http
-from util import qt_round
+import skills.直播切片.scripts.http_client as http
+from skills.直播切片.scripts.util import qt_round
 
 LLM_MODEL = "qwen3.8-flash"
 LLM_IDLE_TIMEOUT_SECONDS = 5 * 60

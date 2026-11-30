@@ -13,7 +13,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-import locator
+import skills.直播切片.scripts.locator as locator
 
 
 @dataclass

@@ -20,9 +20,9 @@ import shutil
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional
 
-import capcut
-import http_client as http
-from util import (
+import skills.直播切片.scripts.capcut as capcut
+import skills.直播切片.scripts.http_client as http
+from skills.直播切片.scripts.util import (
     hash6,
     is_http_url,
     sanitize_file_component,

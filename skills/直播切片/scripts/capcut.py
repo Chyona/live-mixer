@@ -14,8 +14,8 @@ import os
 import urllib.parse
 from typing import Any, Dict, List, Sequence
 
-import http_client as http
-from util import json_compact
+import skills.直播切片.scripts.http_client as http
+from skills.直播切片.scripts.util import json_compact
 
 CAPCUT_BASE_URL = "https://capcut-mate.jcaigc.cn"
 CAPCUT_API_PREFIX = "/openapi/capcut-mate/v1"

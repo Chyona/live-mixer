@@ -12,9 +12,9 @@ import os
 import time
 from typing import Callable, Optional
 
-import capcut
-import http_client as http
-from util import sanitize_file_component
+import skills.直播切片.scripts.capcut as capcut
+import skills.直播切片.scripts.http_client as http
+from skills.直播切片.scripts.util import sanitize_file_component
 
 POLL_INTERVAL_SECONDS = 3
 FIRST_POLL_DELAY_SECONDS = 1.5

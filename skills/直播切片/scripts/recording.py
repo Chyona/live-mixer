@@ -17,14 +17,14 @@ import time
 import urllib.parse
 from typing import Any, Callable, Dict, Optional
 
-import douyin
-import ffmpeg
-import http_client as http
-import locator
-import probe
-from config import AppConfig
-from store import Store
-from util import (
+import skills.直播切片.scripts.douyin as douyin
+import skills.直播切片.scripts.ffmpeg as ffmpeg
+import skills.直播切片.scripts.http_client as http
+import skills.直播切片.scripts.locator as locator
+import skills.直播切片.scripts.probe as probe
+from skills.直播切片.scripts.config import AppConfig
+from skills.直播切片.scripts.store import Store
+from skills.直播切片.scripts.util import (
     current_ms,
     directory_size,
     hls_playlist_duration_ms,

@@ -7,9 +7,9 @@ import subprocess
 import tempfile
 from typing import List
 
-import locator
-import probe
-from util import hls_playlist_duration_ms
+import skills.直播切片.scripts.locator as locator
+import skills.直播切片.scripts.probe as probe
+from skills.直播切片.scripts.util import hls_playlist_duration_ms
 
 # 与客户端一致：切片重新编码为剪映兼容的 H.264/AAC。
 _CUT_VIDEO_ARGS = [

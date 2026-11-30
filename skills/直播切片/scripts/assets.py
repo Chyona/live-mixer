@@ -17,7 +17,7 @@ import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence
 
-import http_client as http
+import skills.直播切片.scripts.http_client as http
 
 ASSETS_BASE_URL = "https://assets.gogoshine.com"
 ASSETS_API_PREFIX = "/openapi/assets/v1"

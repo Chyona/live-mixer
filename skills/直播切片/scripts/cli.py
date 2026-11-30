@@ -11,23 +11,23 @@ import sys
 import traceback
 from typing import Any, Dict, List, Optional
 
-import asr
-import capcut
-import config as config_module
-import draft_download
-import http_client as http
-import locator
-import pipeline
-import prompts as prompts_module
-import recording
-import selftest
-import video_export
+import skills.直播切片.scripts.asr as asr
+import skills.直播切片.scripts.capcut as capcut
+import skills.直播切片.scripts.config as config_module
+import skills.直播切片.scripts.draft_download as draft_download
+import skills.直播切片.scripts.http_client as http
+import skills.直播切片.scripts.locator as locator
+import skills.直播切片.scripts.pipeline as pipeline
+import skills.直播切片.scripts.prompts as prompts_module
+import skills.直播切片.scripts.recording as recording
+import skills.直播切片.scripts.selftest as selftest
+import skills.直播切片.scripts.video_export as video_export
 
-from config import AppConfig
-from prompts import PromptEntry
-from store import Store
-from util import current_ms, format_duration
-from version import __version__
+from skills.直播切片.scripts.config import AppConfig
+from skills.直播切片.scripts.prompts import PromptEntry
+from skills.直播切片.scripts.store import Store
+from skills.直播切片.scripts.util import current_ms, format_duration
+from skills.直播切片.scripts.version import __version__
 
 
 def _emit(payload: Dict[str, Any]) -> None:
@@ -348,7 +348,7 @@ def command_transcribe(args: argparse.Namespace) -> int:
             os.makedirs(work_dir, exist_ok=True)
             audio_path = os.path.join(work_dir, "audio.mp3")
             progress("正在提取 MP3 音频…")
-            import ffmpeg as ffmpeg_module
+            import skills.直播切片.scripts.ffmpeg as ffmpeg_module
             ffmpeg_module.extract_mp3(
                 media_path, audio_path,
                 ffmpeg_configured=cfg.recording.ffmpeg_path,

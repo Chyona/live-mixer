@@ -20,16 +20,16 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import assets
-import asr
-import capcut
-import caption
-import ffmpeg
-import llm
-import probe
-from config import AppConfig
-from prompts import PromptEntry
-from store import Store
-from util import (
+import skills.直播切片.scripts.asr as asr
+import skills.直播切片.scripts.capcut as capcut
+import skills.直播切片.scripts.caption as caption
+import skills.直播切片.scripts.ffmpeg as ffmpeg
+import skills.直播切片.scripts.llm as llm
+import skills.直播切片.scripts.probe as probe
+from skills.直播切片.scripts.config import AppConfig
+from skills.直播切片.scripts.prompts import PromptEntry
+from skills.直播切片.scripts.store import Store
+from skills.直播切片.scripts.util import (
     RandomSource,
     current_ms,
     format_duration,
