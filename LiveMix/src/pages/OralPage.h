@@ -54,6 +54,8 @@ public:
 signals:
     void toastRequested(const QString &message);
     void navigateRequested(const QString &pageId);
+    // 导出到剪映时未找到剪映草稿目录，请主窗口引导用户到设置页配置。
+    void draftDirectoryConfigureRequested();
     // 素材预览：由主窗口弹出视频播放或图片预览。
     void previewRequested(const QString &title, const QString &filePath,
                           bool video);
@@ -120,6 +122,7 @@ private:
     void loadHistory();
     void saveHistory();
     // 剪映草稿根目录：取「设置 → 存储与输出 → 剪映草稿目录」。
+    // 为空表示尚未检测到，导出前会再探测一次。
     QString draftRootDir() const;
     void startDraftDownload();
     void onDraftProgress(int percent, const QString &detail);

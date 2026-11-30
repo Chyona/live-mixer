@@ -4218,8 +4218,7 @@ QString MixcutPage::draftRootDir() const
 {
     const AppConfig config =
         m_config ? m_config->config() : ConfigStore::defaults();
-    const QString dir = config.storage.draftDir.trimmed();
-    return dir.isEmpty() ? ConfigStore::defaults().storage.draftDir : dir;
+    return config.storage.draftDir.trimmed();
 }
 
 void MixcutPage::startDraftExport()
@@ -4236,6 +4235,18 @@ void MixcutPage::startDraftExport()
     if (m_result.draftId.isEmpty()) {
         emit toastRequested(QStringLiteral(
             "这条结果没有可导出的剪映草稿，请重新生成并选择「成片 + 剪映草稿」"));
+        return;
+    }
+    QString draftRoot = draftRootDir();
+    if (draftRoot.isEmpty() && m_config) {
+        // 用户可能刚打开过剪映生成了草稿目录，导出前再探测一次。
+        draftRoot = m_config->ensureDraftDirectory();
+    }
+    if (draftRoot.isEmpty()) {
+        emit toastRequested(QStringLiteral(
+            "未找到剪映草稿目录，请先打开一次剪映，"
+            "再在「设置 → 存储与输出」中选择草稿目录"));
+        emit draftDirectoryConfigureRequested();
         return;
     }
 
@@ -4260,7 +4271,7 @@ void MixcutPage::startDraftExport()
         ? m_result.projectName
         : m_result.title;
     auto *task =
-        new Oral::DraftDownloadTask(m_result.draftId, title, draftRootDir());
+        new Oral::DraftDownloadTask(m_result.draftId, title, draftRoot);
     auto *thread = new QThread;
     task->moveToThread(thread);
     connect(thread, &QThread::started, task, &Oral::DraftDownloadTask::run);

@@ -57,6 +57,8 @@ public:
 signals:
     void toastRequested(const QString &message);
     void navigateRequested(const QString &pageId);
+    // 导出到剪映时未找到剪映草稿目录，请主窗口引导用户到设置页配置。
+    void draftDirectoryConfigureRequested();
     void taskStatusChanged(const QString &text, bool running);
     // 音色示例音的播放状态变化，音色库与工作台音色卡同步刷新。
     void voiceSampleChanged();
@@ -128,6 +130,7 @@ private:
     void loadHistory();
     void saveHistory();
     // 剪映草稿根目录：取「设置 → 存储与输出 → 剪映草稿目录」。
+    // 为空表示尚未检测到，导出前会再探测一次。
     QString draftRootDir() const;
     // 结果页按需导出剪映草稿（流水线自动下载失败后也可重试）。
     void startDraftExport();
