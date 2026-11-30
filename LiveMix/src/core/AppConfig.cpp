@@ -1,5 +1,7 @@
 #include "AppConfig.h"
 
+#include "DraftDirectory.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -11,10 +13,21 @@
 
 namespace {
 
-constexpr int kConfigVersion = 4;
+constexpr int kConfigVersion = 5;
 
 // 旧版本的默认缓存上限；升级到 v2 时把仍为该值的配置迁移到新的 100GB 默认。
 constexpr int kLegacyCacheLimitGb = 10;
+
+// v4 及更早版本的剪映草稿默认输出目录。v5 起改为自动探测剪映草稿根目录，
+// 升级时把这个旧默认值视为「未配置」，重新探测。
+QString legacyDraftDirectory()
+{
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    if (dir.isEmpty()) {
+        dir = QDir::homePath();
+    }
+    return QDir::cleanPath(QDir(dir).filePath(QStringLiteral("LiveMix/CapDraft")));
+}
 
 QString moviesDirectory()
 {
@@ -32,6 +45,21 @@ QString cacheDirectory()
         dir = QDir(QDir::tempPath()).filePath(QStringLiteral("LiveMix"));
     }
     return dir;
+}
+
+// 配置里没有草稿目录时，按平台规则自动探测剪映草稿根目录。
+// 找不到时保持为空，导出草稿时再引导用户配置。
+bool detectDraftDirectoryIfPossible(AppConfig *config)
+{
+    if (!config->storage.draftDir.trimmed().isEmpty()) {
+        return false;
+    }
+    const QString detected = DraftDirectory::detectJianyingDraftRoot();
+    if (detected.isEmpty()) {
+        return false;
+    }
+    config->storage.draftDir = detected;
+    return true;
 }
 
 QString stringValue(const QJsonObject &object, const QString &key, const QString &fallback)
@@ -167,7 +195,9 @@ AppConfig ConfigStore::defaults()
     const QString movies = moviesDirectory();
     config.storage.recordingDir = QDir(movies).filePath(QStringLiteral("LiveMix/Recordings"));
     config.storage.exportDir = QDir(movies).filePath(QStringLiteral("LiveMix/Exports"));
-    config.storage.draftDir = QDir(movies).filePath(QStringLiteral("LiveMix/CapDraft"));
+    // 剪映草稿目录不写死默认值：启动时自动探测剪映草稿根目录，
+    // 未找到时保持为空，导出草稿时引导用户配置。
+    config.storage.draftDir.clear();
     config.storage.cacheDir = cacheDirectory();
     return config;
 }
@@ -184,15 +214,17 @@ AppConfig ConfigStore::normalized(const AppConfig &config)
     if (result.storage.exportDir.trimmed().isEmpty()) {
         result.storage.exportDir = fallback.storage.exportDir;
     }
-    if (result.storage.draftDir.trimmed().isEmpty()) {
-        result.storage.draftDir = fallback.storage.draftDir;
-    }
     if (result.storage.cacheDir.trimmed().isEmpty()) {
         result.storage.cacheDir = fallback.storage.cacheDir;
     }
     result.storage.recordingDir = QDir::cleanPath(result.storage.recordingDir);
     result.storage.exportDir = QDir::cleanPath(result.storage.exportDir);
-    result.storage.draftDir = QDir::cleanPath(result.storage.draftDir);
+    // 空字符串表示「尚未找到剪映草稿目录」，清理路径时不能写成 "."。
+    if (result.storage.draftDir.trimmed().isEmpty()) {
+        result.storage.draftDir.clear();
+    } else {
+        result.storage.draftDir = QDir::cleanPath(result.storage.draftDir);
+    }
     result.storage.cacheDir = QDir::cleanPath(result.storage.cacheDir);
     result.storage.cacheLimitGb = qBound(1, result.storage.cacheLimitGb, 1000);
 
@@ -235,6 +267,8 @@ bool ConfigStore::load(QString *error)
 
     QFile file(m_filePath);
     if (!file.exists()) {
+        // 首次启动：先尝试自动识别剪映草稿目录，找不到就保持为空。
+        detectDraftDirectoryIfPossible(&m_config);
         return save(error);
     }
     if (!file.open(QIODevice::ReadOnly)) {
@@ -270,6 +304,12 @@ bool ConfigStore::load(QString *error)
         pathValue(storage, QStringLiteral("exportDir"), loaded.storage.exportDir);
     loaded.storage.draftDir =
         pathValue(storage, QStringLiteral("draftDir"), loaded.storage.draftDir);
+    // v5 起默认草稿目录改为自动探测剪映草稿根目录。旧版本写入的
+    // LiveMix/CapDraft 是当时的默认值，升级时视为未配置并重新探测。
+    if (fileVersion < 5 && !loaded.storage.draftDir.trimmed().isEmpty()
+        && QDir::cleanPath(loaded.storage.draftDir) == legacyDraftDirectory()) {
+        loaded.storage.draftDir.clear();
+    }
     loaded.storage.cacheDir =
         pathValue(storage, QStringLiteral("cacheDir"), loaded.storage.cacheDir);
     loaded.storage.cacheLimitGb =
@@ -343,6 +383,10 @@ bool ConfigStore::load(QString *error)
         general, QStringLiteral("systemNotifications"), loaded.general.systemNotifications);
 
     m_config = normalized(loaded);
+    if (detectDraftDirectoryIfPossible(&m_config)) {
+        // 自动识别结果立即落盘；探测失败则保持为空，导出时再引导配置。
+        save(nullptr);
+    }
     return true;
 }
 
@@ -385,4 +429,17 @@ bool ConfigStore::save(QString *error)
     QFile::setPermissions(m_filePath, QFile::ReadOwner | QFile::WriteOwner);
 #endif
     return true;
+}
+
+QString ConfigStore::ensureDraftDirectory()
+{
+    const QString current = m_config.storage.draftDir.trimmed();
+    if (!current.isEmpty()) {
+        return QDir::cleanPath(current);
+    }
+    if (!detectDraftDirectoryIfPossible(&m_config)) {
+        return QString();
+    }
+    save(nullptr);
+    return m_config.storage.draftDir;
 }

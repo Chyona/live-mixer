@@ -1094,6 +1094,8 @@ void MainWindow::wireSignals()
     if (m_oral) {
         connect(m_oral, &OralPage::toastRequested, this, &MainWindow::showToast);
         connect(m_oral, &OralPage::navigateRequested, this, &MainWindow::navigateTo);
+        connect(m_oral, &OralPage::draftDirectoryConfigureRequested, this,
+                &MainWindow::showDraftDirectorySettings);
         connect(m_oral, &OralPage::previewRequested, this,
                 [this](const QString &title, const QString &filePath, bool video) {
                     if (!m_modalOverlay) {
@@ -1124,6 +1126,8 @@ void MainWindow::wireSignals()
         connect(m_mixcut, &MixcutPage::toastRequested, this, &MainWindow::showToast);
         connect(m_mixcut, &MixcutPage::navigateRequested, this,
                 &MainWindow::navigateTo);
+        connect(m_mixcut, &MixcutPage::draftDirectoryConfigureRequested, this,
+                &MainWindow::showDraftDirectorySettings);
         connect(m_mixcut, &MixcutPage::taskStatusChanged, this,
                 [this](const QString &text, bool running) {
                     if (running) {
@@ -1247,10 +1251,8 @@ void MainWindow::wireSignals()
     connect(m_dashboard, &DashboardPage::addSourceRequested, this,
             [this] { openAddSource(QStringLiteral("link")); });
     connect(m_dashboard, &DashboardPage::openDraftDirRequested, this, [this] {
-        const AppConfig config = m_configStore ? m_configStore->config() : AppConfig();
-        const QString draftDir = config.storage.draftDir.trimmed();
+        const QString draftDir = resolveDraftDirectoryForExport();
         if (draftDir.isEmpty()) {
-            showToast(QStringLiteral("尚未配置剪映草稿目录，请到「设置 → 存储与输出」填写。"));
             return;
         }
         if (!QDir().mkpath(draftDir)) {
@@ -2104,6 +2106,33 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
     thread->start();
 }
 
+QString MainWindow::resolveDraftDirectoryForExport()
+{
+    if (m_configStore) {
+        QString draftDir = m_configStore->config().storage.draftDir.trimmed();
+        if (draftDir.isEmpty()) {
+            // 用户可能刚打开过剪映生成了草稿目录，导出前再探测一次。
+            draftDir = m_configStore->ensureDraftDirectory();
+        }
+        if (!draftDir.isEmpty()) {
+            return draftDir;
+        }
+    }
+
+    showToast(QStringLiteral("未找到剪映草稿目录，请先打开一次剪映，"
+                             "再在「设置 → 存储与输出」中选择草稿目录"));
+    showDraftDirectorySettings();
+    return QString();
+}
+
+void MainWindow::showDraftDirectorySettings()
+{
+    if (m_settings) {
+        m_settings->showStoragePane();
+    }
+    navigateTo(QStringLiteral("settings"));
+}
+
 void MainWindow::requestDraftDownload(qint64 draftRowId)
 {
     if (!m_repository || !m_repository->isOpen() || !m_downloads) {
@@ -2118,10 +2147,8 @@ void MainWindow::requestDraftDownload(qint64 draftRowId)
         return;
     }
 
-    const AppConfig config = m_configStore ? m_configStore->config() : AppConfig();
-    const QString draftDir = config.storage.draftDir.trimmed();
+    const QString draftDir = resolveDraftDirectoryForExport();
     if (draftDir.isEmpty()) {
-        showToast(QStringLiteral("尚未配置剪映草稿目录，请到「设置 → 存储与输出」填写。"));
         return;
     }
 
@@ -2206,10 +2233,8 @@ void MainWindow::requestDraftBatch(const QVector<qint64> &draftRowIds)
         showToast(QStringLiteral("已有批量导出成片正在进行，请等待完成或先停止"));
         return;
     }
-    const AppConfig config = m_configStore ? m_configStore->config() : AppConfig();
-    const QString draftDir = config.storage.draftDir.trimmed();
+    const QString draftDir = resolveDraftDirectoryForExport();
     if (draftDir.isEmpty()) {
-        showToast(QStringLiteral("尚未配置剪映草稿目录，请到「设置 → 存储与输出」填写。"));
         return;
     }
 

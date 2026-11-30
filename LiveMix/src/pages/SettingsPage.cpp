@@ -2,6 +2,7 @@
 
 #include "../core/AppConfig.h"
 #include "../core/Brand.h"
+#include "../core/DraftDirectory.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
 
@@ -9,6 +10,7 @@
 #include <QDir>
 #include <QEnterEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIntValidator>
@@ -462,13 +464,18 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
         sideLayout->addWidget(button);
     }
     // 全部按钮创建完成后再接线：每个 handler 都要持有完整列表，才能清掉其余项的高亮。
+    m_selectPane = [navButtons, stack](int index) {
+        for (int i = 0; i < navButtons.size(); ++i) {
+            navButtons[i]->setActive(i == index);
+        }
+        stack->setCurrentIndex(index);
+    };
     for (int index = 0; index < navButtons.size(); ++index) {
         connect(navButtons[index], &QAbstractButton::clicked, this,
-                [index, navButtons, stack] {
-                    for (int i = 0; i < navButtons.size(); ++i) {
-                        navButtons[i]->setActive(i == index);
+                [this, index] {
+                    if (m_selectPane) {
+                        m_selectPane(index);
                     }
-                    stack->setCurrentIndex(index);
                 });
     }
     sideLayout->addStretch(1);
@@ -542,16 +549,38 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
     Pane storagePane = makePane(stack);
     QVBoxLayout *storageLayout = storagePane.layout;
 
-    auto chooseDirectory = [this](InputField *input) {
-        const QString selected = QFileDialog::getExistingDirectory(
-            this, QStringLiteral("选择目录"), input->text());
-        if (!selected.isEmpty()) {
-            input->setText(QDir::toNativeSeparators(selected));
+    auto chooseDirectory = [this](InputField *input, bool isDraftDir) {
+        QString startDir = input->text().trimmed();
+        if (startDir.isEmpty() && isDraftDir) {
+            // 优先定位到剪映默认草稿目录附近，目录不存在时退回其上级。
+            startDir = DraftDirectory::defaultDraftRootHint();
+            if (!QFileInfo(startDir).isDir()) {
+                startDir = QFileInfo(startDir).absolutePath();
+            }
         }
+        if (!QFileInfo(startDir).isDir()) {
+            startDir = QDir::homePath();
+        }
+        const QString selected = QFileDialog::getExistingDirectory(
+            this, QStringLiteral("选择目录"), startDir);
+        if (selected.isEmpty()) {
+            return;
+        }
+        if (!isDraftDir) {
+            input->setText(QDir::toNativeSeparators(selected));
+            return;
+        }
+        // 用户常会选中草稿根目录的上级或某份草稿的子目录，尽量自动定位到
+        // 真正的 com.lveditor.draft 根目录；无法识别时保留用户选择的路径。
+        const QString draftRoot = DraftDirectory::resolveJianyingDraftRoot(selected);
+        input->setText(QDir::toNativeSeparators(
+            draftRoot.isEmpty() ? selected : draftRoot));
     };
-    auto pathRow = [chooseDirectory](InputField *input, QWidget *parent) {
-        return makePathRow(input, parent,
-                           [chooseDirectory, input] { chooseDirectory(input); });
+    auto pathRow = [chooseDirectory](InputField *input, QWidget *parent,
+                                     bool isDraftDir = false) {
+        return makePathRow(input, parent, [chooseDirectory, input, isDraftDir] {
+            chooseDirectory(input, isDraftDir);
+        });
     };
     auto cleanedPath = [](const QString &text, const QString &fallback) {
         const QString trimmed = text.trimmed();
@@ -571,10 +600,14 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
 
     auto *draftInput = new InputField(storagePane.content);
     draftInput->setText(QDir::toNativeSeparators(config.storage.draftDir));
+    draftInput->setPlaceholder(QStringLiteral("未检测到，请选择剪映的 com.lveditor.draft 目录"));
+    m_draftInput = draftInput;
     auto *draftField = makeField(
-        QStringLiteral("剪映草稿输出目录"), pathRow(draftInput, storagePane.content),
-        QStringLiteral("生成的剪映草稿包输出到此目录，可直接拖入剪映继续后期。"), false,
-        storagePane.content);
+        QStringLiteral("剪映草稿输出目录"),
+        pathRow(draftInput, storagePane.content, true),
+        QStringLiteral("默认自动检测剪映草稿根目录；未检测到时请先打开一次剪映，"
+                       "或手动选择含 root_meta_info.json 的 com.lveditor.draft 目录。"),
+        false, storagePane.content);
     storageLayout->addWidget(draftField, 0, Qt::AlignLeft);
     storageLayout->addSpacing(16);
 
@@ -1382,4 +1415,16 @@ void SettingsPage::setPrompts(const QVector<PromptEntry> &prompts)
         m_promptSelect->setCurrentIndex(index);
     }
     m_promptSelect->blockSignals(false);
+}
+
+void SettingsPage::showStoragePane()
+{
+    // 导出前的自动探测可能刚写入新的草稿目录，进入设置时同步刷新输入框。
+    if (m_draftInput && m_config) {
+        m_draftInput->setText(
+            QDir::toNativeSeparators(m_config->config().storage.draftDir));
+    }
+    if (m_selectPane) {
+        m_selectPane(1);
+    }
 }

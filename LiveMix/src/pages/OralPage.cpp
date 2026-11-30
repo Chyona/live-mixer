@@ -5165,8 +5165,7 @@ QString OralPage::draftRootDir() const
 {
     const AppConfig config =
         m_config ? m_config->config() : ConfigStore::defaults();
-    const QString dir = config.storage.draftDir.trimmed();
-    return dir.isEmpty() ? ConfigStore::defaults().storage.draftDir : dir;
+    return config.storage.draftDir.trimmed();
 }
 
 void OralPage::startDraftDownload()
@@ -5186,7 +5185,18 @@ void OralPage::startDraftDownload()
         return;
     }
 
-    const QString draftRoot = draftRootDir();
+    QString draftRoot = draftRootDir();
+    if (draftRoot.isEmpty() && m_config) {
+        // 用户可能刚打开过剪映生成了草稿目录，导出前再探测一次。
+        draftRoot = m_config->ensureDraftDirectory();
+    }
+    if (draftRoot.isEmpty()) {
+        emit toastRequested(QStringLiteral(
+            "未找到剪映草稿目录，请先打开一次剪映，"
+            "再在「设置 → 存储与输出」中选择草稿目录"));
+        emit draftDirectoryConfigureRequested();
+        return;
+    }
     m_draftState = 1;
     m_draftProgress = 0;
     if (m_resultDraftButton) {

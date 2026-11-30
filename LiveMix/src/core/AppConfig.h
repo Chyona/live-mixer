@@ -88,6 +88,10 @@ public:
     bool load(QString *error = nullptr);
     bool save(QString *error = nullptr);
 
+    // 草稿输出目录：已配置时原样返回；为空时重新探测剪映草稿根目录，
+    // 探测成功会写入内存配置并持久化。仍找不到返回空字符串。
+    QString ensureDraftDirectory();
+
     static QString defaultFilePath();
     static AppConfig defaults();
 

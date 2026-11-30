@@ -99,6 +99,10 @@ private:
                            const QString &promptLabel,
                            int targetClipCount = -1);
     void openVideoPreview(qint64 sourceId);
+    // 草稿导出前解析草稿输出目录：未配置时重新自动探测，
+    // 仍找不到则引导用户到「设置 → 存储与输出」配置。
+    QString resolveDraftDirectoryForExport();
+    void showDraftDirectorySettings();
     void requestDraftDownload(qint64 draftRowId);
     void showDraftDownloadDialog(qint64 draftRowId);
     void requestDraftBatch(const QVector<qint64> &draftRowIds);
