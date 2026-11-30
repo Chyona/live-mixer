@@ -65,7 +65,8 @@ struct CapCutCaption
 
 struct CapCutCaptionStyle
 {
-    QString font; // 空表示剪映默认字体
+    // 默认使用「抖音美好体」；置空则回落到剪映草稿的默认字体。
+    QString font = QStringLiteral("抖音美好体");
     int fontSize = 12;
     QString textColor = QStringLiteral("#FFFFFF");
     QString borderColor;
@@ -75,7 +76,7 @@ struct CapCutCaptionStyle
     double transformX = 0.0;
     double transformY = 0.0;
     bool bold = false;
-    bool hasShadow = false;
+    bool hasShadow = true; // 字幕文本阴影默认开启
     bool hasBackground = false;
     QString backgroundColor = QStringLiteral("#000000");
     double backgroundAlpha = 0.5;
