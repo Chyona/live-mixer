@@ -5,7 +5,7 @@ description_zh: 当用户想用一段真人口播视频和相关素材（图片/
 description_en: "Turn a talking-head video plus related image/video materials into a fully packaged short video exactly like LiveMix Studio's Smart Oral feature: remove filler words and long silences, optional local voice denoise, Doubao ASR with word timing, DeepSeek semantic segmentation and material understanding, automatic B-Roll planning, keyword captions, opening title, AI-generated cover poster, BGM and SFX, then cloud render through CapCut Mate and download the Jianying/CapCut draft. Python-only scripts, parameter-for-parameter parity with the LiveMix client. Triggers: smart oral, talking head, oral video, B-roll, auto captions, filler removal, voice denoise, cover poster, Jianying draft, LiveMix."
 slug: livemix-oral
 version: 1.0.0
-display_name: 智能口播
+display_name: 智能口播助手
 display_name_en: Smart Oral
 summary: 逐参数复刻 LiveMix Studio 的智能口播：口播视频 + 相关素材 → 剪气口/降噪 → ASR → 语义与素材理解 → 自动 B-Roll → 字幕/封面/BGM/音效 → MP4 成片与剪映草稿。所有内容参数使用客户端默认值，脚本全部为 Python 标准库实现。
 tags:
