@@ -1019,7 +1019,7 @@ public:
         // 六列网格下上传入口随行高自适应；空状态保持与素材卡一致的最小高度。
         setMinimumHeight(56);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        setToolTip(QStringLiteral("添加相关素材"));
+        setToolTip(QStringLiteral("添加相关素材（可选）"));
     }
 
 protected:
@@ -1593,7 +1593,7 @@ QWidget *OralPage::buildHubHeader()
 {
     auto *header = new PageHeader(
         QStringLiteral("智能口播"),
-        QStringLiteral("上传真人口播与相关素材，选择包装模板，一键成片。"),
+        QStringLiteral("上传真人口播（相关素材可选），选择包装模板，一键成片。"),
         m_hubScreen);
     header->layout()->setContentsMargins(0, 0, 0, 16);
     auto *newChip = new Chip(QStringLiteral("新功能"), Chip::Ai, header);
@@ -1626,7 +1626,7 @@ QWidget *OralPage::buildHubHero()
                                     QFont::DemiBold, Theme::Text1, left));
     leftLayout->addSpacing(4);
     auto *description = Ui::label(
-        QStringLiteral("上传一段真人口播和相关素材，AI 理解内容后自动插入画面、字幕与节奏包装，直接生成可发布的成片。"),
+        QStringLiteral("上传一段真人口播即可开始；产品、场景等相关素材可选，AI 理解内容后自动生成画面、字幕与节奏包装。"),
         11, QFont::Normal, Theme::Text2, left);
     description->setWordWrap(true);
     description->setMaximumWidth(360);
@@ -1694,10 +1694,10 @@ QWidget *OralPage::buildHubProcessPanel()
     };
     const QVector<StepInfo> steps = {
         {QStringLiteral("上传素材"),
-         QStringLiteral("一段真人口播，加上产品、场景等相关素材。"),
+         QStringLiteral("一段真人口播即可开始；产品、场景等素材可按需添加。"),
          Icons::Glyph::Upload},
         {QStringLiteral("包装设置"),
-         QStringLiteral("6 套模板任选，字幕、B-Roll 与音乐自动适配。"),
+         QStringLiteral("7 套模板任选，字幕、B-Roll 与音乐自动适配。"),
          Icons::Glyph::Palette},
         {QStringLiteral("一键成片"),
          QStringLiteral("AI 理解内容、匹配画面并渲染，完成后自动下载。"),
@@ -1851,9 +1851,10 @@ QWidget *OralPage::createTemplateCard(const QString &templateId, bool selected,
     texts->addWidget(tags);
     layout->addLayout(texts, 1);
     card->contentLayout()->addWidget(row);
-    if (templateId != QLatin1String("clean")) {
+    if (templateId != QLatin1String("clean")
+        && templateId != QLatin1String("admissions")) {
         card->setToolTip(QStringLiteral(
-            "当前版本仅开放「清透讲解」模板，其它模板即将上线"));
+            "当前版本仅开放「清透讲解」「升学规划」模板，其它模板即将上线"));
     }
     connect(card, &Card::clicked, this,
             [this, templateId] { chooseTemplate(templateId); });
@@ -2102,7 +2103,7 @@ QWidget *OralPage::buildSetupHeader()
     titles->addLayout(titleLine);
     auto *description = Ui::label(
         m_project.step == 1
-            ? QStringLiteral("添加一段真人口播和相关素材，AI 会先理解内容，再按模板完成包装。")
+            ? QStringLiteral("添加一段真人口播（相关素材可选），AI 会先理解内容，再按模板完成包装。")
             : QStringLiteral("选择包装模板和细节，AI 会按口播节奏清理气口、生成字幕、B-Roll 与音乐。"),
         11, QFont::Normal, Theme::Text2, header);
     description->setWordWrap(true);
@@ -2137,7 +2138,7 @@ QWidget *OralPage::buildSetupHeader()
     auto *rail = new Studio::StepRail(header);
     rail->setSteps({QStringLiteral("上传素材"), QStringLiteral("包装设置"),
                     QStringLiteral("生成成片")},
-                   {QStringLiteral("口播 + 相关素材"), QStringLiteral("模板与输出"),
+                   {QStringLiteral("口播（素材可选）"), QStringLiteral("模板与输出"),
                     QStringLiteral("AI 自动包装")});
     rail->setActiveStep(m_project.step);
     connect(rail, &Studio::StepRail::stepSelected, this, [this](int step) {
@@ -2161,7 +2162,7 @@ QWidget *OralPage::buildSetupStepOne()
         auto *note = new Studio::Note(
             QStringLiteral(
                 "<b style=\"color:%1\">已载入示例口播</b>：这段口播已经过 ASR 识别；"
-                "添加至少 1 个相关素材即可体验 AI 包装，替换口播后会重新识别。")
+                "也可以直接下一步：只有口播视频时，AI 会按口播画面生成字幕与节奏。")
                 .arg(Theme::Text1.name()),
             Studio::Note::Ai);
         auto *clear = new LinkLabel(QStringLiteral("清空示例"), note);
@@ -2290,7 +2291,7 @@ QWidget *OralPage::buildSetupStepOne()
     sourceBody->addStretch(1);
 
     auto *materialsCard = new MediaDropCard(
-        Icons::Glyph::Image, QStringLiteral("相关素材"),
+        Icons::Glyph::Image, QStringLiteral("相关素材（可选）"),
         QStringLiteral("%1 个").arg(m_project.materials.size()),
         QStringLiteral("可将图片或视频拖到这里添加素材"),
         [this](const QStringList &paths) { addMaterials(paths); }, grid);
@@ -2304,7 +2305,7 @@ QWidget *OralPage::buildSetupStepOne()
     auto *materialsBody = materialsCard->bodyLayout();
     materialsBody->setSpacing(0);
     auto *materialsHint = Ui::label(
-        QStringLiteral("添加与口播内容相关的产品、场景或细节素材，"
+        QStringLiteral("可选：添加与口播内容相关的产品、场景或细节素材，"
                        "AI 会按语义自动匹配并插入画面。"),
         10, QFont::Normal, Theme::Text3, materialsCard);
     materialsHint->setWordWrap(true);
@@ -2343,7 +2344,7 @@ QWidget *OralPage::buildSetupStepOne()
     layout->addWidget(grid);
     layout->addSpacing(12);
     layout->addWidget(new Studio::Note(
-        QStringLiteral("上传后 AI 会先识别口播，再按语义选择素材位置。你可以在下一步选择包装模板、字幕样式与 B-Roll 密度，全部设置都可在生成前调整。")));
+        QStringLiteral("上传后 AI 会先识别口播；相关素材可选，添加后会按语义插入画面。你可以在下一步选择包装模板、字幕样式与 B-Roll 密度，全部设置都可在生成前调整。")));
     // 多余高度留在页面底部，让两张卡片保持内容高度，不被拉满整页。
     layout->addStretch(1);
     return content;
@@ -2448,8 +2449,11 @@ QWidget *OralPage::buildSetupStepTwo()
                                        QFont::Medium, Theme::Text2, options));
     densityHead->addStretch(1);
     densityHead->addWidget(monoLabel(
-        QStringLiteral("%1 处").arg(StudioData::oralBrollCount(m_project.density)), 9,
-        Theme::Text3, options));
+        m_project.materials.isEmpty()
+            ? QStringLiteral("未添加素材")
+            : QStringLiteral("%1 处")
+                  .arg(StudioData::oralBrollCount(m_project.density)),
+        9, Theme::Text3, options));
     densityColumn->addLayout(densityHead);
     auto *density = new Studio::SegmentedControl(options);
     density->setOptions({QStringLiteral("少"), QStringLiteral("适中"),
@@ -2457,6 +2461,8 @@ QWidget *OralPage::buildSetupStepTwo()
                         {QStringLiteral("8 处"), QStringLiteral("12 处"),
                          QStringLiteral("16 处")});
     density->setCompact(true);
+    // 没有相关素材时 B-Roll 不会生效，禁用密度选择避免误解。
+    density->setEnabled(!m_project.materials.isEmpty());
     density->setCurrentIndex(m_project.density == StudioData::OralDensity::Low
                                  ? 0
                                  : (m_project.density
@@ -2471,11 +2477,14 @@ QWidget *OralPage::buildSetupStepTwo()
     });
     densityColumn->addWidget(density);
     auto *densityHint = Ui::label(
-        m_project.density == StudioData::OralDensity::Low
-            ? QStringLiteral("保留更多口播原画面，适合强信任内容。")
-            : (m_project.density == StudioData::OralDensity::High
-                   ? QStringLiteral("更多素材画面，节奏更紧凑，适合带货。")
-                   : QStringLiteral("口播与素材穿插，兼顾信息密度与真实感。")),
+        m_project.materials.isEmpty()
+            ? QStringLiteral("未添加相关素材，本次成片不插入 B-Roll；"
+                             "也可以返回上一步补充素材。")
+            : (m_project.density == StudioData::OralDensity::Low
+                   ? QStringLiteral("保留更多口播原画面，适合强信任内容。")
+                   : (m_project.density == StudioData::OralDensity::High
+                          ? QStringLiteral("更多素材画面，节奏更紧凑，适合带货。")
+                          : QStringLiteral("口播与素材穿插，兼顾信息密度与真实感。"))),
         9, QFont::Normal, Theme::Text3, options);
     densityHint->setWordWrap(true);
     densityColumn->addWidget(densityHint);
@@ -2807,20 +2816,30 @@ QWidget *OralPage::buildSetupFooter()
     layout->setContentsMargins(22, 0, 22, 0);
     layout->setSpacing(12);
 
-    const bool ready = m_project.hasSource && !m_project.materials.isEmpty();
+    // 相关素材是可选项：只有口播视频也可以进入包装设置并成片。
+    const bool ready = m_project.hasSource;
     auto *texts = new QVBoxLayout;
     texts->setContentsMargins(0, 0, 0, 0);
     texts->setSpacing(1);
     auto *summary = new ElidedLabel(
         m_project.step == 1
-            ? (ready ? QStringLiteral("素材已就绪，AI 将先识别口播，再按语义匹配素材")
-                     : QStringLiteral("至少需要 1 段口播视频和 1 个相关素材"))
-            : QStringLiteral("成片时长以生成为准 · %1 处 B-Roll · %2 · %3")
-                  .arg(QString::number(
-                           StudioData::oralBrollCount(m_project.density)),
-                       m_project.ratio,
-                       m_project.outputBoth ? QStringLiteral("成片 + 剪映草稿")
-                                            : QStringLiteral("成片 MP4")),
+            ? (ready ? (m_project.materials.isEmpty()
+                            ? QStringLiteral("只有口播视频也可以继续，AI 会按口播生成字幕与节奏")
+                            : QStringLiteral("素材已就绪，AI 将先识别口播，再按语义匹配素材"))
+                     : QStringLiteral("至少需要 1 段口播视频（相关素材可选）"))
+            : (m_project.materials.isEmpty()
+                   ? QStringLiteral("成片时长以生成为准 · 不插入 B-Roll · %1 · %2")
+                         .arg(m_project.ratio,
+                              m_project.outputBoth
+                                  ? QStringLiteral("成片 + 剪映草稿")
+                                  : QStringLiteral("成片 MP4"))
+                   : QStringLiteral("成片时长以生成为准 · %1 处 B-Roll · %2 · %3")
+                         .arg(QString::number(
+                                  StudioData::oralBrollCount(m_project.density)),
+                              m_project.ratio,
+                              m_project.outputBoth
+                                  ? QStringLiteral("成片 + 剪映草稿")
+                                  : QStringLiteral("成片 MP4"))),
         footer);
     summary->setPixelSize(10);
     summary->setTextColor(Theme::Text2);
@@ -2845,7 +2864,7 @@ QWidget *OralPage::buildSetupFooter()
         start->setLeadingGlyph(Icons::Glyph::Sparkle);
         start->setEnabled(ready);
         start->setToolTip(ready ? QStringLiteral("开始 AI 自动包装")
-                                : QStringLiteral("请先补齐口播与素材"));
+                                : QStringLiteral("请先添加口播视频"));
         connect(start, &QAbstractButton::clicked, this, &OralPage::startGeneration);
         layout->addWidget(start);
     } else {
@@ -2853,7 +2872,7 @@ QWidget *OralPage::buildSetupFooter()
                                 footer);
         next->setEnabled(ready);
         next->setToolTip(ready ? QStringLiteral("选择包装模板与输出设置")
-                               : QStringLiteral("请先添加口播视频和相关素材"));
+                               : QStringLiteral("请先添加口播视频"));
         connect(next, &QAbstractButton::clicked, this, [this] {
             m_project.step = 2;
             rebuildSetup();
@@ -3268,10 +3287,11 @@ void OralPage::clearSource()
 
 void OralPage::chooseTemplate(const QString &templateId)
 {
-    // 当前版本只实现「清透讲解」模板；其它模板保持展示，但不进入流水线。
-    if (templateId != QLatin1String("clean")) {
+    // 当前版本开放「清透讲解」与「升学规划」模板；其它模板保持展示。
+    if (templateId != QLatin1String("clean")
+        && templateId != QLatin1String("admissions")) {
         emit toastRequested(QStringLiteral(
-            "当前版本仅开放「清透讲解」模板，其它模板即将上线"));
+            "当前版本仅开放「清透讲解」「升学规划」模板，其它模板即将上线"));
         return;
     }
     m_project.templateId = templateId;
@@ -3308,12 +3328,14 @@ void OralPage::applyOutput(bool both)
 
 void OralPage::startGeneration()
 {
-    if (!m_project.hasSource || m_project.materials.isEmpty()) {
-        emit toastRequested(QStringLiteral("请先添加口播视频和相关素材"));
+    if (!m_project.hasSource) {
+        emit toastRequested(QStringLiteral("请先添加口播视频"));
         return;
     }
-    // 当前版本只开放「清透讲解」模板；其它模板保持可见但不进入流水线。
-    m_project.templateId = QStringLiteral("clean");
+    // 保持用户选择的模板；未选择时沿用默认「清透讲解」。
+    if (m_project.templateId.trimmed().isEmpty()) {
+        m_project.templateId = QStringLiteral("clean");
+    }
     if (m_project.source.filePath.trimmed().isEmpty()
         || !QFileInfo::exists(m_project.source.filePath)) {
         emit toastRequested(QStringLiteral("口播视频文件不存在，请重新上传"));
@@ -3332,9 +3354,10 @@ void OralPage::startGeneration()
             materials.append(material);
         }
     }
-    if (materials.isEmpty()) {
-        emit toastRequested(QStringLiteral("相关素材文件不存在，请重新添加"));
-        return;
+    if (materials.size() < m_project.materials.size()) {
+        emit toastRequested(
+            QStringLiteral("%1 个素材文件不存在，已跳过，继续使用口播视频成片")
+                .arg(m_project.materials.size() - materials.size()));
     }
 
     const AppConfig config = m_config ? m_config->config() : AppConfig();
@@ -4907,10 +4930,17 @@ void OralPage::restartFromResult()
     }
     project.materials = inputs.materials;
 
-    const bool hasInputs = project.hasSource && !project.materials.isEmpty();
+    // 相关素材可选：只要有口播原片就可以直接进入包装设置。
+    const bool hasInputs = project.hasSource;
     project.step = hasInputs ? 2 : 1;
-    // 当前只开放清透讲解；历史里的其它模板重新包装时统一回到该模板。
-    project.templateId = QStringLiteral("clean");
+    // 保留历史模板；旧历史没有模板 ID 时回到「清透讲解」。
+    project.templateId = result.templateId.trimmed().isEmpty()
+                             ? QStringLiteral("clean")
+                             : result.templateId.trimmed();
+    if (project.templateId != QLatin1String("clean")
+        && project.templateId != QLatin1String("admissions")) {
+        project.templateId = QStringLiteral("clean");
+    }
     project.ratio = result.ratio;
     project.outputBoth = result.outputBoth;
     // 恢复本次成片使用的人声处理设置，避免重新包装时静默改回默认值。
@@ -4928,8 +4958,8 @@ void OralPage::restartFromResult()
     if (inputs.missingMaterials > 0) {
         if (inputs.materials.isEmpty()) {
             emit toastRequested(QStringLiteral(
-                "%1 个原始素材文件已不存在，请重新添加").arg(
-                inputs.missingMaterials));
+                "%1 个原始素材文件已不存在，已跳过；可只用口播成片")
+                                    .arg(inputs.missingMaterials));
         } else {
             emit toastRequested(
                 QStringLiteral("已带入 %1 个素材；%2 个素材文件已不存在，已跳过")
@@ -4938,8 +4968,10 @@ void OralPage::restartFromResult()
         }
     } else if (hasInputs) {
         emit toastRequested(
-            QStringLiteral("已带入原口播与 %1 个素材，可调整设置后重新包装")
-                .arg(inputs.materials.size()));
+            inputs.materials.isEmpty()
+                ? QStringLiteral("已带入原口播，可直接调整设置后重新包装")
+                : QStringLiteral("已带入原口播与 %1 个素材，可调整设置后重新包装")
+                      .arg(inputs.materials.size()));
     } else if (!inputs.materials.isEmpty()) {
         emit toastRequested(QStringLiteral(
             "口播原片文件已不存在，已带入 %1 个素材，请重新上传口播视频")

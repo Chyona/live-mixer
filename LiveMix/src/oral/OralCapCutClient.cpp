@@ -510,11 +510,22 @@ bool CapCutClient::addCaptions(const CapCutDraft &draft,
         payload.insert(QStringLiteral("border_width"), style.borderWidth);
     }
     payload.insert(QStringLiteral("alignment"), style.alignment);
+    payload.insert(QStringLiteral("line_max_width"), 1.0);
     payload.insert(QStringLiteral("font_size"), style.fontSize);
     payload.insert(QStringLiteral("transform_x"), style.transformX);
     payload.insert(QStringLiteral("transform_y"), style.transformY);
     payload.insert(QStringLiteral("bold"), style.bold);
     payload.insert(QStringLiteral("has_shadow"), style.hasShadow);
+    if (style.hasShadow) {
+        QJsonObject shadow;
+        shadow.insert(QStringLiteral("shadow_alpha"), style.shadowAlpha);
+        shadow.insert(QStringLiteral("shadow_color"),
+                      QStringLiteral("#000000"));
+        shadow.insert(QStringLiteral("shadow_diffuse"), style.shadowDiffuse);
+        shadow.insert(QStringLiteral("shadow_distance"), style.shadowDistance);
+        shadow.insert(QStringLiteral("shadow_angle"), style.shadowAngle);
+        payload.insert(QStringLiteral("shadow_info"), shadow);
+    }
     if (!style.font.isEmpty()) {
         payload.insert(QStringLiteral("font"), style.font);
     }
@@ -534,6 +545,155 @@ bool CapCutClient::addCaptions(const CapCutDraft &draft,
 
     const HttpResponse response = m_http->postJson(
         ServiceEndpoints::capCutMateUrl(QStringLiteral("add_captions")), payload,
+        QByteArray(), 10 * 60 * 1000);
+    return checkEnvelope(response, nullptr, error);
+}
+
+bool CapCutClient::addRichCaptions(const CapCutDraft &draft,
+                                  const QVector<CapCutRichCaption> &captions,
+                                  const CapCutCaptionStyle &style,
+                                  const QString &glow, QStringList *segmentIds,
+                                  QString *error)
+{
+    if (!m_http || draft.url.isEmpty() || captions.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("没有可写入的字幕。");
+        }
+        return false;
+    }
+    QJsonArray captionArray;
+    for (const CapCutRichCaption &caption : captions) {
+        QJsonObject item;
+        item.insert(QStringLiteral("start"), caption.startUs);
+        item.insert(QStringLiteral("end"), caption.endUs);
+        item.insert(QStringLiteral("text"), caption.text);
+        item.insert(QStringLiteral("font_size"), qMax(1, caption.fontSize));
+        if (!caption.inAnimation.isEmpty()) {
+            item.insert(QStringLiteral("in_animation"), caption.inAnimation);
+            if (caption.inAnimationDurationUs > 0) {
+                item.insert(QStringLiteral("in_animation_duration"),
+                            caption.inAnimationDurationUs);
+            }
+        }
+        if (!caption.outAnimation.isEmpty()) {
+            item.insert(QStringLiteral("out_animation"), caption.outAnimation);
+            if (caption.outAnimationDurationUs > 0) {
+                item.insert(QStringLiteral("out_animation_duration"),
+                            caption.outAnimationDurationUs);
+            }
+        }
+        if (!caption.loopAnimation.isEmpty()) {
+            item.insert(QStringLiteral("loop_animation"),
+                        caption.loopAnimation);
+            if (caption.loopAnimationDurationUs > 0) {
+                item.insert(QStringLiteral("loop_animation_duration"),
+                            caption.loopAnimationDurationUs);
+            }
+        }
+        if (!caption.bubble.isEmpty()) {
+            item.insert(QStringLiteral("text_bubble"), caption.bubble);
+        }
+        if (caption.fixedWidth > 0) {
+            item.insert(QStringLiteral("fixed_width"), caption.fixedWidth);
+        }
+        if (caption.autoWrapping >= 0) {
+            item.insert(QStringLiteral("auto_wrapping"),
+                        caption.autoWrapping != 0);
+            item.insert(QStringLiteral("force_apply_line_max_width"),
+                        caption.autoWrapping != 0);
+        }
+        captionArray.append(item);
+    }
+
+    QJsonObject payload;
+    payload.insert(QStringLiteral("draft_url"), draft.url);
+    payload.insert(QStringLiteral("captions"),
+                   QString::fromUtf8(compactJson(captionArray)));
+    payload.insert(QStringLiteral("text_color"), style.textColor);
+    if (!style.borderColor.isEmpty()) {
+        payload.insert(QStringLiteral("border_color"), style.borderColor);
+        payload.insert(QStringLiteral("border_alpha"), style.borderAlpha);
+        payload.insert(QStringLiteral("border_width"), style.borderWidth);
+    }
+    payload.insert(QStringLiteral("alignment"), style.alignment);
+    if (style.lineSpacing >= 0.0) {
+        // 剪映导出值 = 0.02 + level * 0.05；接口参数是整数 level。
+        const int level =
+            qRound((style.lineSpacing - 0.02) / 0.05);
+        payload.insert(QStringLiteral("line_spacing"), qMax(0, level));
+    }
+    payload.insert(QStringLiteral("line_max_width"), 1.0);
+    payload.insert(QStringLiteral("font_size"), style.fontSize);
+    payload.insert(QStringLiteral("transform_x"), style.transformX);
+    payload.insert(QStringLiteral("transform_y"), style.transformY);
+    payload.insert(QStringLiteral("scale_x"), style.scale);
+    payload.insert(QStringLiteral("scale_y"), style.scale);
+    payload.insert(QStringLiteral("bold"), style.bold);
+    payload.insert(QStringLiteral("italic"), style.italic);
+    payload.insert(QStringLiteral("has_shadow"), style.hasShadow);
+    if (style.hasShadow) {
+        QJsonObject shadow;
+        shadow.insert(QStringLiteral("shadow_alpha"), style.shadowAlpha);
+        shadow.insert(QStringLiteral("shadow_color"),
+                      QStringLiteral("#000000"));
+        shadow.insert(QStringLiteral("shadow_diffuse"), style.shadowDiffuse);
+        shadow.insert(QStringLiteral("shadow_distance"), style.shadowDistance);
+        shadow.insert(QStringLiteral("shadow_angle"), style.shadowAngle);
+        payload.insert(QStringLiteral("shadow_info"), shadow);
+    }
+    if (!style.font.isEmpty()) {
+        payload.insert(QStringLiteral("font"), style.font);
+    }
+    if (!glow.isEmpty()) {
+        payload.insert(QStringLiteral("text_glow"), glow);
+    }
+
+    const HttpResponse response = m_http->postJson(
+        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_captions")), payload,
+        QByteArray(), 10 * 60 * 1000);
+    QJsonObject json;
+    if (!checkEnvelope(response, &json, error)) {
+        return false;
+    }
+    if (segmentIds) {
+        segmentIds->clear();
+        for (const QJsonValue &value :
+             json.value(QStringLiteral("segment_ids")).toArray()) {
+            segmentIds->append(value.toString());
+        }
+    }
+    return true;
+}
+
+bool CapCutClient::addMasks(const CapCutDraft &draft,
+                            const QStringList &segmentIds, const QString &name,
+                            int x, int y, int width, int height, int feather,
+                            bool invert, QString *error)
+{
+    if (!m_http || draft.url.isEmpty() || segmentIds.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("没有可添加遮罩的片段。");
+        }
+        return false;
+    }
+    QJsonArray ids;
+    for (const QString &id : segmentIds) {
+        ids.append(id);
+    }
+    QJsonObject payload;
+    payload.insert(QStringLiteral("draft_url"), draft.url);
+    payload.insert(QStringLiteral("segment_ids"), ids);
+    payload.insert(QStringLiteral("name"), name);
+    payload.insert(QStringLiteral("X"), x);
+    payload.insert(QStringLiteral("Y"), y);
+    payload.insert(QStringLiteral("width"), width);
+    payload.insert(QStringLiteral("height"), height);
+    payload.insert(QStringLiteral("feather"), feather);
+    payload.insert(QStringLiteral("rotation"), 0);
+    payload.insert(QStringLiteral("invert"), invert);
+    payload.insert(QStringLiteral("roundCorner"), 0);
+    const HttpResponse response = m_http->postJson(
+        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_masks")), payload,
         QByteArray(), 10 * 60 * 1000);
     return checkEnvelope(response, nullptr, error);
 }

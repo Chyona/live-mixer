@@ -63,6 +63,25 @@ struct CapCutCaption
     qint64 outAnimationDurationUs = 0;
 };
 
+// 升学规划模板使用的富文本字幕：位置/字体由调用级参数控制，
+// 逐条可覆盖字号、入出场/循环动画、气泡；发光为调用级开关。
+struct CapCutRichCaption
+{
+    qint64 startUs = 0;
+    qint64 endUs = 0;
+    QString text;
+    int fontSize = 12;
+    QString inAnimation;
+    QString outAnimation;
+    QString loopAnimation;
+    qint64 inAnimationDurationUs = 0;
+    qint64 outAnimationDurationUs = 0;
+    qint64 loopAnimationDurationUs = 0;
+    QString bubble; // 可选的逐条气泡："effect_id:resource_id" 或名称
+    double fixedWidth = -1.0; // >0 时写入文本固定宽度（像素）
+    int autoWrapping = -1;    // -1 不传；0/1 显式设置自动换行
+};
+
 struct CapCutCaptionStyle
 {
     // 默认使用「抖音美好体」；置空则回落到剪映草稿的默认字体。
@@ -76,7 +95,15 @@ struct CapCutCaptionStyle
     double transformX = 0.0;
     double transformY = 0.0;
     bool bold = false;
+    bool italic = false;
+    double scale = 1.0;
     bool hasShadow = true; // 字幕文本阴影默认开启
+    double shadowAlpha = 0.35;
+    double shadowDiffuse = 7.73;
+    double shadowDistance = 5.0;
+    double shadowAngle = -45.0;
+    double lineSpacing = -1.0; // < 0 表示不显式传入
+    double lineMaxWidth = 1.0;
     bool hasBackground = false;
     QString backgroundColor = QStringLiteral("#000000");
     double backgroundAlpha = 0.5;
@@ -134,6 +161,19 @@ public:
     bool addCaptions(const CapCutDraft &draft,
                      const QVector<CapCutCaption> &captions,
                      const CapCutCaptionStyle &style, QString *error);
+
+    // 升学规划模板：逐条字幕可带字号/动画/气泡，整轨支持发光。
+    // segmentIds 返回写入后的片段 ID，用于补充旋转/缩放关键帧。
+    bool addRichCaptions(const CapCutDraft &draft,
+                         const QVector<CapCutRichCaption> &captions,
+                         const CapCutCaptionStyle &style,
+                         const QString &glow, QStringList *segmentIds,
+                         QString *error);
+
+    // 给指定片段添加遮罩（升学规划的圆形画中画）。
+    bool addMasks(const CapCutDraft &draft, const QStringList &segmentIds,
+                  const QString &name, int x, int y, int width, int height,
+                  int feather, bool invert, QString *error);
 
     // 创建音频轨；BGM 与音效分别调用，先音效后 BGM 可以保证混音顺序。
     bool addAudios(const CapCutDraft &draft, const QVector<CapCutAudio> &audios,

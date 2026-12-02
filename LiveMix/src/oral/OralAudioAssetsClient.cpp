@@ -233,4 +233,42 @@ bool AudioAssetsClient::listSfx(QVector<SfxAsset> *assets, QString *error)
     return true;
 }
 
+bool AudioAssetsClient::resourceUrl(const QString &resourceId,
+                                   QString *url, QString *error)
+{
+    if (!m_http) {
+        if (error) {
+            *error = QStringLiteral("HTTP 客户端不可用。");
+        }
+        return false;
+    }
+    const QString id = resourceId.trimmed();
+    if (id.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("素材资源 ID 为空。");
+        }
+        return false;
+    }
+    const QUrl requestUrl =
+        serviceUrl(QStringLiteral("resources/") + id);
+    const HttpResponse response =
+        m_http->getWithHeaders(requestUrl, signedHeaders(requestUrl), 15000);
+    QJsonObject data;
+    if (!checkResponse(response, &data, error)) {
+        return false;
+    }
+    const QString fileUrl =
+        data.value(QStringLiteral("file_url")).toString().trimmed();
+    if (fileUrl.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("素材服务返回的资源缺少文件地址。");
+        }
+        return false;
+    }
+    if (url) {
+        *url = fileUrl;
+    }
+    return true;
+}
+
 } // namespace Oral

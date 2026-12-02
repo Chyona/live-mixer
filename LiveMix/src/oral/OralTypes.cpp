@@ -807,6 +807,9 @@ QJsonObject EditPlan::toJson() const
     root.insert(QStringLiteral("subtitles"), subtitles.toJson());
     root.insert(QStringLiteral("audio"), audio.toJson());
     root.insert(QStringLiteral("cover"), cover.toJson());
+    if (!templateData.isEmpty()) {
+        root.insert(QStringLiteral("templateData"), templateData);
+    }
     root.insert(QStringLiteral("timeline"), timelineJson());
     return root;
 }
@@ -944,6 +947,7 @@ EditPlan EditPlan::fromJson(const QJsonObject &object)
     plan.audio = AudioPlan::fromJson(object.value(QStringLiteral("audio")).toObject());
     plan.cover = CoverPlan::fromJson(
         object.value(QStringLiteral("cover")).toObject());
+    plan.templateData = object.value(QStringLiteral("templateData")).toObject();
     return plan;
 }
 
