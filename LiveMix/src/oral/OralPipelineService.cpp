@@ -9,7 +9,9 @@
 #include "../api/HttpClient.h"
 #include "../core/MediaUtils.h"
 #include "../media/AudioDenoiser.h"
+#include "../media/FfmpegLocator.h"
 #include "../media/FfmpegUtils.h"
+#include "OralAdmissionsTemplate.h"
 #include "OralAsrClient.h"
 #include "OralAudioAssetsClient.h"
 #include "OralCapCutClient.h"
@@ -24,6 +26,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
+#include <QImage>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -31,6 +34,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QSaveFile>
 #include <QThread>
 #include <QUrl>
@@ -365,6 +369,130 @@ void writeSourceUploadCache(const QString &cacheDir, const QString &fingerprint,
     file.commit();
 }
 
+
+// 按参考草稿的源区间裁剪音效；speed > 1 时用 atempo 烘焙变速。
+bool trimAdmissionsAudio(const QString &inputPath, qint64 sourceStartUs,
+                         qint64 sourceDurationUs, double speed,
+                         const QString &outputPath, QString *error)
+{
+    if (sourceDurationUs <= 0) {
+        if (error) {
+            *error = QStringLiteral("音效裁剪区间无效。");
+        }
+        return false;
+    }
+    if (!QDir().mkpath(QFileInfo(outputPath).absolutePath())) {
+        if (error) {
+            *error = QStringLiteral("无法创建音效工作目录。");
+        }
+        return false;
+    }
+    QStringList args = {
+        QStringLiteral("-y"),
+        QStringLiteral("-nostdin"),
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-loglevel"),
+        QStringLiteral("error"),
+        QStringLiteral("-ss"),
+        QString::number(sourceStartUs / 1000000.0, 'f', 6),
+        QStringLiteral("-i"),
+        inputPath,
+        QStringLiteral("-t"),
+        QString::number(sourceDurationUs / 1000000.0, 'f', 6),
+    };
+    if (speed > 0.0 && qAbs(speed - 1.0) > 0.0001) {
+        args << QStringLiteral("-af")
+             << QStringLiteral("atempo=%1").arg(speed, 0, 'f', 4);
+    }
+    args << QStringLiteral("-c:a") << QStringLiteral("libmp3lame")
+         << QStringLiteral("-q:a") << QStringLiteral("2") << outputPath;
+    QProcess process;
+    process.start(FfmpegLocator::ffmpegPath(), args);
+    if (!process.waitForFinished(180000)) {
+        process.kill();
+        process.waitForFinished(3000);
+        if (error) {
+            *error = QStringLiteral("裁剪音效超时：%1").arg(inputPath);
+        }
+        return false;
+    }
+    if (process.exitStatus() != QProcess::NormalExit
+        || process.exitCode() != 0) {
+        if (error) {
+            *error = QStringLiteral("裁剪音效失败：%1")
+                         .arg(QString::fromLocal8Bit(process.readAllStandardError())
+                                  .right(300));
+        }
+        return false;
+    }
+    return true;
+}
+
+// 升学规划装饰层：裁一段无音轨的视频（复合片段用透明占位，音量字段保持 1.0）。
+bool cutSilentVideo(const QString &inputPath, qint64 startMs, qint64 endMs,
+                    const QString &outputPath, QString *error)
+{
+    if (endMs <= startMs) {
+        if (error) {
+            *error = QStringLiteral("装饰视频区间无效。");
+        }
+        return false;
+    }
+    if (!QDir().mkpath(QFileInfo(outputPath).absolutePath())) {
+        if (error) {
+            *error = QStringLiteral("无法创建装饰视频目录。");
+        }
+        return false;
+    }
+    QStringList args = {
+        QStringLiteral("-y"),
+        QStringLiteral("-nostdin"),
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-loglevel"),
+        QStringLiteral("error"),
+        QStringLiteral("-ss"),
+        QString::number(startMs / 1000.0, 'f', 6),
+        QStringLiteral("-i"),
+        inputPath,
+        QStringLiteral("-t"),
+        QString::number((endMs - startMs) / 1000.0, 'f', 6),
+        QStringLiteral("-map"),
+        QStringLiteral("0:v:0"),
+        QStringLiteral("-an"),
+        QStringLiteral("-c:v"),
+        QStringLiteral("libx264"),
+        QStringLiteral("-preset"),
+        QStringLiteral("veryfast"),
+        QStringLiteral("-crf"),
+        QStringLiteral("20"),
+        QStringLiteral("-pix_fmt"),
+        QStringLiteral("yuv420p"),
+        QStringLiteral("-movflags"),
+        QStringLiteral("+faststart"),
+        outputPath,
+    };
+    QProcess process;
+    process.start(FfmpegLocator::ffmpegPath(), args);
+    if (!process.waitForFinished(180000)) {
+        process.kill();
+        process.waitForFinished(3000);
+        if (error) {
+            *error = QStringLiteral("裁剪装饰视频超时。");
+        }
+        return false;
+    }
+    if (process.exitStatus() != QProcess::NormalExit
+        || process.exitCode() != 0) {
+        if (error) {
+            *error = QStringLiteral("裁剪装饰视频失败：%1")
+                         .arg(QString::fromLocal8Bit(process.readAllStandardError())
+                                  .right(300));
+        }
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 namespace Oral {
@@ -506,6 +634,13 @@ void PipelineService::run()
 
     // 一键包装：按设置先剪口气（删除语气词 + 超过 0.5 秒的静音），再按需
     // 降噪，最后把处理好的连续视频交给原有的成片流程。
+    // 升学规划模板自带逐句切分与节奏，必须保留原片的所有停顿，不做剪口气/降噪。
+    const bool admissionsTemplate =
+        Admissions::isTemplate(m_request.project.templateId);
+    if (admissionsTemplate) {
+        m_request.project.breathCut = false;
+        m_request.project.denoise = false;
+    }
     const QString originalSourcePath = m_request.project.source.filePath;
     const bool breathCut = m_request.project.breathCut;
     const bool denoise = m_request.project.denoise;
@@ -579,7 +714,8 @@ void PipelineService::run()
                .arg(plan.subtitles.cues.size())
                .arg(subtitlePresetName(plan.subtitles.preset)),
            StudioData::Tone::Ai);
-    if (!buildAudioPlan(plan, &plan.audio, &assets, &llm, &error)) {
+    if (!admissionsTemplate
+        && !buildAudioPlan(plan, &plan.audio, &assets, &llm, &error)) {
         addLog(StudioData::OralStage::Compose, error, StudioData::Tone::Muted);
         emit finished(false, error, StudioData::OralResult());
         return;
@@ -641,6 +777,38 @@ void PipelineService::run()
     savePlan(nullptr);
     if (isCancelled()) {
         emit finished(false, QStringLiteral("已取消生成"), StudioData::OralResult());
+        return;
+    }
+
+    // 验收辅助：只落轨并下载草稿，跳过云渲染。
+    if (m_request.draftOnly) {
+        QString draftPath;
+        if (plan.outputBoth) {
+            QString draftError;
+            const QString title = projectNameFor(plan);
+            if (!capcut.downloadDraft(m_draftId, title, m_request.draftRoot,
+                                      &draftPath, &draftError,
+                                      [this](int percent, const QString &detail) {
+                                          setStage(
+                                              StudioData::OralStage::Render,
+                                              StudioData::StageStatus::Running,
+                                              qBound(90.0, 90.0 + percent * 0.09, 99.0),
+                                              detail);
+                                      })) {
+                addLog(StudioData::OralStage::Render,
+                       QStringLiteral("剪映草稿下载失败：%1").arg(draftError),
+                       StudioData::Tone::Muted);
+            }
+        }
+        setStage(StudioData::OralStage::Render, StudioData::StageStatus::Done,
+                 100, QStringLiteral("草稿已生成（跳过渲染）"));
+        m_run.done = true;
+        m_run.progress = 100.0;
+        emitRun();
+        const StudioData::OralResult result =
+            makeResult(plan, QString(), draftPath, QString());
+        emit finished(true, QStringLiteral("剪映草稿已生成（未渲染成片）"),
+                      result);
         return;
     }
 
@@ -731,7 +899,8 @@ bool PipelineService::loadAnalysisCache(const QString &cachePath, EditPlan *plan
          root.value(QStringLiteral("materials")).toArray()) {
         materials.append(MaterialProfile::fromJson(value.toObject()));
     }
-    if (speech.utterances.isEmpty() || materials.isEmpty()) {
+    // 相关素材是可选项：缓存可以只有 ASR / 语义结果。
+    if (speech.utterances.isEmpty()) {
         return false;
     }
     // 缓存清理可能删掉关键帧文件；此时视为缓存失效，重新做素材理解。
@@ -785,6 +954,10 @@ bool PipelineService::analyzeMaterialsLocal(
         return false;
     }
     profiles->clear();
+    if (materials.isEmpty()) {
+        // 相关素材是可选项：只有口播视频时跳过素材理解，直接进入镜头/字幕规划。
+        return true;
+    }
     if (!QDir().mkpath(m_analysisFrameDir)) {
         if (error) {
             *error = QStringLiteral("无法创建素材关键帧目录。");
@@ -864,10 +1037,9 @@ bool PipelineService::analyzeMaterialsLocal(
                StudioData::Tone::Info);
     }
     if (profiles->isEmpty()) {
-        if (error) {
-            *error = QStringLiteral("没有可用的相关素材，请检查素材文件是否存在。");
-        }
-        return false;
+        addLog(StudioData::OralStage::Match,
+               QStringLiteral("没有可用的相关素材，继续只用口播画面成片"),
+               StudioData::Tone::Muted);
     }
     return true;
 }
@@ -1582,7 +1754,9 @@ bool PipelineService::ensureAnalysis(EditPlan *plan, bool *fromCache,
     plan->canvas.width = ratio == QLatin1String("9:16") ? 1080 : 1920;
     plan->canvas.height = ratio == QLatin1String("9:16") ? 1920 : 1080;
     plan->canvas.fps = 30;
-    plan->templateId = QStringLiteral("clean");
+    plan->templateId = project.templateId.trimmed().isEmpty()
+                           ? QStringLiteral("clean")
+                           : project.templateId.trimmed();
     plan->outputBoth = project.outputBoth;
     plan->createdAt = QDateTime::currentDateTime().toString(Qt::ISODate);
     // sourcePath 是实际进入成片的视频（可能已剪口气）；原片单独保存，
@@ -1651,7 +1825,19 @@ bool PipelineService::ensureAnalysis(EditPlan *plan, bool *fromCache,
         return false;
     }
 
-    const bool cacheHit = loadAnalysisCache(cachePath, plan);
+    const QString requestedTemplate = plan->templateId;
+    bool cacheHit = loadAnalysisCache(cachePath, plan);
+    // 缓存只复用 ASR/语义结果，模板必须始终以本次项目选择为准。
+    plan->templateId = requestedTemplate;
+    if (cacheHit) {
+        if (project.materials.isEmpty()) {
+            // 本次没有相关素材：不要复用旧的 B-Roll 语义结果。
+            plan->materials.clear();
+        } else if (plan->materials.isEmpty()) {
+            // 本次新增了素材：旧缓存没有素材理解结果，重新分析。
+            cacheHit = false;
+        }
+    }
     *fromCache = cacheHit;
     if (cacheHit) {
         normalizeSemanticTimes(&plan->semantics, plan->durationMs);
@@ -1750,6 +1936,8 @@ bool PipelineService::ensureAnalysis(EditPlan *plan, bool *fromCache,
                      .arg(plan->semantics.segments.size()));
 
         // 素材分析：本地视觉特征 + DeepSeek 画面理解。
+        // 升学规划模板不引用外部素材，直接跳过。
+        if (!Admissions::isTemplate(plan->templateId)) {
         setStage(StudioData::OralStage::Match, StudioData::StageStatus::Running,
                  10, QStringLiteral("分析相关素材"));
         QVector<MaterialProfile> profiles;
@@ -1759,12 +1947,18 @@ bool PipelineService::ensureAnalysis(EditPlan *plan, bool *fromCache,
         setStage(StudioData::OralStage::Match, StudioData::StageStatus::Running,
                  55, QStringLiteral("大模型理解素材画面"));
         QVector<MaterialProfile> analyzed;
-        if (!llm->analyzeMaterials(m_request.gatewayBaseUrl, m_request.apiKey,
-                                   profiles, &analyzed, error,
-                                   [this](const QString &status) {
-                                       addLog(StudioData::OralStage::Match,
-                                              status, StudioData::Tone::Info);
-                                   })) {
+        if (profiles.isEmpty()) {
+            addLog(StudioData::OralStage::Match,
+                   QStringLiteral("未添加相关素材，跳过素材画面理解，按纯口播成片"),
+                   StudioData::Tone::Info);
+        } else if (!llm->analyzeMaterials(m_request.gatewayBaseUrl,
+                                          m_request.apiKey, profiles,
+                                          &analyzed, error,
+                                          [this](const QString &status) {
+                                              addLog(StudioData::OralStage::Match,
+                                                     status,
+                                                     StudioData::Tone::Info);
+                                          })) {
             // 素材理解失败不阻断成片：保留本地特征与默认标签继续。
             addLog(StudioData::OralStage::Match,
                    QStringLiteral("素材画面理解失败，已使用本地特征继续：%1")
@@ -1778,12 +1972,38 @@ bool PipelineService::ensureAnalysis(EditPlan *plan, bool *fromCache,
                    .arg(analyzed.size()),
                StudioData::Tone::Ai);
 
+        }
         QString cacheError;
         if (!saveAnalysisCache(cachePath, *plan, &cacheError)) {
             addLog(StudioData::OralStage::Match,
                    QStringLiteral("分析缓存写入失败：%1").arg(cacheError),
                    StudioData::Tone::Muted);
         }
+    }
+
+    // 升学规划模板：只需要逐词时间线，不分析外部素材、不规划 B-Roll。
+    if (Admissions::isTemplate(plan->templateId)) {
+        const Admissions::Plan admissions =
+            Admissions::build(plan->speech);
+        plan->templateData = admissions.toJson();
+        m_run.subtitleCount = admissions.texts.size();
+        m_run.totalSubtitles = admissions.texts.size();
+        m_run.matchedMaterials = 0;
+        m_run.previewCaption = admissions.texts.isEmpty()
+                                   ? QString()
+                                   : admissions.texts.first().text;
+        m_run.previewKeywords.clear();
+        addLog(StudioData::OralStage::Match,
+               QStringLiteral("升学规划模板：%1 段画面 · %2 条文本 · %3 条音频")
+                   .arg(admissions.v1.size())
+                   .arg(admissions.texts.size())
+                   .arg(admissions.audios.size()),
+               StudioData::Tone::Ok);
+        setStage(StudioData::OralStage::Match, StudioData::StageStatus::Done,
+                 100, QStringLiteral("%1 段 · %2 条文本")
+                          .arg(admissions.v1.size())
+                          .arg(admissions.texts.size()));
+        return true;
     }
 
     // 镜头规划：缓存命中时也按当前密度/转场设置重新规划。
@@ -1793,13 +2013,17 @@ bool PipelineService::ensureAnalysis(EditPlan *plan, bool *fromCache,
         brollCountForDensity(densityFromStudio(project.density));
     QVector<Shot> llmShots;
     QString shotError;
-    if (!llm->planShots(m_request.gatewayBaseUrl, m_request.apiKey, plan->speech,
-                        plan->semantics, plan->materials, targetCount, &llmShots,
-                        &shotError,
-                        [this](const QString &status) {
-                            addLog(StudioData::OralStage::Match, status,
-                                   StudioData::Tone::Info);
-                        })) {
+    if (plan->materials.isEmpty()) {
+        addLog(StudioData::OralStage::Match,
+               QStringLiteral("没有相关素材，本次成片不插入 B-Roll"),
+               StudioData::Tone::Info);
+    } else if (!llm->planShots(m_request.gatewayBaseUrl, m_request.apiKey,
+                               plan->speech, plan->semantics, plan->materials,
+                               targetCount, &llmShots, &shotError,
+                               [this](const QString &status) {
+                                   addLog(StudioData::OralStage::Match, status,
+                                          StudioData::Tone::Info);
+                               })) {
         addLog(StudioData::OralStage::Match,
                QStringLiteral("大模型镜头规划失败，改用本地语义匹配：%1")
                    .arg(shotError),
@@ -2029,6 +2253,9 @@ bool PipelineService::composeDraft(EditPlan *plan, CapCutClient *capcut,
         }
         return false;
     }
+    if (Admissions::isTemplate(plan->templateId)) {
+        return composeAdmissionsDraft(plan, capcut, http, workDir, draft, error);
+    }
     setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
              20, QStringLiteral("创建剪映草稿"));
     if (!capcut->createDraft(plan->canvas.width, plan->canvas.height, draft,
@@ -2121,6 +2348,600 @@ bool PipelineService::composeDraft(EditPlan *plan, CapCutClient *capcut,
     setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
              84, QStringLiteral("写入音频轨道"));
     addAudioTracks(*plan, capcut, *draft, error);
+    return true;
+}
+
+bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
+                                            CapCutClient *capcut,
+                                            HttpClient *http,
+                                            const QString &workDir,
+                                            CapCutDraft *draft, QString *error)
+{
+    if (!plan || !capcut || !draft || plan->templateData.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("升学规划剪辑计划无效。");
+        }
+        return false;
+    }
+    Admissions::Plan layout =
+        Admissions::Plan::fromJson(plan->templateData);
+    if (layout.v1.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("升学规划剪辑计划没有视频分段。");
+        }
+        return false;
+    }
+
+    setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
+             20, QStringLiteral("创建剪映草稿"));
+    if (!capcut->createDraft(layout.canvasWidth, layout.canvasHeight, draft,
+                             error)) {
+        return false;
+    }
+    addLog(StudioData::OralStage::Compose,
+           QStringLiteral("已创建升学规划草稿：%1×%2")
+               .arg(layout.canvasWidth)
+               .arg(layout.canvasHeight),
+           StudioData::Tone::Info);
+
+    const QString workRoot = QDir(workDir).filePath(QStringLiteral("admissions"));
+    if (!QDir().mkpath(workRoot)) {
+        if (error) {
+            *error = QStringLiteral("无法创建升学规划工作目录。");
+        }
+        return false;
+    }
+
+    // 1. 按 V1 分段裁片：capcut-mate 的 add_videos 只能从素材开头播放，
+    //    因此每段都先裁成独立文件，再按目标时间落轨。
+    setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
+             26, QStringLiteral("裁剪口播分段"));
+    QStringList v1Urls;
+    v1Urls.reserve(layout.v1.size());
+    for (int i = 0; i < layout.v1.size(); ++i) {
+        const Admissions::VideoSegment &segment = layout.v1.at(i);
+        const QString cutPath = QDir(workRoot).filePath(
+            QStringLiteral("v1_%1.mp4").arg(i, 2, 10, QLatin1Char('0')));
+        const qint64 startUs = segment.startUs >= 0
+                                   ? segment.startUs
+                                   : segment.startMs * 1000;
+        const qint64 durationUs = segment.durationUs >= 0
+                                      ? segment.durationUs
+                                      : segment.durationMs * 1000;
+        if (!FfmpegUtils::cutClip(plan->sourcePath, startUs / 1000,
+                                  (startUs + durationUs) / 1000, cutPath,
+                                  error)) {
+            return false;
+        }
+        QString url;
+        if (!capcut->uploadFile(cutPath, m_request.apiKey, &url, error)) {
+            return false;
+        }
+        v1Urls.append(url);
+    }
+    addLog(StudioData::OralStage::Compose,
+           QStringLiteral("已裁剪并上传 %1 段口播").arg(v1Urls.size()),
+           StudioData::Tone::Ok);
+
+    // 2. 按「缩放 + 位移」分组写入 V1；同一组共用接口级参数。
+    struct VideoGroup
+    {
+        double sx = 1.0;
+        double tx = 0.0;
+        double ty = 0.0;
+        QVector<int> indices;
+    };
+    QVector<VideoGroup> v1Groups;
+    for (int i = 0; i < layout.v1.size(); ++i) {
+        const Admissions::VideoSegment &segment = layout.v1.at(i);
+        VideoGroup *group = nullptr;
+        for (VideoGroup &candidate : v1Groups) {
+            if (qAbs(candidate.sx - segment.scaleX) < 0.0001
+                && qAbs(candidate.tx - segment.transformX) < 0.0001
+                && qAbs(candidate.ty - segment.transformY) < 0.0001) {
+                group = &candidate;
+                break;
+            }
+        }
+        if (!group) {
+            v1Groups.append(VideoGroup{segment.scaleX, segment.transformX,
+                                       segment.transformY, {}});
+            group = &v1Groups.last();
+        }
+        group->indices.append(i);
+    }
+
+    QHash<int, QString> v1SegmentIds;
+    for (const VideoGroup &group : v1Groups) {
+        QVector<CapCutVideo> videos;
+        for (int index : group.indices) {
+            const Admissions::VideoSegment &segment = layout.v1.at(index);
+            CapCutVideo video;
+            video.url = v1Urls.at(index);
+            video.width = plan->sourceWidth;
+            video.height = plan->sourceHeight;
+            video.startUs = segment.startUs >= 0
+                                   ? segment.startUs
+                                   : segment.startMs * 1000;
+            video.endUs = video.startUs
+                          + (segment.durationUs >= 0
+                                 ? segment.durationUs
+                                 : segment.durationMs * 1000);
+            video.volume = 1.0;
+            videos.append(video);
+        }
+        QStringList ids;
+        if (!capcut->addVideos(*draft, videos, group.sx, group.sx, 1.0,
+                               qRound(group.tx * layout.canvasWidth),
+                               qRound(group.ty * layout.canvasHeight), &ids,
+                               error)) {
+            return false;
+        }
+        if (ids.size() != group.indices.size()) {
+            if (error) {
+                *error = QStringLiteral("口播分段落轨数量与计划不一致。");
+            }
+            return false;
+        }
+        for (int i = 0; i < group.indices.size(); ++i) {
+            v1SegmentIds.insert(group.indices.at(i), ids.at(i));
+        }
+    }
+
+    // 关键帧与圆形遮罩。
+    QVector<CapCutKeyframe> keyframes;
+    for (int i = 0; i < layout.v1.size(); ++i) {
+        const Admissions::VideoSegment &segment = layout.v1.at(i);
+        const QString id = v1SegmentIds.value(i);
+        for (const Admissions::KeyframeTrack &track : segment.keyframes) {
+            for (const Admissions::KeyframePoint &point : track.points) {
+                CapCutKeyframe keyframe;
+                keyframe.segmentId = id;
+                keyframe.property = track.property;
+                keyframe.offsetUs =
+                    point.offsetUs >= 0 ? point.offsetUs : point.offsetMs * 1000;
+                keyframe.value = point.value;
+                keyframes.append(keyframe);
+            }
+        }
+        if (segment.mask.enabled) {
+            if (!capcut->addMasks(
+                    *draft, {id}, segment.mask.name,
+                    qRound(segment.mask.centerX * layout.canvasWidth),
+                    qRound(segment.mask.centerY * layout.canvasHeight),
+                    qRound(segment.mask.width * layout.canvasWidth),
+                    qRound(segment.mask.height * layout.canvasHeight), 0,
+                    false, error)) {
+                return false;
+            }
+            addLog(StudioData::OralStage::Compose,
+                   QStringLiteral("已写入圆形画中画遮罩"),
+                   StudioData::Tone::Info);
+        }
+    }
+    if (!keyframes.isEmpty()
+        && !capcut->addKeyframes(*draft, keyframes, error)) {
+        return false;
+    }
+    addLog(StudioData::OralStage::Compose,
+           QStringLiteral("已写入 V1 轨：%1 段 · %2 个关键帧")
+               .arg(layout.v1.size())
+               .arg(keyframes.size()),
+           StudioData::Tone::Ok);
+
+    // 3. V2：钩子/强调段复制一层（静音），与参考草稿一致。
+    if (!layout.v2.isEmpty()) {
+        QHash<QString, QString> urlByRange;
+        for (int i = 0; i < layout.v1.size(); ++i) {
+            urlByRange.insert(QStringLiteral("%1|%2")
+                                  .arg(layout.v1.at(i).startMs)
+                                  .arg(layout.v1.at(i).durationMs),
+                              v1Urls.at(i));
+        }
+        QVector<VideoGroup> groups;
+        QVector<QString> v2Urls;
+        for (int i = 0; i < layout.v2.size(); ++i) {
+            const Admissions::VideoSegment &segment = layout.v2.at(i);
+            v2Urls.append(urlByRange.value(
+                QStringLiteral("%1|%2").arg(segment.startMs)
+                    .arg(segment.durationMs)));
+            VideoGroup *group = nullptr;
+            for (VideoGroup &candidate : groups) {
+                if (qAbs(candidate.sx - segment.scaleX) < 0.0001
+                    && qAbs(candidate.tx - segment.transformX) < 0.0001
+                    && qAbs(candidate.ty - segment.transformY) < 0.0001) {
+                    group = &candidate;
+                    break;
+                }
+            }
+            if (!group) {
+                groups.append(VideoGroup{segment.scaleX, segment.transformX,
+                                         segment.transformY, {}});
+                group = &groups.last();
+            }
+            group->indices.append(i);
+        }
+        QHash<int, QString> v2SegmentIds;
+        for (const VideoGroup &group : groups) {
+            QVector<CapCutVideo> videos;
+            for (int index : group.indices) {
+                const Admissions::VideoSegment &segment = layout.v2.at(index);
+                CapCutVideo video;
+                video.url = v2Urls.at(index);
+                video.width = plan->sourceWidth;
+                video.height = plan->sourceHeight;
+                video.startUs = segment.startUs >= 0
+                                       ? segment.startUs
+                                       : segment.startMs * 1000;
+                video.endUs = video.startUs
+                              + (segment.durationUs >= 0
+                                     ? segment.durationUs
+                                     : segment.durationMs * 1000);
+                video.volume = 0.001;
+                videos.append(video);
+            }
+            QStringList ids;
+            if (!capcut->addVideos(*draft, videos, group.sx, group.sx, 1.0,
+                                   qRound(group.tx * layout.canvasWidth),
+                                   qRound(group.ty * layout.canvasHeight), &ids,
+                                   error)) {
+                return false;
+            }
+            for (int i = 0; i < group.indices.size(); ++i) {
+                v2SegmentIds.insert(group.indices.at(i), ids.at(i));
+            }
+        }
+        QVector<CapCutKeyframe> v2Keyframes;
+        for (int i = 0; i < layout.v2.size(); ++i) {
+            const Admissions::VideoSegment &segment = layout.v2.at(i);
+            for (const Admissions::KeyframeTrack &track : segment.keyframes) {
+                for (const Admissions::KeyframePoint &point : track.points) {
+                    CapCutKeyframe keyframe;
+                    keyframe.segmentId = v2SegmentIds.value(i);
+                    keyframe.property = track.property;
+                    keyframe.offsetUs =
+                    point.offsetUs >= 0 ? point.offsetUs : point.offsetMs * 1000;
+                    keyframe.value = point.value;
+                    v2Keyframes.append(keyframe);
+                }
+            }
+        }
+        if (!v2Keyframes.isEmpty()
+            && !capcut->addKeyframes(*draft, v2Keyframes, error)) {
+            return false;
+        }
+        addLog(StudioData::OralStage::Compose,
+               QStringLiteral("已写入 V2 轨：%1 段强调画面")
+                   .arg(layout.v2.size()),
+               StudioData::Tone::Info);
+    }
+
+    // 3.5 装饰层：V2/V3 的复合片段（透明占位）与白色卡片。
+    if (!layout.decor.isEmpty()) {
+        QString whiteImageUrl;
+        const QString whiteImagePath =
+            QDir(workRoot).filePath(QStringLiteral("decor_white.png"));
+        bool hasImage = false;
+        for (const Admissions::DecorSegment &segment : layout.decor) {
+            if (segment.image) {
+                hasImage = true;
+                break;
+            }
+        }
+        if (hasImage) {
+            QImage white(739, 1007, QImage::Format_RGB32);
+            white.fill(Qt::white);
+            if (!white.save(whiteImagePath, "PNG")) {
+                if (error) {
+                    *error = QStringLiteral("无法生成装饰白色卡片。");
+                }
+                return false;
+            }
+            if (!capcut->uploadFile(whiteImagePath, m_request.apiKey,
+                                    &whiteImageUrl, error)) {
+                return false;
+            }
+        }
+        for (int i = 0; i < layout.decor.size(); ++i) {
+            const Admissions::DecorSegment &segment = layout.decor.at(i);
+            const int tx = qRound(segment.transformX * layout.canvasWidth);
+            const int ty = qRound(segment.transformY * layout.canvasHeight);
+            if (segment.image) {
+                CapCutImage image;
+                image.url = whiteImageUrl;
+                image.width = 739;
+                image.height = 1007;
+                image.startUs = segment.startUs;
+                image.endUs = segment.startUs + segment.durationUs;
+                image.inAnimation = segment.animation;
+                image.inAnimationDurationUs = segment.animationUs;
+                QStringList ids;
+                if (!capcut->addImages(*draft, {image}, segment.scale, tx, ty,
+                                       &ids, error)) {
+                    return false;
+                }
+            } else {
+                const QString cutPath = QDir(workRoot).filePath(
+                    QStringLiteral("decor_%1.mp4").arg(i));
+                if (!cutSilentVideo(plan->sourcePath,
+                                    segment.startUs / 1000,
+                                    (segment.startUs + segment.durationUs)
+                                        / 1000,
+                                    cutPath, error)) {
+                    return false;
+                }
+                QString url;
+                if (!capcut->uploadFile(cutPath, m_request.apiKey, &url,
+                                        error)) {
+                    return false;
+                }
+                CapCutVideo video;
+                video.url = url;
+                video.width = plan->sourceWidth;
+                video.height = plan->sourceHeight;
+                video.startUs = segment.startUs;
+                video.endUs = segment.startUs + segment.durationUs;
+                video.volume = 1.0;
+                QStringList ids;
+                if (!capcut->addVideos(*draft, {video}, segment.scale,
+                                       segment.scale, 0.0, tx, ty, &ids,
+                                       error)) {
+                    return false;
+                }
+            }
+        }
+        addLog(StudioData::OralStage::Compose,
+               QStringLiteral("已写入 %1 段装饰层（透明复合片段 + 白色卡片）")
+                   .arg(layout.decor.size()),
+               StudioData::Tone::Info);
+    }
+
+    // 4. 文本：按字体/颜色/位置/旋转/缩放的组合分组，每组一条文本轨。
+    setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
+             62, QStringLiteral("写入标题、字幕与关键词"));
+    struct TextGroup
+    {
+        QString font;
+        QString color;
+        double x = 0.0;
+        double y = 0.0;
+        double rotation = 0.0;
+        double scale = 1.0;
+        bool italic = false;
+        bool bold = false;
+        bool glow = false;
+        bool hasShadow = true;
+        double shadowAlpha = 0.35;
+        double shadowDiffuse = 7.73;
+        double shadowDistance = 5.0;
+        double shadowAngle = -45.0;
+        int alignment = 1;
+        double lineSpacing = -1.0;
+        double lineMaxWidth = 1.0;
+        QVector<const Admissions::TextCue *> cues;
+        qint64 firstStartMs = 0;
+    };
+    QVector<TextGroup> textGroups;
+    for (const Admissions::TextCue &cue : layout.texts) {
+        TextGroup *group = nullptr;
+        for (TextGroup &candidate : textGroups) {
+            if (candidate.font == cue.font && candidate.color == cue.color
+                && qAbs(candidate.x - cue.x) < 0.0001
+                && qAbs(candidate.y - cue.y) < 0.0001
+                && qAbs(candidate.rotation - cue.rotation) < 0.0001
+                && qAbs(candidate.scale - cue.scale) < 0.0001
+                && candidate.italic == cue.italic
+                && candidate.bold == cue.bold
+                && candidate.glow == cue.glow
+                && candidate.hasShadow == cue.shadow
+                && qAbs(candidate.shadowAlpha - cue.shadowAlpha) < 0.0001
+                && qAbs(candidate.shadowDiffuse - cue.shadowDiffuse) < 0.0001
+                && qAbs(candidate.shadowDistance - cue.shadowDistance) < 0.0001
+                && qAbs(candidate.shadowAngle - cue.shadowAngle) < 0.0001
+                && candidate.alignment == cue.alignment
+                && qAbs(candidate.lineSpacing - cue.lineSpacing) < 0.0001
+                && qAbs(candidate.lineMaxWidth - cue.lineMaxWidth) < 0.0001) {
+                group = &candidate;
+                break;
+            }
+        }
+        if (!group) {
+            textGroups.append(TextGroup{cue.font, cue.color, cue.x, cue.y,
+                                        cue.rotation, cue.scale, cue.italic,
+                                        cue.bold, cue.glow, cue.shadow,
+                                        cue.shadowAlpha, cue.shadowDiffuse,
+                                        cue.shadowDistance, cue.shadowAngle,
+                                        cue.alignment, cue.lineSpacing,
+                                        cue.lineMaxWidth, {}, cue.startMs});
+            group = &textGroups.last();
+        }
+        group->cues.append(&cue);
+        group->firstStartMs = qMin(group->firstStartMs, cue.startMs);
+    }
+    std::sort(textGroups.begin(), textGroups.end(),
+              [](const TextGroup &left, const TextGroup &right) {
+                  return left.firstStartMs < right.firstStartMs;
+              });
+    for (const TextGroup &group : textGroups) {
+        CapCutCaptionStyle style;
+        style.font = group.font;
+        style.fontSize =
+            qMax(1, qRound(group.cues.first()->fontSize));
+        style.textColor = group.color;
+        style.alignment = group.alignment;
+        style.transformX = group.x * layout.canvasWidth;
+        style.transformY = group.y * layout.canvasHeight;
+        style.bold = group.bold;
+        style.italic = group.italic;
+        style.scale = group.scale;
+        style.hasShadow = group.hasShadow;
+        style.shadowAlpha = group.shadowAlpha;
+        style.shadowDiffuse = group.shadowDiffuse;
+        style.shadowDistance = group.shadowDistance;
+        style.shadowAngle = group.shadowAngle;
+        style.lineSpacing = group.lineSpacing;
+        style.lineMaxWidth = 1.0;
+        QVector<CapCutRichCaption> captions;
+        for (const Admissions::TextCue *cue : group.cues) {
+            CapCutRichCaption caption;
+            caption.startUs = cue->startUs >= 0 ? cue->startUs
+                                                : cue->startMs * 1000;
+            caption.endUs = caption.startUs
+                            + (cue->durationUs >= 0
+                                   ? cue->durationUs
+                                   : cue->durationMs * 1000);
+            caption.text = cue->text;
+            caption.fontSize = qMax(1, qRound(cue->fontSize));
+            for (const Admissions::TextCue::Animation &animation :
+                 cue->animations) {
+                if (animation.type == QLatin1String("in")) {
+                    caption.inAnimation = animation.name;
+                    caption.inAnimationDurationUs = animation.durationUs;
+                } else if (animation.type == QLatin1String("out")) {
+                    caption.outAnimation = animation.name;
+                    caption.outAnimationDurationUs = animation.durationUs;
+                } else if (animation.type == QLatin1String("loop")) {
+                    caption.loopAnimation = animation.name;
+                    caption.loopAnimationDurationUs = animation.durationUs;
+                }
+            }
+            if (cue->bubble) {
+                caption.bubble = QStringLiteral("720192:6824371748159361549");
+            }
+            caption.fixedWidth = cue->fixedWidth;
+            caption.autoWrapping = cue->autoWrapping ? 1 : 0;
+            captions.append(caption);
+        }
+        QStringList ids;
+        if (!capcut->addRichCaptions(*draft, captions, style,
+                                     group.glow ? QStringLiteral("轮廓光")
+                                                : QString(),
+                                     &ids, error)) {
+            return false;
+        }
+        // capcut-mate 的字幕接口没有 rotation 参数，只能用 0ms 旋转关键帧
+        // 复现参考草稿的 -10°；scale 已通过接口级 scale_x/scale_y 写入。
+        if (qAbs(group.rotation) > 0.0001) {
+            QVector<CapCutKeyframe> keyframes;
+            for (const QString &id : ids) {
+                CapCutKeyframe rotation;
+                rotation.segmentId = id;
+                rotation.property = QStringLiteral("KFTypeRotation");
+                rotation.offsetUs = 0;
+                rotation.value = group.rotation;
+                keyframes.append(rotation);
+            }
+            if (!capcut->addKeyframes(*draft, keyframes, error)) {
+                return false;
+            }
+        }
+    }
+    addLog(StudioData::OralStage::Compose,
+           QStringLiteral("已写入 %1 条文本片段（%2 条文本轨）")
+               .arg(layout.texts.size())
+               .arg(textGroups.size()),
+           StudioData::Tone::Ok);
+
+    // 5. 音频：通过素材服务 AK/SK 按资源 ID 取签名地址，裁剪后写入 4 条音轨。
+    setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
+             84, QStringLiteral("获取 BGM 与音效"));
+    struct UploadedAudio
+    {
+        Admissions::AudioSegment segment;
+        QString url;
+    };
+    QVector<QVector<UploadedAudio>> audioGroups(4);
+    const QString audioWorkDir = QDir(workRoot).filePath(QStringLiteral("audio"));
+    if (!QDir().mkpath(audioWorkDir)) {
+        if (error) {
+            *error = QStringLiteral("无法创建音频工作目录。");
+        }
+        return false;
+    }
+    AudioAssetsClient assets(http);
+    for (int i = 0; i < layout.audios.size(); ++i) {
+        const Admissions::AudioSegment &segment = layout.audios.at(i);
+        if (segment.resourceId.isEmpty()) {
+            addLog(StudioData::OralStage::Compose,
+                   QStringLiteral("模板音频「%1」缺少资源 ID，已跳过")
+                       .arg(segment.name),
+                   StudioData::Tone::Muted);
+            continue;
+        }
+        QString signedUrl;
+        if (!assets.resourceUrl(segment.resourceId, &signedUrl, error)) {
+            addLog(StudioData::OralStage::Compose,
+                   QStringLiteral("获取模板音频「%1」失败：%2")
+                       .arg(segment.name, error ? *error : QString()),
+                   StudioData::Tone::Muted);
+            return false;
+        }
+        QString suffix = QFileInfo(QUrl(signedUrl).path()).suffix().toLower();
+        if (suffix.isEmpty()) {
+            suffix = QStringLiteral("mp3");
+        }
+        const QString localPath =
+            QDir(audioWorkDir)
+                .filePath(QStringLiteral("%1_%2.%3")
+                              .arg(segment.resourceId)
+                              .arg(i, 2, 10, QLatin1Char('0'))
+                              .arg(suffix));
+        if (!http->downloadToFile(QUrl(signedUrl), localPath, error, 300000)) {
+            return false;
+        }
+        QString uploadPath = localPath;
+        if (segment.group != 0) {
+            uploadPath = QDir(audioWorkDir)
+                             .filePath(QStringLiteral("%1_%2_cut.mp3")
+                                           .arg(segment.resourceId)
+                                           .arg(i, 2, 10, QLatin1Char('0')));
+            if (!trimAdmissionsAudio(localPath, segment.sourceStartUs,
+                                     segment.sourceDurationUs, segment.speed,
+                                     uploadPath, error)) {
+                return false;
+            }
+        }
+        QString url;
+        if (!capcut->uploadFile(uploadPath, m_request.apiKey, &url, error)) {
+            return false;
+        }
+        UploadedAudio uploaded;
+        uploaded.segment = segment;
+        uploaded.url = url;
+        audioGroups[qBound(0, segment.group, 3)].append(uploaded);
+    }
+    for (int group = 0; group < audioGroups.size(); ++group) {
+        if (audioGroups.at(group).isEmpty()) {
+            continue;
+        }
+        QVector<CapCutAudio> audios;
+        for (const UploadedAudio &uploaded : audioGroups.at(group)) {
+            CapCutAudio audio;
+            audio.url = uploaded.url;
+            audio.startUs = uploaded.segment.startUs >= 0
+                                ? uploaded.segment.startUs
+                                : uploaded.segment.startMs * 1000;
+            const qint64 requestedEnd =
+                audio.startUs
+                + (uploaded.segment.durationUs >= 0
+                       ? uploaded.segment.durationUs
+                       : uploaded.segment.durationMs * 1000);
+            const qint64 exactDurationUs =
+                layout.durationUs > 0 ? layout.durationUs
+                                      : plan->durationMs * 1000;
+            audio.endUs = qMin(requestedEnd, exactDurationUs);
+            audio.durationUs = qMax<qint64>(1000, audio.endUs - audio.startUs);
+            audio.volume = uploaded.segment.volume;
+            audios.append(audio);
+        }
+        if (!capcut->addAudios(*draft, audios, error)) {
+            return false;
+        }
+    }
+    addLog(StudioData::OralStage::Compose,
+           QStringLiteral("已写入 %1 条音频（BGM + 音效）")
+               .arg(layout.audios.size()),
+           StudioData::Tone::Ok);
     return true;
 }
 
@@ -2847,6 +3668,33 @@ StudioData::OralResult PipelineService::makeResult(const EditPlan &plan,
     result.script = plan.speech.text;
     result.subtitleCount = plan.subtitles.cues.size();
     result.brollCount = plan.shots.shots.size();
+    const bool admissions = Admissions::isTemplate(plan.templateId);
+    int admissionsSubtitleCount = 0;
+    int admissionsSfxCount = 0;
+    QString admissionsBgm;
+    if (admissions) {
+        const QJsonArray texts =
+            plan.templateData.value(QStringLiteral("texts")).toArray();
+        for (const QJsonValue &value : texts) {
+            if (value.toObject().value(QStringLiteral("role")).toString()
+                == QLatin1String("subtitle")) {
+                ++admissionsSubtitleCount;
+            }
+        }
+        const QJsonArray audios =
+            plan.templateData.value(QStringLiteral("audios")).toArray();
+        for (const QJsonValue &value : audios) {
+            const QJsonObject audio = value.toObject();
+            if (audio.value(QStringLiteral("group")).toInt() == 0) {
+                admissionsBgm =
+                    audio.value(QStringLiteral("name")).toString();
+            } else {
+                ++admissionsSfxCount;
+            }
+        }
+        result.subtitleCount = admissionsSubtitleCount;
+        result.brollCount = 0;
+    }
     result.draftGenerated = !draftPath.isEmpty();
     result.filePath = videoPath;
     result.previewPath = previewPath;
@@ -2877,7 +3725,8 @@ StudioData::OralResult PipelineService::makeResult(const EditPlan &plan,
         {QStringLiteral("字幕"),
          QStringLiteral("%1 条 · %2")
              .arg(result.subtitleCount)
-             .arg(subtitlePresetName(plan.subtitles.preset))},
+             .arg(admissions ? QStringLiteral("逐句强调")
+                             : subtitlePresetName(plan.subtitles.preset))},
         {QStringLiteral("素材"),
          QStringLiteral("%1 处 B-Roll").arg(result.brollCount)},
     };
@@ -2899,14 +3748,19 @@ StudioData::OralResult PipelineService::makeResult(const EditPlan &plan,
     result.highlights.append(
         {{QStringLiteral("节奏"),
           QStringLiteral("%1 个转场").arg(transitionCount)},
-         {QStringLiteral("模板"), QStringLiteral("清透讲解")},
+         {QStringLiteral("模板"), StudioData::oralTemplateName(plan.templateId)},
          {QStringLiteral("音效"),
-          QStringLiteral("%1 处").arg(plan.audio.sfx.size())},
+          QStringLiteral("%1 处")
+              .arg(admissions ? admissionsSfxCount
+                              : int(plan.audio.sfx.size()))},
          {QStringLiteral("BGM"),
-          !plan.audio.bgm.name.isEmpty()
-              ? plan.audio.bgm.name
-              : (plan.audio.bgmEnabled ? QStringLiteral("未获取")
-                                       : QStringLiteral("未启用"))},
+          admissions
+              ? (admissionsBgm.isEmpty() ? QStringLiteral("未获取")
+                                         : admissionsBgm)
+              : (!plan.audio.bgm.name.isEmpty()
+                     ? plan.audio.bgm.name
+                     : (plan.audio.bgmEnabled ? QStringLiteral("未获取")
+                                              : QStringLiteral("未启用")))},
          {QStringLiteral("语义"),
           QStringLiteral("%1 个段落").arg(plan.semantics.segments.size())},
          {QStringLiteral("说话人"),

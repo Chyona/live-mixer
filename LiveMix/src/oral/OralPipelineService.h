@@ -39,6 +39,7 @@ struct PipelineRequest
     QString cacheDir;  // 分析缓存与剪辑计划
     QString outputDir; // 成片输出目录
     QString draftRoot; // 剪映草稿根目录
+    bool draftOnly = false; // 验收辅助：只生成/下载草稿，不云渲染
 };
 
 class PipelineService : public QObject
@@ -122,6 +123,10 @@ private:
     // 3. 合成阶段：上传、落轨、渲染、下载。
     bool composeDraft(EditPlan *plan, CapCutClient *capcut, HttpClient *http,
                       const QString &workDir, CapCutDraft *draft, QString *error);
+    // 升学规划模板：按 templateData 中的计划切段、落轨、加遮罩/关键帧。
+    bool composeAdmissionsDraft(EditPlan *plan, CapCutClient *capcut,
+                                HttpClient *http, const QString &workDir,
+                                CapCutDraft *draft, QString *error);
     bool addBrollTracks(EditPlan *plan, CapCutClient *capcut,
                         const CapCutDraft &draft, const QString &workDir,
                         QString *error);

@@ -162,6 +162,10 @@ qt_add_executable(LiveMixStudio
     # 这些文件与直播切片（LiveClipService / ClipTypes）完全独立。
     src/oral/OralTypes.h
     src/oral/OralTypes.cpp
+    src/oral/OralAdmissionsTemplate.h
+    src/oral/OralAdmissionsTemplate.cpp
+    src/oral/OralAdmissionsCli.h
+    src/oral/OralAdmissionsCli.cpp
     src/oral/OralMediaUtils.h
     src/oral/OralMediaUtils.cpp
     src/oral/OralAsrClient.h

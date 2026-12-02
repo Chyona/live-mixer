@@ -2,6 +2,7 @@
 #include "app/ApplicationStyle.h"
 #include "app/MainWindow.h"
 #include "core/Logger.h"
+#include "oral/OralAdmissionsCli.h"
 #include "ui/Icons.h"
 
 #include <QAbstractButton>
@@ -75,10 +76,44 @@ int main(int argc, char *argv[])
         QStringLiteral("Preselect a local video in the add-source dialog "
                        "(development preview)."),
         QStringLiteral("path"));
+    QCommandLineOption oralAdmissionsOption(
+        QStringLiteral("oral-admissions"),
+        QStringLiteral("Run the oral 'admissions' template headlessly on a video "
+                       "(acceptance test helper)."),
+        QStringLiteral("video"));
+    QCommandLineOption oralOutOption(
+        QStringLiteral("oral-out"),
+        QStringLiteral("Output directory for --oral-admissions "
+                       "(default: storage export dir)."),
+        QStringLiteral("dir"));
+    QCommandLineOption oralDraftOption(
+        QStringLiteral("oral-draft-dir"),
+        QStringLiteral("Jianying draft root for --oral-admissions "
+                       "(default: storage draft dir)."),
+        QStringLiteral("dir"));
+    QCommandLineOption oralTemplateOption(
+        QStringLiteral("oral-template"),
+        QStringLiteral("Template id for --oral-admissions "
+                       "(default: admissions; use clean for the clear template)."),
+        QStringLiteral("id"));
+    QCommandLineOption oralDraftOnlyOption(
+        QStringLiteral("oral-draft-only"),
+        QStringLiteral("Only compose and download the Jianying draft, skip "
+                       "cloud rendering (acceptance helper)."));
     parser.addOptions({pageOption, modalOption, fullscreenOption, pipelineStepOption,
                        clickOption, scrollBottomOption, screenshotOption,
-                       screenshotDelayOption, localFileOption});
+                       screenshotDelayOption, localFileOption,
+                       oralAdmissionsOption, oralOutOption, oralDraftOption,
+                       oralTemplateOption, oralDraftOnlyOption});
     parser.process(app);
+
+    if (parser.isSet(oralAdmissionsOption)) {
+        return Oral::runAdmissionsCli(parser.value(oralAdmissionsOption),
+                                      parser.value(oralOutOption),
+                                      parser.value(oralDraftOption),
+                                      parser.value(oralTemplateOption),
+                                      parser.isSet(oralDraftOnlyOption));
+    }
 
     MainWindow window;
     window.setPreviewLocalFile(parser.value(localFileOption));

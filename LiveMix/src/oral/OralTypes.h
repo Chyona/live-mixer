@@ -352,6 +352,9 @@ struct EditPlan
     SubtitlePlan subtitles;
     AudioPlan audio;
     CoverPlan cover;
+    // 模板专属数据：目前用于「升学规划」的剪辑计划（轨道/文本/音频/关键帧）。
+    // 清透讲解等其它模板保持为空，不影响既有计划格式。
+    QJsonObject templateData;
 
     // 完整计划 JSON（包含分析、镜头、字幕、音频与渲染设置）。
     QJsonObject toJson() const;

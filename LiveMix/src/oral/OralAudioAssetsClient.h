@@ -37,6 +37,9 @@ public:
     // 拉取音效列表（GET /openapi/assets/v1/sfx?page=1&page_size=100）。
     bool listSfx(QVector<SfxAsset> *assets, QString *error);
 
+    // 按全局资源 ID 取带签名的下载地址（GET /openapi/assets/v1/resources/:id）。
+    bool resourceUrl(const QString &resourceId, QString *url, QString *error);
+
 private:
     HttpClient *m_http = nullptr;
 };
