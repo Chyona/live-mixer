@@ -2977,12 +2977,52 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
                 layout.durationUs > 0 ? layout.durationUs
                                       : plan->durationMs * 1000;
             audio.endUs = qMin(requestedEnd, exactDurationUs);
+            if (audio.endUs <= audio.startUs) {
+                continue;
+            }
             audio.durationUs = qMax<qint64>(1000, audio.endUs - audio.startUs);
             audio.volume = uploaded.segment.volume;
             audios.append(audio);
         }
-        if (!capcut->addAudios(*draft, audios, error)) {
-            return false;
+        std::sort(audios.begin(), audios.end(),
+                  [](const CapCutAudio &left, const CapCutAudio &right) {
+                      return left.startUs < right.startUs;
+                  });
+        // capcut-mate 的 add_audios 按同一音轨写入，一批内时间重叠会整批
+        // 拒绝（服务端只返回「音频添加失败」）。按区间重叠把同一组拆成
+        // 多个批次提交，重叠的音效会落到不同音轨、仍然同时播放。
+        QVector<QVector<CapCutAudio>> batches;
+        QVector<qint64> batchEnds;
+        for (const CapCutAudio &audio : audios) {
+            int target = -1;
+            for (int i = 0; i < batches.size(); ++i) {
+                if (batchEnds.at(i) <= audio.startUs) {
+                    target = i;
+                    break;
+                }
+            }
+            if (target < 0) {
+                batches.append(QVector<CapCutAudio>());
+                batchEnds.append(0);
+                target = batches.size() - 1;
+            }
+            batches[target].append(audio);
+            batchEnds[target] = qMax(batchEnds.at(target), audio.endUs);
+        }
+        for (const QVector<CapCutAudio> &batch : batches) {
+            if (batch.isEmpty()) {
+                continue;
+            }
+            if (!capcut->addAudios(*draft, batch, error)) {
+                return false;
+            }
+        }
+        if (batches.size() > 1) {
+            addLog(StudioData::OralStage::Compose,
+                   QStringLiteral("音频组 %1 存在时间重叠，已拆成 %2 批写入")
+                       .arg(group)
+                       .arg(batches.size()),
+                   StudioData::Tone::Info);
         }
     }
     addLog(StudioData::OralStage::Compose,
