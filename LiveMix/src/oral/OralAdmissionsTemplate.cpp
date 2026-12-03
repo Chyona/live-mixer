@@ -148,14 +148,67 @@ struct Builder
     qint64 durationMs = 0;
     QVector<Clause> clauses;
     QVector<TextCue> subtitles;
+    // true 时使用内容自适应规则；参考草稿 29 仍走原有的 1:1 复刻分支。
+    bool generic = false;
 
     qint64 at(int word) const { return midpoint(words, word - 1, word); }
+
+    // 通用分支的兜底切分点：优先落在语义连接词上，找不到时按 7 字左右切开。
+    int chooseGenericSplit(const QString &text) const
+    {
+        static const QStringList connectors = {
+            QStringLiteral("不仅仅是"), QStringLiteral("不是"),
+            QStringLiteral("而是"),     QStringLiteral("因为"),
+            QStringLiteral("所以"),     QStringLiteral("但是"),
+            QStringLiteral("其实"),     QStringLiteral("如果"),
+            QStringLiteral("可能"),     QStringLiteral("不能"),
+            QStringLiteral("希望"),     QStringLiteral("认为"),
+            QStringLiteral("影响"),     QStringLiteral("学校"),
+            QStringLiteral("专业"),     QStringLiteral("高考"),
+            QStringLiteral("志愿"),     QStringLiteral("分数"),
+            QStringLiteral("的"),       QStringLiteral("也"),
+            QStringLiteral("就"),
+        };
+        for (const QString &mark : connectors) {
+            int from = 0;
+            while (true) {
+                const int index = text.indexOf(mark, from);
+                if (index < 0) {
+                    break;
+                }
+                if (index >= 2 && index <= text.size() - 2) {
+                    return index;
+                }
+                from = index + 1;
+            }
+        }
+        return qMin(7, text.size() - 2);
+    }
 
     void appendCue(const QString &text, int startWord, int endWord, qint64 startMs)
     {
         if (text.trimmed().isEmpty() || startWord < 0 || endWord < startWord
             || endWord >= words.size()) {
             return;
+        }
+        // 通用分支保证任何路径都不会产出一条超长字幕；按词边界递归拆短。
+        if (generic && text.size() > 10) {
+            const int wanted = chooseGenericSplit(text);
+            int splitWord = startWord;
+            int consumed = 0;
+            while (splitWord <= endWord
+                   && consumed + words.at(splitWord).text.size() <= wanted) {
+                consumed += words.at(splitWord).text.size();
+                ++splitWord;
+            }
+            if (splitWord > startWord && splitWord <= endWord && consumed > 0
+                && consumed < text.size()) {
+                appendCue(text.left(consumed), startWord, splitWord - 1,
+                          startMs);
+                appendCue(text.mid(consumed), splitWord, endWord,
+                          words.at(splitWord).startMs);
+                return;
+            }
         }
         TextCue cue = makeCue(text, startMs,
                               words.at(endWord).endMs - startMs,
@@ -299,6 +352,48 @@ struct Builder
             rest.enumClause = clause.enumClause;
             splitClause(rest, true, words.at(startWord + orIndex - 1).endMs);
             return;
+        }
+
+        // 通用分支：在语义连接词处断开，避免整段口播按 7 字机械切分。
+        // 短句保持完整，只有超过 10 字才继续找连接词。
+        if (generic && text.size() > 10) {
+            static const QStringList genericMarkers = {
+                QStringLiteral("不仅仅是"), QStringLiteral("不是"),
+                QStringLiteral("而是"),     QStringLiteral("可能"),
+                QStringLiteral("不能"),     QStringLiteral("希望"),
+                QStringLiteral("认为"),     QStringLiteral("影响"),
+                QStringLiteral("的"),       QStringLiteral("也"),
+                QStringLiteral("就"),
+            };
+            for (const QString &mark : genericMarkers) {
+                if (text.startsWith(mark) && text.size() > mark.size()) {
+                    appendCue(mark, startWord,
+                              startWord + mark.size() - 1, clauseStart);
+                    Clause rest;
+                    rest.startWord = startWord + mark.size();
+                    rest.endWord = endWord;
+                    rest.text = text.mid(mark.size());
+                    rest.enumClause = clause.enumClause;
+                    splitClause(rest, true,
+                                words.at(startWord + mark.size() - 1).endMs);
+                    return;
+                }
+                const int index = text.indexOf(mark);
+                const int minIndex = mark.size() == 1 ? 3 : 2;
+                if (index >= minIndex && index <= 8
+                    && index < text.size() - 2) {
+                    appendCue(text.left(index), startWord,
+                              startWord + index - 1, clauseStart);
+                    Clause rest;
+                    rest.startWord = startWord + index;
+                    rest.endWord = endWord;
+                    rest.text = text.mid(index);
+                    rest.enumClause = clause.enumClause;
+                    splitClause(rest, true,
+                                words.at(startWord + index - 1).endMs);
+                    return;
+                }
+            }
         }
 
         if (text.size() > 10) {
@@ -793,8 +888,6 @@ void applyReferenceTimeline(Plan *plan)
         16133333,  16533333, 17100000, 18483333, 21066666, 22600000,
     };
     const qint64 durationUs = 23483333;
-    plan->durationUs = durationUs;
-    plan->durationMs = durationUs / 1000;
     const bool structureMatches =
         plan->v1.size() == 18
         && std::count_if(plan->texts.begin(), plan->texts.end(),
@@ -803,8 +896,11 @@ void applyReferenceTimeline(Plan *plan)
                          })
                == 24;
     if (!structureMatches) {
+        // 参考时间网格只对参考文案成立；其它内容保留 ASR 实际片长。
         return;
     }
+    plan->durationUs = durationUs;
+    plan->durationMs = durationUs / 1000;
 
     // V1 切片：18 段，最后一段落到片尾。
     for (int i = 0; i < plan->v1.size(); ++i) {
@@ -977,7 +1073,7 @@ void applyReferenceTimeline(Plan *plan)
     }
 }
 
-Plan build(const SpeechAnalysis &speech)
+Plan buildInternal(const SpeechAnalysis &speech, bool generic)
 {
     Plan plan;
     plan.durationMs = speech.durationMs;
@@ -985,8 +1081,12 @@ Plan build(const SpeechAnalysis &speech)
 
     Builder builder;
     builder.durationMs = speech.durationMs;
+    builder.generic = generic;
+    QVector<QPair<int, int>> utteranceRanges;
     for (const Utterance &utterance : speech.utterances) {
+        const int start = builder.words.size();
         builder.words += utterance.words;
+        utteranceRanges.append({start, builder.words.size()});
     }
     const QVector<Word> &words = builder.words;
 
@@ -1035,6 +1135,58 @@ Plan build(const SpeechAnalysis &speech)
             }
             boundaries.append({index, false});
             from = index + marker.size();
+        }
+    }
+    // 通用分支：ASR 的标点保存在 utterance.text 里，逐词时间线本身不含标点。
+    // 参考分支只靠固定提示词切句，遇到其它文案会整段不分句；这里把
+    // utterance 边界和句内标点映射回逐词位置，作为通用分句依据。
+    if (generic) {
+        const auto isBreakChar = [](QChar ch) {
+            static const QString breaks =
+                QStringLiteral("，。！？；、,.!?;：:…—");
+            return breaks.contains(ch);
+        };
+        for (int u = 0;
+             u < speech.utterances.size() && u < utteranceRanges.size(); ++u) {
+            const Utterance &utterance = speech.utterances.at(u);
+            const int startWord = utteranceRanges.at(u).first;
+            const int endWord = utteranceRanges.at(u).second;
+            if (startWord >= endWord || startWord >= wordSpans.size()) {
+                continue;
+            }
+            boundaries.append({wordSpans.at(startWord).first, false});
+            QString aligned;
+            QVector<int> flatPositions;
+            for (int w = startWord; w < endWord && w < wordSpans.size(); ++w) {
+                const QString wordText = words.at(w).text;
+                for (int c = 0; c < wordText.size(); ++c) {
+                    aligned += wordText.at(c);
+                    flatPositions.append(wordSpans.at(w).first + c);
+                }
+            }
+            int pos = 0;
+            for (const QChar ch : utterance.text) {
+                if (ch.isSpace()) {
+                    continue;
+                }
+                if (isBreakChar(ch)) {
+                    if (pos < flatPositions.size()) {
+                        boundaries.append({flatPositions.at(pos), false});
+                    } else if (endWord > startWord) {
+                        boundaries.append(
+                            {wordSpans.at(endWord - 1).second, false});
+                    }
+                    continue;
+                }
+                if (pos < aligned.size() && aligned.at(pos) == ch) {
+                    ++pos;
+                    continue;
+                }
+                const int found = aligned.indexOf(ch, pos);
+                if (found >= 0 && found - pos <= 2) {
+                    pos = found + 1;
+                }
+            }
         }
     }
     std::sort(boundaries.begin(), boundaries.end(),
@@ -1153,6 +1305,7 @@ Plan build(const SpeechAnalysis &speech)
     int quoteFirstCue = -1;
     qint64 quoteStart = -1;
     qint64 quoteEnd = -1;
+    QString genericQuoteText;
     for (int i = 0; i + 2 < builder.subtitles.size(); ++i) {
         const TextCue &first = builder.subtitles.at(i);
         const TextCue &second = builder.subtitles.at(i + 1);
@@ -1166,10 +1319,56 @@ Plan build(const SpeechAnalysis &speech)
             break;
         }
     }
+    // 通用分支：找一句观点句作为黄色引言卡（我认为 / 我觉得 / 关键是…）。
+    if (quoteFirstCue < 0 && builder.generic) {
+        static const QStringList thesisMarkers = {
+            QStringLiteral("我认为"), QStringLiteral("我觉得"),
+            QStringLiteral("在我看来"), QStringLiteral("我的观点"),
+        };
+        static const QStringList fallbackMarkers = {
+            QStringLiteral("其实"), QStringLiteral("关键是"),
+            QStringLiteral("最重要的是"),
+        };
+        const auto pickQuote = [&](const QStringList &markers) {
+            // 先按提示词优先级找，避免「从我的观点看」这类引导句抢先。
+            for (const QString &marker : markers) {
+                for (const Clause &clause : builder.clauses) {
+                    if (clause.text.size() < 6 || clause.text.size() > 40
+                        || clause.startWord < 0
+                        || clause.endWord >= words.size()) {
+                        continue;
+                    }
+                    if (!clause.text.contains(marker)) {
+                        continue;
+                    }
+                    const qint64 start = qMax<qint64>(
+                        0, words.at(clause.startWord).startMs - 100);
+                    const qint64 end = qMin<qint64>(
+                        plan.durationMs, words.at(clause.endWord).endMs + 200);
+                    if (end - start < 800) {
+                        continue;
+                    }
+                    genericQuoteText = clause.text;
+                    quoteStart = start;
+                    quoteEnd = end;
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!pickQuote(thesisMarkers)) {
+            pickQuote(fallbackMarkers);
+        }
+    }
 
     // 5. V1 切点：标点句首 + 关键词/枚举项首字 + 第二次「报志愿」句末。
     QSet<qint64> cutSet;
     cutSet.insert(0);
+    // 通用引言卡：让被遮罩的片段恰好从 quoteStart 开始、到 quoteEnd 结束。
+    if (builder.generic && quoteStart >= 0 && quoteEnd > quoteStart) {
+        cutSet.insert(quoteStart);
+        cutSet.insert(quoteEnd);
+    }
     for (const Clause &clause : builder.clauses) {
         const qint64 start =
             clause.startWord == 0
@@ -1192,6 +1391,18 @@ Plan build(const SpeechAnalysis &speech)
             ++baoZhiYuanCount;
             if (baoZhiYuanCount == 2) {
                 cutSet.insert(cue.startMs + cue.durationMs);
+            }
+        }
+    }
+    // 通用分支：没有固定提示词的文案也要有参考草稿级别的切镜密度，
+    // 以字幕句首为切点，间隔不足 450ms 的合并，避免碎镜。
+    if (builder.generic) {
+        qint64 lastCut = 0;
+        for (const TextCue &cue : builder.subtitles) {
+            const qint64 start = qMax<qint64>(0, cue.startMs);
+            if (start - lastCut >= 450) {
+                cutSet.insert(start);
+                lastCut = start;
             }
         }
     }
@@ -1300,16 +1511,73 @@ Plan build(const SpeechAnalysis &speech)
             hookTitleStartWord = hookClause.startWord;
         }
     }
+    // 通用分支：没有「XX 两大坑」时，用片头问句复刻「大标题 + 红色标签」。
+    if (builder.generic && hookTitleStartWord < 0 && !builder.clauses.isEmpty()
+        && !builder.subtitles.isEmpty()) {
+        const Clause &hookClause = builder.clauses.first();
+        static const QRegularExpression questionPattern(
+            QStringLiteral("^(.*?)(哪个更重要|哪个好|怎么选|怎么办|为什么|"
+                           "是什么|好不好|值不值)$"));
+        const QRegularExpressionMatch hook =
+            questionPattern.match(hookClause.text);
+        if (hook.hasMatch()) {
+            const QString title = hook.captured(1).trimmed();
+            const QString label = hook.captured(2);
+            const int labelStart = hookClause.endWord - label.size() + 1;
+            if (title.size() >= 2 && title.size() <= 8
+                && label.size() >= 2 && label.size() <= 6
+                && labelStart >= hookClause.startWord
+                && labelStart <= hookClause.endWord) {
+                const qint64 titleEnd =
+                    builder.subtitles.size() > 2
+                        ? builder.subtitles.at(2).startMs
+                        : builder.subtitles.first().startMs
+                              + builder.subtitles.first().durationMs;
+                TextCue titleCue =
+                    makeCue(title, 0, titleEnd,
+                            QStringLiteral("hook_title"),
+                            QStringLiteral("俊雅体"), 75.93276977539062,
+                            QStringLiteral("#f9f3c4"), 0.0,
+                            0.535087489652099);
+                titleCue.rotation = -10.0;
+                titleCue.italic = true;
+                titleCue.shadowDiffuse = 7.7273;
+                titleCue.lineSpacing = 0.02;
+                titleCue.lineMaxWidth = 1.0;
+                titleCue.fixedWidth = 651.1758470535278;
+                titleCue.autoWrapping = false;
+                addAnimation(&titleCue, QStringLiteral("in"),
+                             QStringLiteral("向右露出"), 300000);
+                plan.texts.append(titleCue);
+
+                const qint64 labelStartMs =
+                    qMax<qint64>(0, words.at(labelStart).startMs - 120);
+                TextCue labelCue = makeCue(
+                    label, labelStartMs,
+                    builder.subtitles.first().startMs
+                        + builder.subtitles.first().durationMs - labelStartMs,
+                    QStringLiteral("hook_label"), QStringLiteral("得意黑"),
+                    15.718487394958032, QStringLiteral("#b71c1c"), 0.0,
+                    -0.390625);
+                labelCue.rotation = -10.0;
+                labelCue.italic = true;
+                labelCue.shadow = false;
+                labelCue.lineSpacing = 0.02;
+                labelCue.hasBackground = true;
+                labelCue.backgroundColor = QStringLiteral("#FFFFFF");
+                labelCue.backgroundAlpha = 1.0;
+                addAnimation(&labelCue, QStringLiteral("in"),
+                             QStringLiteral("雪光模糊"), 300000);
+                plan.texts.append(labelCue);
+                hookTitleStartWord = hookClause.startWord;
+            }
+        }
+    }
     Q_UNUSED(hookTitleStartWord);
 
-    // 7. 引言卡：使用前面定位的三连字幕生成黄色引言卡。
+    // 7. 引言卡：使用前面定位的三连字幕或通用观点句生成黄色引言卡。
     int quoteSegment = -1;
-    if (quoteFirstCue >= 0) {
-        const TextCue &first = builder.subtitles.at(quoteFirstCue);
-        const TextCue &second = builder.subtitles.at(quoteFirstCue + 1);
-        const TextCue &third = builder.subtitles.at(quoteFirstCue + 2);
-        QString quoteText = first.text + QStringLiteral(",") + second.text
-                            + QLatin1Char('\n') + third.text;
+    const auto addQuoteBlock = [&](const QString &quoteText) {
         TextCue quote = makeCue(
             quoteText, quoteStart, quoteEnd - quoteStart,
             QStringLiteral("quote_block"), QStringLiteral("思源粗宋"), 12.0,
@@ -1339,6 +1607,36 @@ Plan build(const SpeechAnalysis &speech)
         plan.texts.append(glyph1);
         plan.texts.append(glyph2);
         quoteSegment = segmentIndexAt(quoteStart + 1);
+    };
+    if (quoteFirstCue >= 0) {
+        const TextCue &first = builder.subtitles.at(quoteFirstCue);
+        const TextCue &second = builder.subtitles.at(quoteFirstCue + 1);
+        const TextCue &third = builder.subtitles.at(quoteFirstCue + 2);
+        QString quoteText = first.text + QStringLiteral(",") + second.text
+                            + QLatin1Char('\n') + third.text;
+        addQuoteBlock(quoteText);
+    } else if (!genericQuoteText.isEmpty()) {
+        QString text = genericQuoteText;
+        int breakAt = -1;
+        for (const QString &keyword : kKeywords) {
+            const int index = text.indexOf(keyword);
+            if (index >= 2 && index <= text.size() - 2) {
+                breakAt = index;
+                break;
+            }
+        }
+        if (breakAt < 0) {
+            const int index = text.indexOf(QStringLiteral("是"));
+            if (index >= 2 && index <= text.size() - 2) {
+                breakAt = index;
+            }
+        }
+        if (breakAt > 0) {
+            text.insert(breakAt, QLatin1Char('\n'));
+        } else if (text.size() > 12) {
+            text.insert(text.size() / 2, QLatin1Char('\n'));
+        }
+        addQuoteBlock(text);
     }
 
     // 8. 单个强调词：忽悠 / 尤其。
@@ -1384,6 +1682,41 @@ Plan build(const SpeechAnalysis &speech)
             transitionSegment = index;
         }
     }
+    // 通用分支：用「不仅仅是 / 更重要的是」等转折词复刻红字过渡。
+    if (builder.generic && transitionSegment < 0) {
+        static const QStringList markers = {
+            QStringLiteral("不仅仅是"), QStringLiteral("更重要的是"),
+            QStringLiteral("关键是"),   QStringLiteral("尤其是"),
+        };
+        for (const QString &marker : markers) {
+            int startWord = -1;
+            int endWord = -1;
+            if (!findPhrase(words, marker, 0, &startWord, &endWord)) {
+                continue;
+            }
+            const int index = segmentIndexAt(words.at(startWord).startMs);
+            const VideoSegment &segment = plan.v1.at(index);
+            // 过渡花字至少保留 1.2 秒，避免短切片一闪而过。
+            const qint64 end = qMin<qint64>(
+                plan.durationMs,
+                qMax<qint64>(segment.startMs + segment.durationMs,
+                             segment.startMs + 1200));
+            TextCue cue = makeCue(marker, segment.startMs, end - segment.startMs,
+                                  QStringLiteral("transition"),
+                                  QStringLiteral("思源粗宋"), 18.0,
+                                  QStringLiteral("#b71c1c"), 0.0,
+                                  -0.263020833333333);
+            cue.italic = true;
+            cue.alignment = 0;
+            cue.lineSpacing = 0.22;
+            cue.shadowDiffuse = 8.0;
+            addAnimation(&cue, QStringLiteral("in"), QStringLiteral("滚入"),
+                         500000);
+            plan.texts.append(cue);
+            transitionSegment = index;
+            break;
+        }
+    }
 
     // 9. 大字口号：不要想着 / 一分不费。
     int bigSegment = -1;
@@ -1424,6 +1757,73 @@ Plan build(const SpeechAnalysis &speech)
                          QStringLiteral("向上弹入"), 300000);
             plan.texts.append(second);
             bigSegment = index;
+        }
+    }
+    // 通用分支：抓「A 不是 B」句式复刻两段式大字口号（如「高考 / 不是短跑」）。
+    if (builder.generic && bigSegment < 0) {
+        static const QRegularExpression contrast(
+            QStringLiteral("^(.{1,4}?)不是(.{2,4}?)(?:一|的|也|就|而|是|$|"
+                           "，|。|！|？)"));
+        for (const Clause &clause : builder.clauses) {
+            const QRegularExpressionMatch match = contrast.match(clause.text);
+            if (!match.hasMatch()) {
+                continue;
+            }
+            const QString lead = match.captured(1).trimmed();
+            const QString phrase = match.captured(2).trimmed();
+            if (lead.isEmpty() || phrase.isEmpty()) {
+                continue;
+            }
+            const int index =
+                segmentIndexAt(words.at(clause.startWord).startMs);
+            const qint64 firstStart = words.at(clause.startWord).startMs;
+            const int negationWord = clause.startWord + lead.size();
+            if (negationWord >= words.size()) {
+                continue;
+            }
+            const qint64 secondStart = words.at(negationWord).startMs;
+            if (secondStart <= firstStart) {
+                continue;
+            }
+            TextCue first = makeCue(
+                lead, firstStart, secondStart - firstStart,
+                QStringLiteral("big_slogan"), QStringLiteral("俊雅体"),
+                52.2689094543457, QStringLiteral("#FFFFFF"), 0.0,
+                0.687520695364238);
+            first.glow = true;
+            first.shadowDiffuse = 8.0;
+            first.lineSpacing = 0.02;
+            first.fixedWidth = 745.0970649719238;
+            first.autoWrapping = false;
+            addAnimation(&first, QStringLiteral("in"),
+                         QStringLiteral("打字光标"), 800000);
+            addAnimation(&first, QStringLiteral("out"),
+                         QStringLiteral("向下弹出"), 200000);
+            plan.texts.append(first);
+
+            const QString secondText =
+                QStringLiteral("不是") + phrase;
+            // 大字口号是独立花字层，可以跨切镜；至少保留 1.2 秒可读时间。
+            const qint64 secondEnd = qMin<qint64>(
+                plan.durationMs,
+                qMax<qint64>(secondStart + 1200,
+                             qMin<qint64>(segmentEnd(index),
+                                          secondStart + 2000)));
+            TextCue second = makeCue(
+                secondText, secondStart, secondEnd - secondStart,
+                QStringLiteral("big_slogan"), QStringLiteral("俊雅体"),
+                52.2689094543457, QStringLiteral("#fe5252"), 0.0,
+                0.687520695364238);
+            second.glow = true;
+            second.shadowDiffuse = 8.0;
+            second.lineSpacing = 0.02;
+            second.fixedWidth = 745.0970649719238;
+            second.autoWrapping = false;
+            addAnimation(&second, QStringLiteral("in"),
+                         QStringLiteral("向上弹入"), 300000);
+            plan.texts.append(second);
+            bigSegment = index;
+            break;
         }
     }
 
@@ -1568,6 +1968,95 @@ Plan build(const SpeechAnalysis &speech)
             ++layoutIndex;
         }
     }
+    // 通用分支：内容里出现哪些关键词，就给哪些关键词加蓝色标注。
+    if (builder.generic) {
+        QSet<QString> usedKeywords;
+        for (const TextCue &cue : plan.texts) {
+            if (cue.role == QLatin1String("keyword")) {
+                usedKeywords.insert(cue.text);
+            }
+        }
+        static const QStringList genericKeywords = {
+            QStringLiteral("高考"), QStringLiteral("专业"),
+            QStringLiteral("学校"), QStringLiteral("城市"),
+            QStringLiteral("院校"), QStringLiteral("就业"),
+            QStringLiteral("分数"), QStringLiteral("志愿"),
+            QStringLiteral("调剂"), QStringLiteral("学历"),
+            QStringLiteral("编制"),
+        };
+        const qint64 earliest = qMin<qint64>(3000, plan.durationMs / 5);
+        int emitted = 0;
+        int genericLayoutIndex = layoutIndex;
+        for (const QString &keyword : genericKeywords) {
+            if (emitted >= 3 || usedKeywords.contains(keyword)) {
+                continue;
+            }
+            int startWord = -1;
+            int endWord = -1;
+            int chosenWord = -1;
+            int occurrence = 0;
+            while (findPhrase(words, keyword, occurrence, &startWord,
+                              &endWord)) {
+                ++occurrence;
+                if (words.at(startWord).startMs < earliest) {
+                    continue;
+                }
+                const qint64 candidateStart =
+                    words.at(startWord).startMs;
+                const qint64 candidateEnd =
+                    qMin<qint64>(plan.durationMs, candidateStart + 2000);
+                if (candidateEnd - candidateStart < 400) {
+                    continue;
+                }
+                bool overlaps = false;
+                for (const TextCue &cue : plan.texts) {
+                    if (cue.role != QLatin1String("big_slogan")
+                        && cue.role != QLatin1String("quote_block")
+                        && cue.role != QLatin1String("transition")
+                        && cue.role != QLatin1String("hook_title")
+                        && cue.role != QLatin1String("hook_label")) {
+                        continue;
+                    }
+                    if (candidateStart < cue.startMs + cue.durationMs
+                        && cue.startMs < candidateEnd) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) {
+                    chosenWord = startWord;
+                    break;
+                }
+                if (occurrence >= 8) {
+                    break;
+                }
+            }
+            if (chosenWord < 0) {
+                continue;
+            }
+            const qint64 start = words.at(chosenWord).startMs;
+            const qint64 end = qMin<qint64>(plan.durationMs, start + 2000);
+            const KeywordLayout &layout =
+                layouts.at(qMin(genericLayoutIndex, layouts.size() - 1));
+            TextCue cue = makeCue(
+                keyword, start, end - start, QStringLiteral("keyword"),
+                QStringLiteral("俊雅体"), 14.703781512605056, layout.color,
+                layout.x, layout.y);
+            cue.bubble = layout.bubble;
+            cue.scale = layout.scale;
+            cue.shadow = false;
+            cue.lineSpacing = 0.02;
+            cue.fixedWidth = 192.86114931106567;
+            cue.autoWrapping = false;
+            applyKeywordBackground(&cue);
+            addAnimation(&cue, QStringLiteral("in"), layout.animation,
+                         300000);
+            plan.texts.append(cue);
+            usedKeywords.insert(keyword);
+            ++genericLayoutIndex;
+            ++emitted;
+        }
+    }
 
     // 11. 字幕入轨（按参考草稿的横向位置微调引言卡下的三句字幕）。
     for (TextCue &cue : builder.subtitles) {
@@ -1606,13 +2095,19 @@ Plan build(const SpeechAnalysis &speech)
             }
         }
     }
+    QSet<int> keywordSegments;
+    if (builder.generic) {
+        for (const TextCue &cue : plan.texts) {
+            if (cue.role == QLatin1String("keyword")) {
+                keywordSegments.insert(segmentIndexAt(cue.startMs));
+            }
+        }
+    }
     for (int i = 0; i < plan.v1.size(); ++i) {
         VideoSegment &segment = plan.v1[i];
         double scale = 1.0;
         if (i == 0) {
             scale = 1.2;
-        } else if (i < 4) {
-            scale = 1.1;
         } else if (i == quoteSegment) {
             scale = 0.752282491944146;
             segment.transformX = -0.501176470588235;
@@ -1623,11 +2118,15 @@ Plan build(const SpeechAnalysis &speech)
             segment.mask.centerY = 0.333774834437086;
             segment.mask.width = 0.537647058823529;
             segment.mask.height = 0.301082352941177;
+        } else if (quoteSegment >= 0 && i == quoteSegment + 1) {
+            scale = 1.05;
+        } else if (i < 4) {
+            scale = 1.1;
         } else if (i == bigSegment) {
             scale = 1.1;
         } else if (i == transitionSegment || i == calloutSegment) {
             scale = 1.1;
-        } else if (quoteSegment >= 0 && i == quoteSegment + 1) {
+        } else if (builder.generic && keywordSegments.contains(i)) {
             scale = 1.05;
         } else if (i == compoundPrefixSegment
                    || i == keywordEmploymentSegment) {
@@ -1661,6 +2160,9 @@ Plan build(const SpeechAnalysis &speech)
         } else if (i == bigSegment) {
             points = {scalePoint(1000, 1.0), scalePoint(1083, 1.1)};
         } else if (i == summarySegment || i == keywordEmploymentSegment) {
+            points = {scalePoint(0, 1.0), scalePoint(167, 1.05)};
+        } else if (builder.generic
+                   && (keywordSegments.contains(i) || i % 4 == 0)) {
             points = {scalePoint(0, 1.0), scalePoint(167, 1.05)};
         }
         if (points.isEmpty()) {
@@ -1710,7 +2212,8 @@ Plan build(const SpeechAnalysis &speech)
     // 复合片段用内置气泡贴图（城市/院校，取自参考草稿复合片段封面，
     // 位置已烘焙到整幅画布）复现；白色卡片用本地生成的 739×1007
     // 纯白 PNG 复现；两者都不引用外部素材。
-    {
+    // 这些素材与时间点只对参考草稿成立，通用分支不叠加，避免随机白卡。
+    if (!builder.generic) {
         DecorSegment compoundV2;
         compoundV2.track = 2;
         compoundV2.startUs = 16533333;
@@ -1785,14 +2288,19 @@ Plan build(const SpeechAnalysis &speech)
     addAudio(QStringLiteral("风铃声"), QStringLiteral("2128011203790770176"), 0,
              3533, 100000, 3533333, 1.0, 1.0, 1);
     qint64 labelStartMs = 0;
+    bool hasHookLabel = false;
     for (const TextCue &cue : plan.texts) {
         if (cue.role == QStringLiteral("hook_label")) {
             labelStartMs = cue.startMs;
+            hasHookLabel = true;
             break;
         }
     }
-    addAudio(QStringLiteral("撞击光1"), QStringLiteral("2128011198833102848"),
-             labelStartMs, 1500, 0, 1500000, 1.0, 1.0, 2);
+    if (hasHookLabel) {
+        addAudio(QStringLiteral("撞击光1"),
+                 QStringLiteral("2128011198833102848"), labelStartMs, 1500,
+                 0, 1500000, 1.0, 1.0, 2);
+    }
     const qint64 firstSubtitleEnd =
         builder.subtitles.isEmpty()
             ? 0
@@ -1840,6 +2348,21 @@ Plan build(const SpeechAnalysis &speech)
                      cue.startMs + 517, 517, 733333, 516667, 1.0, 1.0, 1);
         }
     }
+    // 通用分支：参考文案以外的关键词用轻量「啵」声标记。
+    if (builder.generic) {
+        QSet<QString> sounded = {QStringLiteral("专业"),
+                                 QStringLiteral("院校")};
+        for (const TextCue &cue : plan.texts) {
+            if (cue.role != QLatin1String("keyword")
+                || sounded.contains(cue.text)) {
+                continue;
+            }
+            addAudio(QStringLiteral("啵1"),
+                     QStringLiteral("2127612592057749504"), cue.startMs, 350,
+                     0, 350000, 0.296980023384094, 1.0, 1);
+            sounded.insert(cue.text);
+        }
+    }
     if (!builder.subtitles.isEmpty()) {
         const TextCue &last = builder.subtitles.last();
         addAudio(QStringLiteral("叮叮"), QStringLiteral("2128011194848514048"),
@@ -1853,8 +2376,56 @@ Plan build(const SpeechAnalysis &speech)
         all += builder.subtitles;
         return all;
     }();
-    applyReferenceTimeline(&plan);
+    if (!generic) {
+        applyReferenceTimeline(&plan);
+    }
     return plan;
+}
+
+namespace {
+
+int subtitleCueCount(const Plan &plan)
+{
+    return int(std::count_if(plan.texts.begin(), plan.texts.end(),
+                            [](const TextCue &cue) {
+                                return cue.role == QLatin1String("subtitle");
+                            }));
+}
+
+bool referenceScriptMatches(const SpeechAnalysis &speech)
+{
+    QString text;
+    for (const Utterance &utterance : speech.utterances) {
+        for (const Word &word : utterance.words) {
+            text += word.text;
+        }
+    }
+    static const QStringList anchors = {
+        QStringLiteral("高考"),     QStringLiteral("填报志愿"),
+        QStringLiteral("两大坑"),   QStringLiteral("报志愿"),
+        QStringLiteral("专业"),     QStringLiteral("城市"),
+        QStringLiteral("院校"),     QStringLiteral("就业"),
+    };
+    for (const QString &anchor : anchors) {
+        if (!text.contains(anchor)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+Plan build(const SpeechAnalysis &speech)
+{
+    // 参考草稿 29 的文案与结构：保持原有 1:1 微秒时间网格。
+    const Plan reference = buildInternal(speech, false);
+    if (reference.v1.size() == 18 && subtitleCueCount(reference) == 24
+        && referenceScriptMatches(speech)) {
+        return reference;
+    }
+    // 其它口播：按 ASR 标点/句界重新分句，并套用同类节奏与花字规则。
+    return buildInternal(speech, true);
 }
 
 } // namespace Admissions
