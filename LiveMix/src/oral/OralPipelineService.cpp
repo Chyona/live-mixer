@@ -2616,7 +2616,7 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
                StudioData::Tone::Info);
     }
 
-    // 3.5 装饰层：V2/V3 的复合片段（透明占位）与白色卡片。
+    // 3.5 装饰层：V2/V3 的复合片段（内置气泡贴图）与白色卡片。
     if (!layout.decor.isEmpty()) {
         QString whiteImageUrl;
         const QString whiteImagePath =
@@ -2646,6 +2646,37 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
             const Admissions::DecorSegment &segment = layout.decor.at(i);
             const int tx = qRound(segment.transformX * layout.canvasWidth);
             const int ty = qRound(segment.transformY * layout.canvasHeight);
+            if (!segment.overlay.isEmpty()) {
+                // 复合片段用内置气泡贴图复现：贴图已按参考草稿的最终位置
+                // 烘焙到整幅画布上，直接居中铺满即可。
+                const QString assetPath = QDir(workRoot).filePath(
+                    QFileInfo(segment.overlay).fileName());
+                QFile::remove(assetPath);
+                if (!QFile::copy(QStringLiteral(":/") + segment.overlay,
+                                 assetPath)) {
+                    if (error) {
+                        *error = QStringLiteral("无法读取内置气泡贴图。");
+                    }
+                    return false;
+                }
+                QString url;
+                if (!capcut->uploadFile(assetPath, m_request.apiKey, &url,
+                                        error)) {
+                    return false;
+                }
+                CapCutImage image;
+                image.url = url;
+                image.width = layout.canvasWidth;
+                image.height = layout.canvasHeight;
+                image.startUs = segment.startUs;
+                image.endUs = segment.startUs + segment.durationUs;
+                QStringList ids;
+                if (!capcut->addImages(*draft, {image}, 1.0, 0, 0, &ids,
+                                       error)) {
+                    return false;
+                }
+                continue;
+            }
             if (segment.image) {
                 CapCutImage image;
                 image.url = whiteImageUrl;
@@ -2691,7 +2722,7 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
             }
         }
         addLog(StudioData::OralStage::Compose,
-               QStringLiteral("已写入 %1 段装饰层（透明复合片段 + 白色卡片）")
+               QStringLiteral("已写入 %1 段装饰层（气泡贴图 + 白色卡片）")
                    .arg(layout.decor.size()),
                StudioData::Tone::Info);
     }
@@ -2718,6 +2749,9 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
         int alignment = 1;
         double lineSpacing = -1.0;
         double lineMaxWidth = 1.0;
+        bool hasBackground = false;
+        QString backgroundColor;
+        double backgroundAlpha = 1.0;
         QVector<const Admissions::TextCue *> cues;
         qint64 firstStartMs = 0;
     };
@@ -2740,7 +2774,11 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
                 && qAbs(candidate.shadowAngle - cue.shadowAngle) < 0.0001
                 && candidate.alignment == cue.alignment
                 && qAbs(candidate.lineSpacing - cue.lineSpacing) < 0.0001
-                && qAbs(candidate.lineMaxWidth - cue.lineMaxWidth) < 0.0001) {
+                && qAbs(candidate.lineMaxWidth - cue.lineMaxWidth) < 0.0001
+                && candidate.hasBackground == cue.hasBackground
+                && candidate.backgroundColor == cue.backgroundColor
+                && qAbs(candidate.backgroundAlpha - cue.backgroundAlpha)
+                       < 0.0001) {
                 group = &candidate;
                 break;
             }
@@ -2752,7 +2790,9 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
                                         cue.shadowAlpha, cue.shadowDiffuse,
                                         cue.shadowDistance, cue.shadowAngle,
                                         cue.alignment, cue.lineSpacing,
-                                        cue.lineMaxWidth, {}, cue.startMs});
+                                        cue.lineMaxWidth, cue.hasBackground,
+                                        cue.backgroundColor,
+                                        cue.backgroundAlpha, {}, cue.startMs});
             group = &textGroups.last();
         }
         group->cues.append(&cue);
@@ -2781,6 +2821,13 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
         style.shadowAngle = group.shadowAngle;
         style.lineSpacing = group.lineSpacing;
         style.lineMaxWidth = 1.0;
+        style.hasBackground = group.hasBackground;
+        style.backgroundColor = group.backgroundColor;
+        style.backgroundAlpha = group.backgroundAlpha;
+        // 参考草稿的文字背景使用剪映默认几何（直角、宽高 0.14）。
+        style.backgroundRoundRadius = 0.0;
+        style.backgroundHeight = 0.14;
+        style.backgroundWidth = 0.14;
         QVector<CapCutRichCaption> captions;
         for (const Admissions::TextCue *cue : group.cues) {
             CapCutRichCaption caption;

@@ -54,6 +54,10 @@ struct TextCue
     bool autoWrapping = true; // 固定宽度文本关闭自动换行
     bool glow = false;
     bool bubble = false;
+    // 文字背景（片头红色标签「两大坑」使用白色底）。
+    bool hasBackground = false;
+    QString backgroundColor = QStringLiteral("#FFFFFF");
+    double backgroundAlpha = 1.0;
 
     struct Animation
     {
@@ -119,7 +123,9 @@ struct DecorSegment
     double transformX = 0.0;
     double transformY = 0.0;
     bool flipHorizontal = false;
-    bool image = false; // true: 白色卡片；false: 透明视频
+    bool image = false; // true: 白色卡片；false: 视频占位（overlay 非空时用气泡贴图）
+    // 非空时用内置气泡贴图复现复合片段（如「城市」「院校」气泡）。
+    QString overlay;
     QString animation;
     qint64 animationUs = 0;
 };
