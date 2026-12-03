@@ -438,6 +438,9 @@ QJsonObject textCueToJson(const TextCue &cue)
     item.insert(QStringLiteral("autoWrapping"), cue.autoWrapping);
     item.insert(QStringLiteral("glow"), cue.glow);
     item.insert(QStringLiteral("bubble"), cue.bubble);
+    item.insert(QStringLiteral("hasBackground"), cue.hasBackground);
+    item.insert(QStringLiteral("backgroundColor"), cue.backgroundColor);
+    item.insert(QStringLiteral("backgroundAlpha"), cue.backgroundAlpha);
     item.insert(QStringLiteral("animations"), animationsToJson(cue.animations));
     return item;
 }
@@ -479,6 +482,12 @@ TextCue textCueFromJson(const QJsonObject &item)
         item.value(QStringLiteral("autoWrapping")).toBool(true);
     cue.glow = item.value(QStringLiteral("glow")).toBool();
     cue.bubble = item.value(QStringLiteral("bubble")).toBool();
+    cue.hasBackground =
+        item.value(QStringLiteral("hasBackground")).toBool();
+    cue.backgroundColor =
+        item.value(QStringLiteral("backgroundColor")).toString();
+    cue.backgroundAlpha =
+        item.value(QStringLiteral("backgroundAlpha")).toDouble(1.0);
     cue.animations =
         animationsFromJson(item.value(QStringLiteral("animations")).toArray());
     return cue;
@@ -598,6 +607,7 @@ QJsonObject decorToJson(const DecorSegment &segment)
     item.insert(QStringLiteral("transformY"), segment.transformY);
     item.insert(QStringLiteral("flipHorizontal"), segment.flipHorizontal);
     item.insert(QStringLiteral("image"), segment.image);
+    item.insert(QStringLiteral("overlay"), segment.overlay);
     item.insert(QStringLiteral("animation"), segment.animation);
     item.insert(QStringLiteral("animationUs"), double(segment.animationUs));
     return item;
@@ -619,6 +629,7 @@ DecorSegment decorFromJson(const QJsonObject &item)
     segment.flipHorizontal =
         item.value(QStringLiteral("flipHorizontal")).toBool();
     segment.image = item.value(QStringLiteral("image")).toBool();
+    segment.overlay = item.value(QStringLiteral("overlay")).toString();
     segment.animation = item.value(QStringLiteral("animation")).toString();
     segment.animationUs =
         qint64(item.value(QStringLiteral("animationUs")).toDouble());
@@ -1279,6 +1290,10 @@ Plan build(const SpeechAnalysis &speech)
             labelCue.italic = true;
             labelCue.shadow = false;
             labelCue.lineSpacing = 0.02;
+            // 红色标签配白色文字背景，与参考设计一致。
+            labelCue.hasBackground = true;
+            labelCue.backgroundColor = QStringLiteral("#FFFFFF");
+            labelCue.backgroundAlpha = 1.0;
             addAnimation(&labelCue, QStringLiteral("in"),
                          QStringLiteral("雪光模糊"), 300000);
             plan.texts.append(labelCue);
@@ -1413,6 +1428,12 @@ Plan build(const SpeechAnalysis &speech)
     }
 
     // 10. 蓝色关键词标注。
+    // 参考草稿的关键词标注统一带半透明白色文字背景。
+    const auto applyKeywordBackground = [](TextCue *cue) {
+        cue->hasBackground = true;
+        cue->backgroundColor = QStringLiteral("#FFFFFF");
+        cue->backgroundAlpha = 0.506818181818182;
+    };
     struct KeywordLayout
     {
         double x;
@@ -1470,11 +1491,11 @@ Plan build(const SpeechAnalysis &speech)
             keyword, segment.startMs, end - segment.startMs,
             QStringLiteral("keyword"), QStringLiteral("俊雅体"),
             14.703781512605056, layout.color, layout.x, layout.y);
-        cue.glow = true;
         cue.bubble = layout.bubble;
         cue.scale = layout.scale;
         cue.shadow = false;
         cue.lineSpacing = 0.02;
+        applyKeywordBackground(&cue);
         if ((keyword == QStringLiteral("专业") && layoutIndex == 0)
             || keyword == QStringLiteral("城市")
             || keyword == QStringLiteral("院校")) {
@@ -1508,10 +1529,15 @@ Plan build(const SpeechAnalysis &speech)
                 segmentEnd(index) - start, QStringLiteral("keyword"),
                 QStringLiteral("俊雅体"), 14.703781512605056, layout.color,
                 layout.x, layout.y);
-            cue.glow = true;
             cue.scale = layout.scale;
             cue.shadow = false;
             cue.lineSpacing = 0.02;
+            // 参考草稿：第二组关键词为竖排。
+            // capcut-mate 的竖排映射（alignment 1 + typesetting 1）与参考草稿的
+            // alignment 3 存在约 48px 的纵向锚点差，这里上移补偿。
+            cue.alignment = 3;
+            cue.y += 0.05;
+            applyKeywordBackground(&cue);
             addAnimation(&cue, QStringLiteral("in"), layout.animation, 300000);
             plan.texts.append(cue);
             ++layoutIndex;
@@ -1529,10 +1555,13 @@ Plan build(const SpeechAnalysis &speech)
                 segmentEnd(index) - start, QStringLiteral("keyword"),
                 QStringLiteral("俊雅体"), 14.703781512605056, layout.color,
                 layout.x, layout.y);
-            cue.glow = true;
             cue.scale = layout.scale;
             cue.shadow = false;
             cue.lineSpacing = 0.02;
+            // 参考草稿：第二组关键词为竖排；纵向锚点差同上。
+            cue.alignment = 3;
+            cue.y += 0.05;
+            applyKeywordBackground(&cue);
             addAnimation(&cue, QStringLiteral("in"), layout.animation, 300000);
             plan.texts.append(cue);
             keywordEmploymentSegment = index;
@@ -1678,7 +1707,8 @@ Plan build(const SpeechAnalysis &speech)
     }
 
     // 13.5 装饰层：参考草稿 V2/V3 上的复合片段与白色卡片。
-    // 复合片段用透明视频占位（alpha=0），白色卡片用本地生成的 739×1007
+    // 复合片段用内置气泡贴图（城市/院校，取自参考草稿复合片段封面，
+    // 位置已烘焙到整幅画布）复现；白色卡片用本地生成的 739×1007
     // 纯白 PNG 复现；两者都不引用外部素材。
     {
         DecorSegment compoundV2;
@@ -1690,6 +1720,7 @@ Plan build(const SpeechAnalysis &speech)
         compoundV2.transformY = -0.064900662251655;
         compoundV2.flipHorizontal = true;
         compoundV2.image = false;
+        compoundV2.overlay = QStringLiteral("oral/bubble-city.png");
         plan.decor.append(compoundV2);
 
         DecorSegment photoV2;
@@ -1713,6 +1744,7 @@ Plan build(const SpeechAnalysis &speech)
         compoundV3.transformY = 0.149668874172186;
         compoundV3.flipHorizontal = true;
         compoundV3.image = false;
+        compoundV3.overlay = QStringLiteral("oral/bubble-college.png");
         plan.decor.append(compoundV3);
 
         DecorSegment photoV3;

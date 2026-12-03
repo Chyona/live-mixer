@@ -537,9 +537,12 @@ bool CapCutClient::addCaptions(const CapCutDraft &draft,
         background.insert(QStringLiteral("background_style"), 1);
         background.insert(QStringLiteral("background_alpha"),
                           style.backgroundAlpha);
-        background.insert(QStringLiteral("background_round_radius"), 0.12);
-        background.insert(QStringLiteral("background_height"), 0.18);
-        background.insert(QStringLiteral("background_width"), 0.18);
+        background.insert(QStringLiteral("background_round_radius"),
+                          style.backgroundRoundRadius);
+        background.insert(QStringLiteral("background_height"),
+                          style.backgroundHeight);
+        background.insert(QStringLiteral("background_width"),
+                          style.backgroundWidth);
         payload.insert(QStringLiteral("background_info"), background);
     }
 
@@ -646,6 +649,22 @@ bool CapCutClient::addRichCaptions(const CapCutDraft &draft,
     }
     if (!glow.isEmpty()) {
         payload.insert(QStringLiteral("text_glow"), glow);
+    }
+    if (style.hasBackground) {
+        payload.insert(QStringLiteral("has_background"), true);
+        QJsonObject background;
+        background.insert(QStringLiteral("background_color"),
+                          style.backgroundColor);
+        background.insert(QStringLiteral("background_style"), 1);
+        background.insert(QStringLiteral("background_alpha"),
+                          style.backgroundAlpha);
+        background.insert(QStringLiteral("background_round_radius"),
+                          style.backgroundRoundRadius);
+        background.insert(QStringLiteral("background_height"),
+                          style.backgroundHeight);
+        background.insert(QStringLiteral("background_width"),
+                          style.backgroundWidth);
+        payload.insert(QStringLiteral("background_info"), background);
     }
 
     const HttpResponse response = m_http->postJson(

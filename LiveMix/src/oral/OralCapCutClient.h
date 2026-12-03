@@ -107,6 +107,9 @@ struct CapCutCaptionStyle
     bool hasBackground = false;
     QString backgroundColor = QStringLiteral("#000000");
     double backgroundAlpha = 0.5;
+    double backgroundRoundRadius = 0.12;
+    double backgroundHeight = 0.18;
+    double backgroundWidth = 0.18;
 };
 
 struct CapCutAudio
