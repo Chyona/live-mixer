@@ -2490,6 +2490,30 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
 
     // 关键帧与圆形遮罩。
     QVector<CapCutKeyframe> keyframes;
+    // capcut-mate 的 add_masks 把 X/Y/width/height 当作素材像素，再按素材
+    // 尺寸归一化写入草稿（X/(素材宽/2)、Y/(素材高/2)、width/素材宽、
+    // height/素材高）。升学规划模板里的圆形遮罩配置（centerX/centerY/
+    // width/height）正是参考草稿的这套归一化值，所以换算必须用素材尺寸；
+    // 用画布尺寸会让 1080×1920 素材上的遮罩中心翻倍偏移，人脸被挤出圆形。
+    // 以切片文件的实际尺寸为准：ffmpeg 重编码会应用旋转元数据，与源文件
+    // 探测值可能不同，capcut-mate 也按上传后的文件探测尺寸。
+    int materialWidth = plan->sourceWidth;
+    int materialHeight = plan->sourceHeight;
+    const QString firstCutPath = QDir(workRoot).filePath(
+        QStringLiteral("v1_%1.mp4").arg(0, 2, 10, QLatin1Char('0')));
+    int cutWidth = 0;
+    int cutHeight = 0;
+    if (FfmpegUtils::videoSize(firstCutPath, &cutWidth, &cutHeight)
+        && cutWidth > 0 && cutHeight > 0) {
+        materialWidth = cutWidth;
+        materialHeight = cutHeight;
+    }
+    if (materialWidth <= 0) {
+        materialWidth = layout.canvasWidth;
+    }
+    if (materialHeight <= 0) {
+        materialHeight = layout.canvasHeight;
+    }
     for (int i = 0; i < layout.v1.size(); ++i) {
         const Admissions::VideoSegment &segment = layout.v1.at(i);
         const QString id = v1SegmentIds.value(i);
@@ -2507,11 +2531,11 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
         if (segment.mask.enabled) {
             if (!capcut->addMasks(
                     *draft, {id}, segment.mask.name,
-                    qRound(segment.mask.centerX * layout.canvasWidth),
-                    qRound(segment.mask.centerY * layout.canvasHeight),
-                    qRound(segment.mask.width * layout.canvasWidth),
-                    qRound(segment.mask.height * layout.canvasHeight), 0,
-                    false, error)) {
+                    qRound(segment.mask.centerX * materialWidth / 2.0),
+                    qRound(segment.mask.centerY * materialHeight / 2.0),
+                    qRound(segment.mask.width * materialWidth),
+                    qRound(segment.mask.height * materialHeight), 0, false,
+                    error)) {
                 return false;
             }
             addLog(StudioData::OralStage::Compose,
