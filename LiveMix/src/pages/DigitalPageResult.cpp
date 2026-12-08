@@ -9,10 +9,16 @@
 #include "../ui/WindowChrome.h"
 
 #include <QApplication>
+#include <QAudioOutput>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QGraphicsScene>
+#include <QGraphicsVideoItem>
+#include <QGraphicsView>
 #include <QGridLayout>
+#include <QImage>
+#include <QMediaPlayer>
 #include <QRegularExpression>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -21,6 +27,7 @@
 #include <QPainterPath>
 #include <QRadialGradient>
 #include <QScrollArea>
+#include <QStackedWidget>
 #include <QStandardPaths>
 #include <QTextEdit>
 #include <QTimer>
@@ -142,6 +149,20 @@ QWidget *makeFileRow(Icons::Glyph glyph, const QString &name,
 void DigitalPage::rebuildResult()
 {
     resetPlayback();
+    if (m_resultPlayer) {
+        m_resultPlayer->stop();
+        delete m_resultPlayer;
+        m_resultPlayer = nullptr;
+    }
+    if (m_resultAudio) {
+        delete m_resultAudio;
+        m_resultAudio = nullptr;
+    }
+    m_resultVideoItem = nullptr;
+    m_resultMediaStack = nullptr;
+    m_resultHasVideo = false;
+    m_resultSeeking = false;
+    m_resultResumeAfterSeek = false;
     auto *root = qobject_cast<QVBoxLayout *>(m_resultScreen->layout());
     if (!root) {
         root = new QVBoxLayout(m_resultScreen);
@@ -201,11 +222,19 @@ void DigitalPage::rebuildResult()
     const QString movies =
         QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
     const QString baseDir = movies.isEmpty() ? QDir::homePath() : movies;
-    const QString exportPath = QDir(baseDir).filePath(
-        QStringLiteral("LiveMix/数字人口播/%1.mp4").arg(fileName));
-    const QString draftRoot = draftRootDir();
-    const QString draftPath = QDir(draftRoot).filePath(
-        QStringLiteral("%1_%2").arg(fileName, m_result.id));
+    // 真实生成记录直接使用成片路径；旧记录没有路径时回退到默认输出目录。
+    const QString exportPath = m_result.filePath.trimmed().isEmpty()
+        ? QDir(baseDir).filePath(
+              QStringLiteral("LiveMix/数字人口播/%1.mp4").arg(fileName))
+        : m_result.filePath;
+    QString draftPath = m_result.draftPath.trimmed();
+    if (draftPath.isEmpty() && m_result.draftGenerated) {
+        const QString draftRoot = draftRootDir();
+        if (!draftRoot.isEmpty()) {
+            draftPath = QDir(draftRoot).filePath(
+                QStringLiteral("%1_%2").arg(fileName, m_result.id));
+        }
+    }
     QString compactScript = m_result.script;
     compactScript.remove(QRegularExpression(QStringLiteral("\\s")));
 
@@ -355,13 +384,83 @@ void DigitalPage::rebuildResult()
     spec.ratio = m_result.ratio;
     spec.timecode = m_result.durationLabel;
     spec.progress = 0;
+    if (!m_result.previewPath.trimmed().isEmpty()) {
+        spec.frameImage = QImage(m_result.previewPath);
+    }
+    if (!spec.frameImage.isNull()) {
+        // 真实成片已经烧录了标题与字幕，海报不再叠加一层设计稿文字。
+        spec.title.clear();
+        spec.caption.clear();
+        spec.highlight.clear();
+    }
     m_resultPoster->setSpec(spec);
     posterGrid->addWidget(m_resultPoster, 0, 0);
     m_resultCenterPlay = makeCenterPlay(posterHost);
     connect(m_resultCenterPlay, &QToolButton::clicked, this,
             &DigitalPage::togglePlayback);
     posterGrid->addWidget(m_resultCenterPlay, 0, 0, Qt::AlignCenter);
-    previewLayout->addWidget(posterHost, 0, Qt::AlignHCenter);
+
+    // 海报与真实成片放在同一个堆叠控件：未播放时展示海报，点击播放或拖动
+    // 进度后切换到 QMediaPlayer 画面。
+    m_resultMediaStack = new QStackedWidget(previewPanel);
+    m_resultMediaStack->setFixedSize(posterWidth, posterHeight);
+    m_resultMediaStack->setStyleSheet(
+        QStringLiteral("QStackedWidget { background:transparent; }"));
+    m_resultMediaStack->addWidget(posterHost);
+    m_resultHasVideo = QFileInfo::exists(exportPath);
+    if (m_resultHasVideo) {
+        auto *videoHost = new QWidget(m_resultMediaStack);
+        videoHost->setStyleSheet(QStringLiteral("background:#000;"));
+        auto *videoLayout = new QVBoxLayout(videoHost);
+        videoLayout->setContentsMargins(0, 0, 0, 0);
+        videoLayout->setSpacing(0);
+        auto *videoView = new QGraphicsView(videoHost);
+        videoView->setFrameShape(QFrame::NoFrame);
+        videoView->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        videoView->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        videoView->setAlignment(Qt::AlignCenter);
+        videoView->setStyleSheet(
+            QStringLiteral("background:#000;border:none;"));
+        auto *scene = new QGraphicsScene(videoView);
+        scene->setBackgroundBrush(Qt::black);
+        m_resultVideoItem = new QGraphicsVideoItem;
+        m_resultVideoItem->setAspectRatioMode(Qt::KeepAspectRatio);
+        m_resultVideoItem->setSize(QSizeF(posterWidth, posterHeight));
+        scene->addItem(m_resultVideoItem);
+        scene->setSceneRect(0, 0, posterWidth, posterHeight);
+        videoView->setScene(scene);
+        videoLayout->addWidget(videoView);
+        m_resultPlayer = new QMediaPlayer(this);
+        m_resultAudio = new QAudioOutput(this);
+        m_resultAudio->setVolume(0.9);
+        m_resultPlayer->setAudioOutput(m_resultAudio);
+        m_resultPlayer->setVideoOutput(m_resultVideoItem);
+        m_resultPlayer->setSource(QUrl::fromLocalFile(exportPath));
+        connect(m_resultPlayer, &QMediaPlayer::errorOccurred, this,
+                [this](QMediaPlayer::Error, const QString &errorText) {
+                    m_playing = false;
+                    if (m_playTimer) {
+                        m_playTimer->stop();
+                    }
+                    if (m_resultMediaStack
+                        && m_resultMediaStack->count() > 0) {
+                        m_resultMediaStack->setCurrentIndex(0);
+                    }
+                    updatePlaybackControls();
+                    if (!errorText.isEmpty()) {
+                        emit toastRequested(
+                            QStringLiteral("成片播放失败：%1").arg(errorText));
+                    }
+                });
+        connect(m_resultPlayer, &QMediaPlayer::mediaStatusChanged, this,
+                [this](QMediaPlayer::MediaStatus status) {
+                    if (status == QMediaPlayer::EndOfMedia) {
+                        resetPlayback();
+                    }
+                });
+        m_resultMediaStack->addWidget(videoHost);
+    }
+    previewLayout->addWidget(m_resultMediaStack, 0, Qt::AlignHCenter);
     previewLayout->addSpacing(12);
 
     auto *playRow = new QWidget(previewPanel);
@@ -385,20 +484,58 @@ void DigitalPage::rebuildResult()
     m_resultPlayBar->setPosition(0);
     m_resultPlayBar->setFixedHeight(12);
     connect(m_resultPlayBar, &SeekBar::scrubStarted, this, [this](int permille) {
+        m_resultSeeking = m_resultPlayer != nullptr;
+        m_resultResumeAfterSeek = m_playing;
         m_playing = false;
         if (m_playTimer) {
             m_playTimer->stop();
+        }
+        if (m_resultPlayer) {
+            m_resultPlayer->pause();
+            if (m_resultMediaStack && m_resultMediaStack->count() > 1) {
+                m_resultMediaStack->setCurrentIndex(1);
+            }
+            const qint64 duration = m_resultPlayer->duration();
+            if (duration > 0) {
+                m_resultPlayer->setPosition(duration * permille / 1000);
+            }
         }
         m_playProgress = permille / 10.0;
         updatePlayback();
     });
     connect(m_resultPlayBar, &SeekBar::scrubbed, this, [this](int permille) {
+        if (m_resultPlayer) {
+            const qint64 duration = m_resultPlayer->duration();
+            if (duration > 0) {
+                m_resultPlayer->setPosition(duration * permille / 1000);
+            }
+        }
         m_playProgress = permille / 10.0;
         updatePlayback();
     });
     connect(m_resultPlayBar, &SeekBar::scrubFinished, this,
             [this](int permille) {
-                m_playProgress = permille / 10.0;
+                if (m_resultPlayer) {
+                    const qint64 duration = m_resultPlayer->duration();
+                    if (duration > 0) {
+                        m_resultPlayer->setPosition(duration * permille / 1000);
+                    }
+                    m_resultSeeking = false;
+                    m_playing = m_resultResumeAfterSeek;
+                    m_resultResumeAfterSeek = false;
+                    if (m_playing) {
+                        if (m_resultMediaStack
+                            && m_resultMediaStack->count() > 1) {
+                            m_resultMediaStack->setCurrentIndex(1);
+                        }
+                        m_resultPlayer->play();
+                        if (m_playTimer) {
+                            m_playTimer->start();
+                        }
+                    }
+                } else {
+                    m_playProgress = permille / 10.0;
+                }
                 updatePlayback();
             });
     barLayout->addWidget(m_resultPlayBar);
@@ -548,7 +685,7 @@ void DigitalPage::rebuildResult()
         Chip::Neutral, detailChips));
     detailChipsLayout->addStretch(1);
     detailChipsLayout->addWidget(Ui::label(
-        QStringLiteral("口型、表情、语音与字幕已自动对齐"), 8, QFont::Normal,
+        QStringLiteral("口型、语音与字幕已自动对齐"), 8, QFont::Normal,
         Theme::Text3, detailChips));
     details->bodyLayout()->addWidget(detailChips);
     rightLayout->addWidget(details);
@@ -584,21 +721,31 @@ void DigitalPage::rebuildResult()
     openDraft->setLeadingGlyph(Icons::Glyph::Folder);
     openDraft->setTextColor(Theme::Success);
     connect(openDraft, &QAbstractButton::clicked, this, [this, draftPath] {
-        const QString root = draftRootDir();
-        if (root.isEmpty()) {
+        if (draftPath.trimmed().isEmpty()) {
             emit draftDirectoryConfigureRequested();
+            emit toastRequested(QStringLiteral(
+                "请先在设置中配置剪映草稿输出目录，重新生成时会自动下载草稿"));
             return;
         }
-        QDir().mkpath(draftPath);
+        if (!QDir(draftPath).exists()) {
+            emit toastRequested(
+                QStringLiteral("剪映草稿目录不存在：%1").arg(draftPath));
+            return;
+        }
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(draftPath))) {
             emit toastRequested(
                 QStringLiteral("无法打开剪映草稿目录：%1").arg(draftPath));
         }
     });
+    if (draftPath.trimmed().isEmpty()) {
+        openDraft->setText(QStringLiteral("配置目录"));
+    }
     outputBody->addWidget(makeFileRow(
         Icons::Glyph::Scissors,
         QStringLiteral("%1_剪映草稿").arg(fileName), QStringLiteral("草稿"),
-        QStringLiteral("已写入剪映草稿目录，可继续调整文案、配音与字幕"),
+        draftPath.trimmed().isEmpty()
+            ? QStringLiteral("草稿保留在云端，配置草稿目录后重新生成可下载")
+            : QStringLiteral("已写入剪映草稿目录，可继续调整文案、配音与字幕"),
         openDraft, output));
     auto *pathRow = new QWidget(output);
     auto *pathLayout = new QHBoxLayout(pathRow);
@@ -607,7 +754,10 @@ void DigitalPage::rebuildResult()
     pathLayout->addWidget(Studio::iconLabel(Icons::Glyph::Folder, 9,
                                              Theme::Text3, pathRow));
     auto *pathLabel = DigitalUi::monoLabel(
-        Studio::formatClipPath(draftPath, 52), 8, Theme::Text3, pathRow);
+        draftPath.trimmed().isEmpty()
+            ? QStringLiteral("未下载本地草稿")
+            : Studio::formatClipPath(draftPath, 52),
+        8, Theme::Text3, pathRow);
     pathLabel->setToolTip(draftPath);
     pathLayout->addWidget(pathLabel, 1);
     pathLayout->addWidget(
@@ -701,6 +851,7 @@ void DigitalPage::openRecent(const DigitalResult &result)
     if (m_scriptTimer) {
         m_scriptTimer->stop();
     }
+    stopScriptTask();
     m_result = result;
     m_hasResult = true;
     showResult();
@@ -717,6 +868,7 @@ void DigitalPage::restartFromResult()
     if (m_scriptTimer) {
         m_scriptTimer->stop();
     }
+    stopScriptTask();
     m_playing = false;
     m_playProgress = 0.0;
     stopVoiceSample();
@@ -750,7 +902,7 @@ void DigitalPage::restartFromResult()
                 break;
             }
         }
-        // 克隆音色只存在于本次会话；重启应用后回退到默认预置音色。
+        // 已删除或未同步到本机的克隆音色回退到默认预置音色。
         if (!available) {
             m_project.voiceId = defaultVoiceId();
         }
@@ -759,6 +911,12 @@ void DigitalPage::restartFromResult()
     m_project.templateId = m_result.templateId;
     m_project.analysis = Analysis::Ready;
     m_project.script = m_result.script;
+    m_project.scriptTitle = m_result.title;
+    m_project.scriptDescription = m_result.description;
+    m_project.scriptTags = m_result.tags;
+    for (QString &tag : m_project.scriptTags) {
+        tag.remove(QLatin1Char('#'));
+    }
     m_project.scriptStale = false;
     m_project.ratio = m_result.ratio;
     m_analysisProgress = 100;
@@ -766,7 +924,7 @@ void DigitalPage::restartFromResult()
 }
 
 /* ------------------------------------------------------------------ */
-/* 成片播放（原型模拟）                                                 */
+/* 成片播放                                                             */
 /* ------------------------------------------------------------------ */
 
 void DigitalPage::togglePlayback()
@@ -774,6 +932,38 @@ void DigitalPage::togglePlayback()
     if (!m_hasResult) {
         return;
     }
+    if (!m_result.filePath.trimmed().isEmpty() && !m_resultHasVideo) {
+        emit toastRequested(QStringLiteral("本地成片文件不存在，无法播放"));
+        return;
+    }
+    if (m_resultPlayer) {
+        if (m_playing) {
+            m_resultPlayer->pause();
+            m_playing = false;
+            if (m_playTimer) {
+                m_playTimer->stop();
+            }
+        } else {
+            const qint64 duration = m_resultPlayer->duration();
+            if (duration > 0
+                && m_resultPlayer->position() >= duration - 120) {
+                m_resultPlayer->setPosition(0);
+            }
+            if (m_resultMediaStack && m_resultMediaStack->count() > 1) {
+                m_resultMediaStack->setCurrentIndex(1);
+            }
+            m_resultPlayer->play();
+            m_playing = true;
+            if (m_playTimer) {
+                m_playTimer->start();
+            }
+        }
+        updatePlaybackControls();
+        updatePlayback();
+        return;
+    }
+
+    // 旧记录没有本地成片时保留设计稿的模拟播放。
     if (m_playProgress >= 100.0) {
         m_playProgress = 0.0;
     }
@@ -813,6 +1003,26 @@ void DigitalPage::updatePlaybackControls()
 void DigitalPage::updatePlayback()
 {
     if (!m_hasResult) {
+        return;
+    }
+    if (m_resultPlayer) {
+        const qint64 duration = m_resultPlayer->duration();
+        const qint64 position = m_resultPlayer->position();
+        if (!m_resultSeeking && duration > 0) {
+            m_playProgress =
+                qBound(0.0, position * 100.0 / double(duration), 100.0);
+        }
+        const qint64 displayMs = m_resultSeeking && duration > 0
+            ? qint64(duration * m_playProgress / 100.0)
+            : position;
+        if (m_resultPlayBar && !m_resultSeeking) {
+            m_resultPlayBar->setPosition(qRound(m_playProgress * 10.0));
+        }
+        if (m_resultPlayClock) {
+            m_resultPlayClock->setText(
+                StudioData::formatElapsed(displayMs));
+        }
+        updatePlaybackControls();
         return;
     }
     if (m_playing) {
@@ -871,7 +1081,22 @@ void DigitalPage::resetPlayback()
 {
     m_playing = false;
     m_playProgress = 0.0;
+    m_resultSeeking = false;
+    m_resultResumeAfterSeek = false;
     if (m_playTimer) {
         m_playTimer->stop();
     }
+    if (m_resultPlayer) {
+        m_resultPlayer->stop();
+    }
+    if (m_resultMediaStack && m_resultMediaStack->count() > 0) {
+        m_resultMediaStack->setCurrentIndex(0);
+    }
+    if (m_resultPlayBar) {
+        m_resultPlayBar->setPosition(0);
+    }
+    if (m_resultPlayClock) {
+        m_resultPlayClock->setText(QStringLiteral("00:00"));
+    }
+    updatePlaybackControls();
 }

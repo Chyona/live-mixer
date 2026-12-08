@@ -3,6 +3,8 @@
 #include "DigitalPageHelpers.h"
 #include "DigitalPageWidgets.h"
 
+#include "../core/AppConfig.h"
+#include "../digital/DigitalScriptTask.h"
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
 #include "../ui/Icons.h"
@@ -11,6 +13,7 @@
 #include "../ui/WindowChrome.h"
 
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -24,7 +27,9 @@
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QTextEdit>
+#include <QThread>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 using namespace DigitalData;
@@ -132,12 +137,14 @@ bool DigitalPage::scriptReady() const
 
 bool DigitalPage::scriptJobRunning() const
 {
-    return m_scriptTimer && m_scriptTimer->isActive();
+    return m_scriptTask != nullptr
+        || (m_scriptTimer && m_scriptTimer->isActive());
 }
 
 bool DigitalPage::canStart() const
 {
-    return hasAvatar() && scriptReady() && !scriptJobRunning();
+    return hasAvatar() && !m_project.avatar.sample && scriptReady()
+        && !scriptJobRunning();
 }
 
 QString DigitalPage::headerDescription() const
@@ -174,6 +181,9 @@ QString DigitalPage::footerSummary() const
     if (m_project.scriptStale) {
         return QStringLiteral("输入已更新 · 请重新生成 AI 文案");
     }
+    if (m_project.avatar.sample) {
+        return QStringLiteral("示例形象仅用于界面预览 · 请上传本地正脸视频");
+    }
     if (stats.chars == 0) {
         return QStringLiteral("文案待生成 · 填写提示词后点击「生成文案」");
     }
@@ -186,7 +196,10 @@ QString DigitalPage::footerHint() const
 {
     if (!hasAvatar()) {
         return QStringLiteral("上传 5–15 秒正脸视频即可生成数字人 · "
-                              "可先使用示例形象体验");
+                              "可先使用示例形象了解流程");
+    }
+    if (m_project.avatar.sample) {
+        return QStringLiteral("示例形象仅用于界面预览；真实生成请上传本地正脸视频");
     }
     if (m_project.analysis == Analysis::Generating) {
         return QStringLiteral("生成后可直接一键成片，也可点「换一版」反复调整");
@@ -293,9 +306,9 @@ void DigitalPage::rebuildStudio()
     tipLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 12,
                                            Theme::Ai, tip), 0, Qt::AlignTop);
     auto *tipLabel = Ui::label(
-        QStringLiteral("上传的视频形象会按 AI 文案逐句合成语音，由声音驱动口型"
-                       "与微表情；文案只可由 AI 生成，可在生成前反复「换一版」，"
-                       "选好包装模板后再生成成片。"),
+        QStringLiteral("上传的视频形象会按 AI 文案逐句合成语音，由声音驱动口型，"
+                       "保留原视频的动作、机位与背景；文案只可由 AI 生成，"
+                       "可在生成前反复「换一版」，选好包装模板后再生成成片。"),
         9, QFont::Normal, Theme::Text3, tip);
     tipLabel->setWordWrap(true);
     tipLayout->addWidget(tipLabel, 1);
@@ -454,7 +467,7 @@ QWidget *DigitalPage::buildAvatarCard()
         hintLayout->addWidget(Studio::iconLabel(
             Icons::Glyph::Film, 10, Theme::alpha(Theme::Ai, 0.8), hint));
         auto *hintLabel = Ui::label(
-            QStringLiteral("视频驱动形象 · 声音将驱动口型与微表情"), 8,
+            QStringLiteral("视频驱动形象 · 只换口型，保留原片动作与镜头"), 8,
             QFont::Normal, Theme::Text3, hint);
         hintLayout->addWidget(hintLabel, 1);
         body->addWidget(hint);
@@ -509,7 +522,18 @@ QWidget *DigitalPage::buildAvatarCard()
         preview->setLeadingGlyph(Icons::Glyph::Play);
         preview->setFixedHeight(24);
         connect(preview, &QAbstractButton::clicked, this, [this] {
-            emit toastRequested(QStringLiteral("正在预览数字人形象（原型演示）"));
+            if (!m_project.avatar.filePath.trimmed().isEmpty()
+                && QFileInfo::exists(m_project.avatar.filePath)) {
+                if (!QDesktopServices::openUrl(
+                        QUrl::fromLocalFile(m_project.avatar.filePath))) {
+                    emit toastRequested(
+                        QStringLiteral("无法打开人像视频：%1")
+                            .arg(m_project.avatar.filePath));
+                }
+                return;
+            }
+            emit toastRequested(QStringLiteral(
+                "预置形象仅用于界面预览，上传本地正脸视频后可预览原片"));
         });
         bottomLayout->addWidget(preview, 0, Qt::AlignVCenter);
         bottomLayout->addStretch(1);
@@ -525,7 +549,7 @@ QWidget *DigitalPage::buildAvatarCard()
         statusLayout->addWidget(Studio::iconLabel(Icons::Glyph::FaceScan, 10,
                                                   QColor(QStringLiteral("#FFB224")),
                                                   status));
-        statusLayout->addWidget(Ui::label(QStringLiteral("口型与表情 · 待生成"), 8,
+        statusLayout->addWidget(Ui::label(QStringLiteral("口型 · 待生成"), 8,
                                           QFont::Normal,
                                           QColor(255, 255, 255, 179), status));
         bottomLayout->addWidget(status, 0, Qt::AlignVCenter);
@@ -622,7 +646,7 @@ QWidget *DigitalPage::buildAvatarCard()
     dropLayout->addSpacing(3);
     auto *dropDescription = Ui::label(
         QStringLiteral("支持 MP4 / MOV，建议 5–15 秒、正脸清晰、光线均匀。"
-                       "AI 会学习口型与微表情，并用你选择的声音驱动数字人。"),
+                       "AI 会按你选择的声音逐帧替换口型，保留原视频的动作、机位与背景。"),
         10, QFont::Normal, Theme::Text3, drop);
     dropDescription->setWordWrap(true);
     dropDescription->setAlignment(Qt::AlignCenter);
@@ -658,7 +682,7 @@ QWidget *DigitalPage::buildAvatarCard()
     checksLayout->addStretch(1);
     for (const QString &item :
          {QStringLiteral("视频驱动"), QStringLiteral("口型自动同步"),
-          QStringLiteral("表情自然驱动")}) {
+          QStringLiteral("口型逐帧对齐")}) {
         auto *check = new QWidget(checks);
         auto *checkLayout = new QHBoxLayout(check);
         checkLayout->setContentsMargins(0, 0, 0, 0);
@@ -699,7 +723,7 @@ QWidget *DigitalPage::buildAvatarCard()
         QStringLiteral("或选择预置视频形象"), 9, QFont::Normal, Theme::Text3,
         presetHead));
     presetHeadLayout->addWidget(Ui::label(
-        QStringLiteral("无需上传，直接体验"), 8, QFont::Normal,
+        QStringLiteral("仅用于界面预览"), 8, QFont::Normal,
         Theme::alpha(Theme::Text3, 0.7), presetHead));
     presetHeadLayout->addStretch(1);
     body->addWidget(presetHead);
@@ -948,9 +972,9 @@ QWidget *DigitalPage::buildVoiceCard()
     hintLayout->addWidget(Studio::iconLabel(
         Icons::Glyph::Sparkle, 10, Theme::alpha(Theme::Ai, 0.8), hintRow));
     auto *hint = new ElidedLabel(
-        QStringLiteral("生成时按 AI 文案自动配音，口型与表情同步驱动%1")
+        QStringLiteral("生成时按 AI 文案自动配音，口型同步驱动%1")
             .arg(voice.cloned
-                     ? QStringLiteral(" · 克隆音色仅保存在当前设备")
+                     ? QStringLiteral(" · 克隆音色已保存，可重复使用")
                      : QStringLiteral(" · 预置 %1 种可试听")
                            .arg(presetVoices().size())),
         hintRow);
@@ -1561,7 +1585,8 @@ void DigitalPage::refreshFooter()
                                    : QStringLiteral("一键生成"));
         m_startButton->setToolTip(
             canStart()
-                ? QStringLiteral("套用「%1」模板，生成「%2」配音并合成数字人成片")
+                ? QStringLiteral("套用「%1」模板，生成「%2」配音并合成数字人成片"
+                                 "（语音、口型与云渲染按量计费）")
                       .arg(getTemplate(m_project.templateId).name,
                            getVoice(m_project.voiceId,
                                     m_project.clonedVoices).name)
@@ -1569,9 +1594,15 @@ void DigitalPage::refreshFooter()
                        ? QStringLiteral("AI 正在撰写文案")
                        : (!hasAvatar()
                               ? QStringLiteral("请先选择或上传数字人形象")
-                              : (m_project.scriptStale
-                                     ? QStringLiteral("请重新生成 AI 文案")
-                                     : QStringLiteral("请先生成 AI 口播文案")))));
+                              : (m_project.avatar.sample
+                                     ? QStringLiteral(
+                                           "示例形象仅用于界面预览，请上传"
+                                           "本地正脸视频")
+                                     : (m_project.scriptStale
+                                            ? QStringLiteral(
+                                                  "请重新生成 AI 文案")
+                                            : QStringLiteral(
+                                                  "请先生成 AI 口播文案"))))));
     }
     if (m_sampleButton) {
         m_sampleButton->setVisible(!hasAvatar());
@@ -1608,7 +1639,7 @@ bool DigitalPage::startSampleProject()
 {
     if (beginProject(true)) {
         emit toastRequested(
-            QStringLiteral("已载入示例项目，可直接体验数字人口播"));
+            QStringLiteral("已载入示例项目；真实生成需上传本地正脸视频"));
         return true;
     }
     return false;
@@ -1625,10 +1656,9 @@ bool DigitalPage::beginProject(bool sample)
         if (answer != QMessageBox::Yes) {
             return false;
         }
-        m_runTimer->stop();
-        m_hasRun = false;
-        emit taskStatusChanged(QString(), false);
+        stopPipeline();
     }
+    stopScriptTask();
     m_scriptTimer->stop();
     m_playTimer->stop();
     stopVoiceSample();
@@ -1665,7 +1695,7 @@ void DigitalPage::chooseAvatar(const DigitalAvatar &avatar)
     m_project.hasAvatar = true;
     m_project.avatar = avatar;
     emit toastRequested(
-        QStringLiteral("已选择数字人形象「%1」，生成时自动驱动口型与表情")
+        QStringLiteral("已选择数字人形象「%1」，生成时按配音自动驱动口型")
             .arg(avatar.name));
     rebuildStudio();
 }
@@ -1705,6 +1735,7 @@ void DigitalPage::chooseVoice(const QString &voiceId)
     }
     const DigitalVoice voice = getVoice(voiceId, m_project.clonedVoices);
     m_project.voiceId = voiceId;
+    saveClonedVoices();
     emit toastRequested(
         QStringLiteral("已选择音色「%1 · %2」，生成时按文案自动配音")
             .arg(voice.name, voice.cloned ? QStringLiteral("克隆")
@@ -1723,6 +1754,7 @@ void DigitalPage::addClonedVoice(const DigitalVoice &voice)
     others.prepend(voice);
     m_project.clonedVoices = others;
     m_project.voiceId = voice.id;
+    saveClonedVoices();
     emit toastRequested(
         QStringLiteral("「%1」克隆完成，已设为当前音色").arg(voice.name));
     rebuildStudio();
@@ -1756,6 +1788,14 @@ void DigitalPage::generateScript()
         || m_project.prompt.trimmed().isEmpty()) {
         return;
     }
+    const AppConfig config =
+        m_config ? m_config->config() : AppConfig();
+    if (config.service.apiKey.trimmed().isEmpty()) {
+        emit toastRequested(
+            QStringLiteral("AI 写稿需要 API Key，请先在设置中填写"));
+        emit navigateRequested(QStringLiteral("settings"));
+        return;
+    }
     if (!m_project.script.trimmed().isEmpty()) {
         ++m_scriptVariant;
     }
@@ -1775,32 +1815,117 @@ void DigitalPage::regenerateScript()
 
 void DigitalPage::startScriptJob(const QString &announce)
 {
+    const AppConfig config =
+        m_config ? m_config->config() : AppConfig();
+    if (config.service.apiKey.trimmed().isEmpty()) {
+        emit toastRequested(
+            QStringLiteral("AI 写稿需要 API Key，请先在设置中填写"));
+        emit navigateRequested(QStringLiteral("settings"));
+        return;
+    }
     m_scriptTimer->stop();
+    stopScriptTask();
     m_analysisProgress = 0;
     m_project.analysis = Analysis::Generating;
     m_scriptStartedAt = QDateTime::currentMSecsSinceEpoch();
     m_scriptTimer->start();
+    launchScriptRequest();
     refreshStudioState();
     if (!announce.isEmpty()) {
         emit toastRequested(announce);
     }
 }
 
-void DigitalPage::tickScript()
+void DigitalPage::launchScriptRequest()
 {
-    const qint64 elapsed =
-        QDateTime::currentMSecsSinceEpoch() - m_scriptStartedAt;
-    m_analysisProgress = qBound(
-        0, static_cast<int>(elapsed * 100.0 / m_scriptDurationMs), 100);
-    refreshScriptProgress();
-    if (m_analysisProgress < 100) {
+    const AppConfig config =
+        m_config ? m_config->config() : AppConfig();
+    Digital::ScriptRequest request;
+    request.baseUrl = config.service.apiUrl;
+    request.apiKey = config.service.apiKey.trimmed();
+    request.prompt = m_project.prompt;
+    request.variant = m_scriptVariant;
+
+    auto *task = new Digital::ScriptTask(request);
+    auto *thread = new QThread;
+    task->moveToThread(thread);
+    connect(thread, &QThread::started, task, &Digital::ScriptTask::run);
+    connect(task, &Digital::ScriptTask::finished, this,
+            &DigitalPage::onScriptFinished);
+    connect(thread, &QThread::finished, task, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_scriptTask = task;
+    m_scriptThread = thread;
+    thread->start();
+}
+
+void DigitalPage::stopScriptTask()
+{
+    if (m_scriptTask) {
+        disconnect(m_scriptTask, nullptr, this, nullptr);
+        m_scriptTask = nullptr;
+    }
+    if (m_scriptThread) {
+        m_scriptThread->quit();
+        m_scriptThread->wait(3000);
+        m_scriptThread = nullptr;
+    }
+}
+
+void DigitalPage::onScriptFinished(bool success, const QString &script,
+                                   const QString &title,
+                                   const QString &description,
+                                   const QStringList &topics,
+                                   const QString &error)
+{
+    if (sender() && sender() != m_scriptTask) {
         return;
     }
     m_scriptTimer->stop();
-    m_project.analysis = Analysis::Ready;
-    m_project.script = DigitalData::generateScript(m_project.prompt,
-                                                       m_scriptVariant);
-    m_project.scriptStale = false;
+    if (m_scriptThread) {
+        m_scriptThread->quit();
+        m_scriptThread->wait(2000);
+        m_scriptThread = nullptr;
+    }
+    m_scriptTask = nullptr;
     m_analysisProgress = 100;
+
+    if (!success) {
+        m_project.analysis = m_project.script.trimmed().isEmpty()
+            ? Analysis::Idle
+            : Analysis::Ready;
+        refreshStudioState();
+        const QString message = error.isEmpty()
+            ? QStringLiteral("AI 写稿失败，请稍后重试。")
+            : error;
+        QMessageBox::warning(this, QStringLiteral("AI 写稿失败"), message);
+        emit toastRequested(QStringLiteral("AI 写稿失败：%1").arg(message));
+        return;
+    }
+
+    m_project.script = script;
+    m_project.scriptTitle = title;
+    m_project.scriptDescription = description;
+    m_project.scriptTags = topics;
+    m_project.analysis = Analysis::Ready;
+    m_project.scriptStale = false;
     rebuildStudio();
+    emit toastRequested(QStringLiteral("AI 口播稿已生成"));
+}
+
+void DigitalPage::tickScript()
+{
+    if (!m_scriptTimer->isActive()) {
+        return;
+    }
+    const qint64 elapsed =
+        QDateTime::currentMSecsSinceEpoch() - m_scriptStartedAt;
+    // 真实请求通常在数秒内返回；进度最多走到 92%，完成信号到达后再到 100%。
+    const int progress = qBound(
+        0, static_cast<int>(elapsed * 92.0 / m_scriptDurationMs), 92);
+    if (progress == m_analysisProgress) {
+        return;
+    }
+    m_analysisProgress = progress;
+    refreshScriptProgress();
 }

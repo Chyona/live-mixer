@@ -851,7 +851,26 @@ void paintDigitalPoster(QPainter &painter, const QRectF &rect,
     clip.addRoundedRect(rect, 10, 10);
     painter.setClipPath(clip);
 
-    paintDigitalAvatar(painter, rect, spec.look);
+    if (!spec.frameImage.isNull()) {
+        // 成片首帧按 cover 裁切铺满海报区域。
+        const QImage image = spec.frameImage;
+        const qreal imageRatio =
+            qreal(image.width()) / qMax(1, image.height());
+        const qreal targetRatio = rect.width() / qMax<qreal>(1.0, rect.height());
+        QRectF source(0, 0, image.width(), image.height());
+        if (imageRatio > targetRatio) {
+            const qreal width = image.height() * targetRatio;
+            source.setLeft((image.width() - width) / 2.0);
+            source.setWidth(width);
+        } else if (imageRatio < targetRatio) {
+            const qreal height = image.width() / targetRatio;
+            source.setTop((image.height() - height) / 2.0);
+            source.setHeight(height);
+        }
+        painter.drawImage(rect, image, source);
+    } else {
+        paintDigitalAvatar(painter, rect, spec.look);
+    }
 
     QLinearGradient shade(rect.topLeft(), rect.bottomLeft());
     shade.setColorAt(0.0, QColor(4, 5, 9, 153));

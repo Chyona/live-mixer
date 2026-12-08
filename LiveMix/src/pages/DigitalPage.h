@@ -1,12 +1,13 @@
 #pragma once
 
 // 数字人口播工作区：首页、形象与声音/文案/模板工作台、生成过程与成片结果。
-// 数字人生成过程按设计稿模拟，形象与声音、AI 文案、包装模板与成片展示
-// 均与设计稿保持一致。
+// AI 写稿、配音合成、视频对口型与成片渲染均由 Digital::PipelineService /
+// Digital::ScriptTask 在独立线程执行；页面负责交互、进度与结果展示。
 
 #include "../data/DigitalData.h"
 
 #include <QHash>
+#include <QPointer>
 #include <QVector>
 #include <QWidget>
 
@@ -15,18 +16,26 @@ class ConfigStore;
 class ElidedLabel;
 class GlyphButton;
 class LinkLabel;
+class QGraphicsVideoItem;
+class QHideEvent;
 class QLabel;
 class QMediaPlayer;
 class QAudioOutput;
 class QScrollArea;
 class QStackedWidget;
 class QTextEdit;
+class QThread;
 class QTimer;
 class QToolButton;
 class QVBoxLayout;
 class QHBoxLayout;
 class ProgressBar;
 class SeekBar;
+
+namespace Digital {
+class PipelineService;
+class ScriptTask;
+}
 
 namespace Studio {
 class DigitalPosterWidget;
@@ -52,6 +61,9 @@ signals:
     void taskStatusChanged(const QString &text, bool running);
     // 音色试听状态变化，音色库卡片同步刷新播放状态。
     void voiceSampleChanged();
+
+protected:
+    void hideEvent(QHideEvent *event) override;
 
 private:
     enum class Screen { Hub, Studio, Processing, Result };
@@ -112,19 +124,30 @@ private:
     void generateScript();
     void regenerateScript();
     void startScriptJob(const QString &announce);
+    void launchScriptRequest();
+    void stopScriptTask();
+    void onScriptFinished(bool success, const QString &script,
+                          const QString &title, const QString &description,
+                          const QStringList &topics, const QString &error);
     void tickScript();
 
     void startGeneration();
     void updateProcessing();
     void updateRunStatusBar();
-    void finishRun();
+    void onPipelineRunUpdated(const DigitalData::DigitalRun &run);
+    void onPipelineFinished(bool success, const QString &message,
+                            const DigitalData::DigitalResult &result);
+    void stopPipeline();
 
     void openRecent(const DigitalData::DigitalResult &result);
     void restartFromResult();
 
     void loadHistory();
     void saveHistory();
+    void loadClonedVoices();
+    void saveClonedVoices();
     QString historyFilePath() const;
+    QString voicesFilePath() const;
     QString draftRootDir() const;
 
     void togglePlayback();
@@ -153,7 +176,7 @@ private:
     QScrollArea *m_studioScroll = nullptr;
     DigitalData::DigitalProject m_project;
 
-    // 历史记录：本次会话生成的记录在前，原型示例记录在后。
+    // 历史记录：本次会话生成的记录在前，持久化记录从本地 JSON 读取。
     QVector<DigitalData::DigitalResult> m_history;
     QVector<DigitalData::DigitalResult> m_persistedHistory;
 
@@ -189,24 +212,27 @@ private:
     QHash<QString, GlyphButton *> m_clonePlayButtons;
     bool m_settingText = false;
 
-    // AI 写稿模拟
+    // AI 写稿：进度条动画 + 独立工作线程。
     QTimer *m_scriptTimer = nullptr;
     qint64 m_scriptStartedAt = 0;
-    qint64 m_scriptDurationMs = 1900;
+    qint64 m_scriptDurationMs = 12000;
     int m_scriptVariant = 0;
     int m_analysisProgress = 0;
+    QPointer<Digital::ScriptTask> m_scriptTask;
+    QPointer<QThread> m_scriptThread;
 
     // 音色试听
     QMediaPlayer *m_samplePlayer = nullptr;
     QAudioOutput *m_sampleAudio = nullptr;
     QString m_sampleVoiceId;
 
-    // 生成过程模拟
+    // 生成过程：Digital::PipelineService 工作线程。
     bool m_hasRun = false;
     DigitalData::DigitalRun m_run;
     int m_runId = 0;
-    qint64 m_runStartedAt = 0;
-    QTimer *m_runTimer = nullptr;
+    QPointer<Digital::PipelineService> m_pipelineService;
+    QPointer<QThread> m_pipelineThread;
+    bool m_pipelineRunning = false;
 
     QLabel *m_progressLabel = nullptr;
     QLabel *m_processingMeta = nullptr;
@@ -248,4 +274,12 @@ private:
     QTimer *m_clockTimer = nullptr;
     bool m_playing = false;
     double m_playProgress = 0.0;
+    // 真实成片播放器：未播放时展示海报，播放/拖动后切到视频画面。
+    QMediaPlayer *m_resultPlayer = nullptr;
+    QAudioOutput *m_resultAudio = nullptr;
+    QGraphicsVideoItem *m_resultVideoItem = nullptr;
+    QStackedWidget *m_resultMediaStack = nullptr;
+    bool m_resultHasVideo = false;
+    bool m_resultSeeking = false;
+    bool m_resultResumeAfterSeek = false;
 };

@@ -1,8 +1,9 @@
 #pragma once
 
-// 数字人口播的界面示例数据与数据模型。
-// 数字人形象、口播文案、语音合成、口型驱动与渲染过程均按设计稿模拟，
-// 供界面展示、生成过程与历史记录使用。
+// 数字人口播的数据模型与界面示例数据。
+// 真实生成流程由 Digital::PipelineService 在独立线程完成：AI 写稿、语音合成、
+// 视频对口型和 capcut-mate 包装渲染；这里保留界面需要的模型、历史记录与
+// 离线示例文案（仅在未接入 AI 服务时兜底展示）。
 
 #include "StudioData.h"
 
@@ -90,9 +91,11 @@ struct DigitalVoice {
     QColor accent;
     bool recommended = false;
     QString sampleSrc;
-    // 用户从人声样本克隆的音色；仅保存在当前会话。
+    // 用户从人声样本克隆的音色；保存在本地配置，生成时按 cloneModel 合成。
     bool cloned = false;
     QString cloneSource;
+    // 复刻音色对应的合成模型（如 cosyvoice-v3.5-flash）；预置音色为空。
+    QString cloneModel;
 };
 
 QString defaultVoiceId();
@@ -102,7 +105,11 @@ DigitalVoice voiceFromMixcut(const StudioData::MixcutVoice &voice);
 // 共享音色球控件仍使用混剪音色结构；克隆音色在这里转换成同构数据。
 StudioData::MixcutVoice toMixcutVoice(const DigitalVoice &voice);
 DigitalVoice makeClonedVoice(const QString &name, const QString &samplePath,
-                             const QString &sampleLabel, int index);
+                             const QString &sampleLabel, int index,
+                             const QString &voiceId = QString(),
+                             const QString &cloneModel = QString());
+QJsonObject voiceToJson(const DigitalVoice &voice);
+DigitalVoice voiceFromJson(const QJsonObject &object);
 bool isVoiceSampleFile(const QString &filePath);
 
 /* ------------------------------------------------------------------ */
@@ -120,6 +127,10 @@ struct DigitalProject {
     QString templateId = QStringLiteral("knowledge");
     Analysis analysis = Analysis::Idle;
     QString script;
+    // AI 写稿一并生成的发布标题、描述与话题；为空时由脚本内容推导。
+    QString scriptTitle;
+    QString scriptDescription;
+    QStringList scriptTags;
     // 输入在 AI 写稿后被修改，旧稿件不可用于成片。
     bool scriptStale = false;
     QString ratio = QStringLiteral("9:16");
@@ -174,8 +185,8 @@ struct DigitalRun {
     QString durationLabel;
 };
 
-qint64 runTotalMs();
-DigitalRun computeRun(const DigitalProject &project, qint64 elapsedMs, int runId);
+// 生成开始时的四阶段空快照；真实进度由 Digital::PipelineService 推送。
+DigitalRun initialRun(const DigitalProject &project, int runId);
 
 /* ------------------------------------------------------------------ */
 /* 成片结果                                                             */
@@ -210,11 +221,17 @@ struct DigitalResult {
     int subtitleCount = 0;
     QString mouthSync;
     bool draftGenerated = true;
+    // 真实成片、剪映草稿与结果预览图；示例记录为空。
+    QString filePath;
+    QString draftPath;
+    QString previewPath;
+    QString videoUrl;
+    QString bgmName;
+    QString voiceModel;
     QVector<QPair<QString, QString>> highlights;
 };
 
 DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt);
-QVector<DigitalResult> recentResults();
 
 QJsonObject resultToJson(const DigitalResult &result);
 DigitalResult resultFromJson(const QJsonObject &object);

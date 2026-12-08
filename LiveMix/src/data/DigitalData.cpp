@@ -122,161 +122,6 @@ QString generateFromCopy(const QString &copy, int variant)
     return sentences.join(QLatin1Char('\n'));
 }
 
-struct StageLogSeed {
-    qint64 at = 0;
-    QString text;
-    StudioData::Tone tone = StudioData::Tone::Info;
-};
-
-struct StageSeed {
-    Stage key = Stage::Parse;
-    QString label;
-    qint64 durationMs = 0;
-    QString doneDetail;
-    QVector<StageLogSeed> logs;
-};
-
-struct RunContext {
-    DigitalAvatar avatar;
-    DigitalVoice voice;
-    StudioData::MixcutScriptStats stats;
-    DigitalTemplate tmpl;
-    QStringList keywords;
-    QStringList captions;
-    int subtitleCount = 0;
-    int frames = 0;
-    QString dimensions;
-    QString bgm;
-    qint64 totalMs = 0;
-};
-
-QVector<StageSeed> buildStageSeeds(const RunContext &ctx)
-{
-    QVector<StageSeed> seeds;
-    StageSeed parse;
-    parse.key = Stage::Parse;
-    parse.label = QStringLiteral("解析文案");
-    parse.durationMs = 3000;
-    parse.doneDetail = QStringLiteral("%1 句 · %2 字")
-                           .arg(ctx.stats.sentences)
-                           .arg(ctx.stats.chars);
-    parse.logs = {
-        {300, QStringLiteral("读取 AI 口播文案，共 %1 字").arg(ctx.stats.chars),
-         StudioData::Tone::Info},
-        {1200,
-         QStringLiteral("按语义切成 %1 句，标注重音与停顿")
-             .arg(ctx.stats.sentences),
-         StudioData::Tone::Ai},
-        {2300,
-         QStringLiteral("提取关键词：%1")
-             .arg(ctx.keywords.mid(0, 4).join(QStringLiteral("、"))),
-         StudioData::Tone::Ai},
-    };
-    seeds.append(parse);
-
-    StageSeed voice;
-    voice.key = Stage::Voice;
-    voice.label = QStringLiteral("合成语音");
-    voice.durationMs = 4200;
-    voice.doneDetail = QStringLiteral("%1 · %2").arg(ctx.voice.name,
-                                                     ctx.stats.durationLabel);
-    voice.logs = {
-        {300,
-         QStringLiteral("加载%1「%2」，按句合成配音")
-             .arg(ctx.voice.cloned ? QStringLiteral("克隆音色")
-                                   : QStringLiteral("音色"),
-                  ctx.voice.name),
-         StudioData::Tone::Info},
-        {1500, QStringLiteral("重音、停顿与语气已按文案自动标注"),
-         StudioData::Tone::Ai},
-        {3200,
-         QStringLiteral("配音与时间轴对齐完成 · %1").arg(ctx.stats.durationLabel),
-         StudioData::Tone::Ok},
-    };
-    seeds.append(voice);
-
-    StageSeed drive;
-    drive.key = Stage::Drive;
-    drive.label = QStringLiteral("驱动数字人");
-    drive.durationMs = 5200;
-    drive.doneDetail = QStringLiteral("口型同步 98.6% · 表情自然");
-    drive.logs = {
-        {300,
-         QStringLiteral("载入数字人形象「%1」· 视频驱动").arg(ctx.avatar.name),
-         StudioData::Tone::Info},
-        {1400, QStringLiteral("逐帧驱动口型，与语音音素实时对齐"),
-         StudioData::Tone::Ai},
-        {2900, QStringLiteral("同步生成眨眼、点头与自然微表情"),
-         StudioData::Tone::Ai},
-        {4400, QStringLiteral("口型同步率 98.6%，画面稳定"),
-         StudioData::Tone::Ok},
-    };
-    seeds.append(drive);
-
-    StageSeed render;
-    render.key = Stage::Render;
-    render.label = QStringLiteral("渲染成片");
-    render.durationMs = 4800;
-    render.doneDetail = QStringLiteral("%1 · 30fps").arg(ctx.dimensions);
-    render.logs = {
-        {400,
-         QStringLiteral("应用包装模板「%1」· %2")
-             .arg(ctx.tmpl.name, ctx.tmpl.tagline),
-         StudioData::Tone::Ai},
-        {900,
-         QStringLiteral("开始云渲染 %1 · 30fps").arg(ctx.dimensions),
-         StudioData::Tone::Info},
-        {1700,
-         QStringLiteral("合成字幕与 BGM，已渲染 %1/%2 帧")
-             .arg(qRound(ctx.frames * 0.32))
-             .arg(ctx.frames),
-         StudioData::Tone::Info},
-        {3200,
-         QStringLiteral("混音完成，已渲染 %1/%2 帧")
-             .arg(qRound(ctx.frames * 0.7))
-             .arg(ctx.frames),
-         StudioData::Tone::Info},
-        {4400, QStringLiteral("成片已生成，自动下载到本地"),
-         StudioData::Tone::Ok},
-    };
-    seeds.append(render);
-
-    return seeds;
-}
-
-RunContext makeRunContext(const DigitalProject &project)
-{
-    RunContext ctx;
-    ctx.avatar = project.hasAvatar ? project.avatar : demoAvatar();
-    ctx.stats = StudioData::mixcutScriptStats(project.script);
-    ctx.voice = getVoice(project.voiceId, project.clonedVoices);
-    ctx.tmpl = getTemplate(project.templateId);
-    ctx.keywords = keywords(project.script, ctx.tmpl);
-    ctx.captions = scriptLines(project.script);
-    if (ctx.captions.isEmpty()) {
-        ctx.captions = {ctx.stats.lines.value(0)};
-    }
-    ctx.subtitleCount = qMax(6, qRound(ctx.stats.chars / 9.0));
-    ctx.frames = ctx.stats.seconds * 30;
-    ctx.dimensions = ratioDimensions(project.ratio);
-    ctx.bgm = ctx.tmpl.bgm;
-    for (const StageSeed &seed : buildStageSeeds(ctx)) {
-        ctx.totalMs += seed.durationMs;
-    }
-    return ctx;
-}
-
-double stageProgress(qint64 clamped, qint64 start, qint64 end)
-{
-    if (clamped >= end) {
-        return 1.0;
-    }
-    if (clamped <= start) {
-        return 0.0;
-    }
-    return static_cast<double>(clamped - start) / qMax<qint64>(1, end - start);
-}
-
 struct ResultCopy {
     QString projectName;
     QString title;
@@ -581,7 +426,8 @@ StudioData::MixcutVoice toMixcutVoice(const DigitalVoice &voice)
 }
 
 DigitalVoice makeClonedVoice(const QString &name, const QString &samplePath,
-                             const QString &sampleLabel, int index)
+                             const QString &sampleLabel, int index,
+                             const QString &voiceId, const QString &cloneModel)
 {
     static const QVector<QPair<QColor, QColor>> palettes = {
         {QColor(QStringLiteral("#4C3A7A")), QColor(QStringLiteral("#A78BFA"))},
@@ -590,7 +436,9 @@ DigitalVoice makeClonedVoice(const QString &name, const QString &samplePath,
         {QColor(QStringLiteral("#2F5B43")), QColor(QStringLiteral("#7FD8A8"))}};
     const QPair<QColor, QColor> palette = palettes.at(qAbs(index) % palettes.size());
     DigitalVoice voice;
-    voice.id = QStringLiteral("clone-%1").arg(QDateTime::currentMSecsSinceEpoch());
+    voice.id = voiceId.trimmed().isEmpty()
+        ? QStringLiteral("clone-%1").arg(QDateTime::currentMSecsSinceEpoch())
+        : voiceId.trimmed();
     voice.name = name;
     voice.label = QStringLiteral("我的克隆音色");
     voice.language = QStringLiteral("中文");
@@ -603,6 +451,55 @@ DigitalVoice makeClonedVoice(const QString &name, const QString &samplePath,
     voice.sampleSrc = samplePath;
     voice.cloned = true;
     voice.cloneSource = sampleLabel;
+    voice.cloneModel = cloneModel.trimmed();
+    return voice;
+}
+
+QJsonObject voiceToJson(const DigitalVoice &voice)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("id"), voice.id);
+    object.insert(QStringLiteral("name"), voice.name);
+    object.insert(QStringLiteral("label"), voice.label);
+    object.insert(QStringLiteral("gender"), voice.gender);
+    object.insert(QStringLiteral("language"), voice.language);
+    object.insert(QStringLiteral("scene"), voice.scene);
+    object.insert(QStringLiteral("description"), voice.description);
+    object.insert(QStringLiteral("sampleSrc"), voice.sampleSrc);
+    object.insert(QStringLiteral("cloneSource"), voice.cloneSource);
+    object.insert(QStringLiteral("cloneModel"), voice.cloneModel);
+    object.insert(QStringLiteral("gradientFrom"), voice.gradientFrom.name());
+    object.insert(QStringLiteral("gradientTo"), voice.gradientTo.name());
+    object.insert(QStringLiteral("accent"), voice.accent.name());
+    return object;
+}
+
+DigitalVoice voiceFromJson(const QJsonObject &object)
+{
+    DigitalVoice voice;
+    voice.id = object.value(QStringLiteral("id")).toString();
+    voice.name = object.value(QStringLiteral("name")).toString();
+    voice.label = object.value(QStringLiteral("label")).toString();
+    voice.gender = object.value(QStringLiteral("gender")).toString();
+    voice.language = object.value(QStringLiteral("language")).toString();
+    voice.scene = object.value(QStringLiteral("scene")).toString();
+    voice.description =
+        object.value(QStringLiteral("description")).toString();
+    voice.sampleSrc = object.value(QStringLiteral("sampleSrc")).toString();
+    voice.cloneSource =
+        object.value(QStringLiteral("cloneSource")).toString();
+    voice.cloneModel = object.value(QStringLiteral("cloneModel")).toString();
+    const QColor from(object.value(QStringLiteral("gradientFrom")).toString());
+    const QColor to(object.value(QStringLiteral("gradientTo")).toString());
+    const QColor accent(object.value(QStringLiteral("accent")).toString());
+    voice.gradientFrom = from.isValid()
+        ? from
+        : QColor(QStringLiteral("#4C3A7A"));
+    voice.gradientTo =
+        to.isValid() ? to : QColor(QStringLiteral("#A78BFA"));
+    voice.accent = accent.isValid() ? accent : voice.gradientTo;
+    voice.cloned = true;
+    voice.tags = {QStringLiteral("克隆")};
     return voice;
 }
 
@@ -693,124 +590,26 @@ QString digitalFileSize(int seconds, const QString &ratio)
 /* 生成过程                                                             */
 /* ------------------------------------------------------------------ */
 
-qint64 runTotalMs()
+DigitalRun initialRun(const DigitalProject &project, int runId)
 {
-    // 解析 3s + 合成 4.2s + 驱动 5.2s + 渲染 4.8s。
-    return 3'000 + 4'200 + 5'200 + 4'800;
-}
-
-DigitalRun computeRun(const DigitalProject &project, qint64 elapsedMs, int runId)
-{
-    const RunContext ctx = makeRunContext(project);
-    const QVector<StageSeed> seeds = buildStageSeeds(ctx);
-    const qint64 totalMs = ctx.totalMs > 0 ? ctx.totalMs : runTotalMs();
-    const qint64 clamped = qBound<qint64>(0, elapsedMs, totalMs);
-    const bool done = clamped >= totalMs;
-
     DigitalRun run;
     run.runId = runId;
-    run.done = done;
-    run.elapsedMs = clamped;
-    run.totalMs = totalMs;
-    run.progress =
-        totalMs > 0 ? (static_cast<double>(clamped) / totalMs) * 100.0 : 0.0;
-    run.etaSeconds =
-        done ? 0 : static_cast<int>(std::ceil((totalMs - clamped) / 1000.0));
-    run.stage = Stage::Render;
-    run.durationLabel = ctx.stats.durationLabel;
-    run.totalFrames = ctx.frames;
+    run.stage = Stage::Parse;
+    run.durationLabel =
+        StudioData::mixcutScriptStats(project.script).durationLabel;
 
-    qint64 offset = 0;
-    QHash<Stage, qint64> starts;
-    QHash<Stage, qint64> ends;
-    for (const StageSeed &seed : seeds) {
-        const qint64 start = offset;
-        const qint64 end = start + seed.durationMs;
-        starts.insert(seed.key, start);
-        ends.insert(seed.key, end);
-        offset = end;
-
+    const QVector<QPair<Stage, QString>> stages = {
+        {Stage::Parse, QStringLiteral("解析文案")},
+        {Stage::Voice, QStringLiteral("合成语音")},
+        {Stage::Drive, QStringLiteral("驱动数字人")},
+        {Stage::Render, QStringLiteral("渲染成片")}};
+    for (const QPair<Stage, QString> &item : stages) {
         StageState stage;
-        stage.key = seed.key;
-        stage.label = seed.label;
-        if (clamped >= end) {
-            stage.status = StudioData::StageStatus::Done;
-        } else if (clamped >= start) {
-            stage.status = StudioData::StageStatus::Running;
-        } else {
-            stage.status = StudioData::StageStatus::Waiting;
-        }
-        stage.progress = clamped >= end
-            ? 100.0
-            : (clamped <= start
-                   ? 0.0
-                   : (static_cast<double>(clamped - start) / seed.durationMs)
-                       * 100.0);
-
-        QStringList stageLogTexts;
-        for (int index = 0; index < seed.logs.size(); ++index) {
-            const StageLogSeed &log = seed.logs.at(index);
-            if (clamped < start + log.at) {
-                continue;
-            }
-            LogEntry entry;
-            entry.id = QStringLiteral("%1-%2")
-                           .arg(static_cast<int>(seed.key))
-                           .arg(index);
-            entry.stage = seed.key;
-            entry.atMs = start + log.at;
-            entry.text = log.text;
-            entry.tone = log.tone;
-            run.logs.append(entry);
-            stageLogTexts.append(log.text);
-        }
-
-        if (stage.status == StudioData::StageStatus::Running) {
-            run.stage = seed.key;
-        }
-        if (stage.status == StudioData::StageStatus::Done) {
-            stage.detail = seed.doneDetail;
-        } else if (stage.status == StudioData::StageStatus::Running) {
-            stage.detail = stageLogTexts.isEmpty() ? QStringLiteral("正在准备…")
-                                                   : stageLogTexts.last();
-        } else {
-            stage.detail = QStringLiteral("等待上一步完成");
-        }
+        stage.key = item.first;
+        stage.label = item.second;
+        stage.detail = QStringLiteral("等待开始");
         run.stages.append(stage);
     }
-
-    const qint64 parseEnd = ends.value(Stage::Parse, 0);
-    const qint64 voiceStart = starts.value(Stage::Voice, parseEnd);
-    const qint64 voiceEnd = ends.value(Stage::Voice, voiceStart);
-    const qint64 driveStart = starts.value(Stage::Drive, voiceEnd);
-    const qint64 driveEnd = ends.value(Stage::Drive, driveStart);
-    const qint64 renderStart = starts.value(Stage::Render, 0);
-    const qint64 renderEnd = ends.value(Stage::Render, renderStart);
-
-    const QStringList captions =
-        ctx.captions.isEmpty() ? QStringList{ctx.stats.lines.value(0)}
-                               : ctx.captions;
-    const int captionIndex = qBound(
-        0,
-        static_cast<int>(std::floor(stageProgress(clamped, parseEnd, totalMs)
-                                    * captions.size())),
-        captions.size() - 1);
-    if (clamped < 2600) {
-        run.previewCaption = QStringLiteral("AI 正在拆解文案与语音节奏…");
-    } else {
-        run.previewCaption = captions.value(captionIndex);
-    }
-    const int keywordCount =
-        qMin(ctx.keywords.size(),
-             qRound(stageProgress(clamped, 0, parseEnd) * ctx.keywords.size()));
-    run.previewKeywords = ctx.keywords.mid(0, keywordCount);
-    run.voiceProgress = stageProgress(clamped, voiceStart, voiceEnd) * 100.0;
-    run.mouthSyncProgress =
-        stageProgress(clamped, driveStart, driveEnd) * 100.0;
-    run.subtitleCount = qRound(
-        stageProgress(clamped, renderStart, renderEnd) * ctx.subtitleCount);
-    run.renderedFrames = qRound(
-        stageProgress(clamped, renderStart, renderEnd) * ctx.frames);
     return run;
 }
 
@@ -830,15 +629,35 @@ DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt)
     const StudioData::MixcutScriptStats stats =
         StudioData::mixcutScriptStats(script);
     const DigitalTemplate tmpl = getTemplate(project.templateId);
-    const ResultCopy copy = resultCopy(script, tmpl);
+    const ResultCopy derived = resultCopy(script, tmpl);
+    const QString title = project.scriptTitle.trimmed().isEmpty()
+        ? derived.title
+        : project.scriptTitle.trimmed();
+    const QString description = project.scriptDescription.trimmed().isEmpty()
+        ? derived.description
+        : project.scriptDescription.trimmed();
+    QStringList tags = project.scriptTags;
+    for (QString &tag : tags) {
+        tag = tag.trimmed();
+        if (!tag.isEmpty() && !tag.startsWith(QLatin1Char('#'))) {
+            tag.prepend(QLatin1Char('#'));
+        }
+    }
+    tags.removeAll(QString());
+    if (tags.isEmpty()) {
+        tags = derived.tags;
+    }
+    const QString projectName =
+        (shortCaption(title, 16).isEmpty() ? tmpl.name : shortCaption(title, 16))
+        + QStringLiteral(" · 数字人口播");
     const int subtitleCount = qMax(6, qRound(stats.chars / 9.0));
 
     DigitalResult result;
     result.id = QStringLiteral("digital-%1").arg(generatedAt);
-    result.projectName = copy.projectName;
-    result.title = copy.title;
-    result.description = copy.description;
-    result.tags = copy.tags;
+    result.projectName = projectName;
+    result.title = title;
+    result.description = description;
+    result.tags = tags;
     result.avatarId = avatar.id;
     result.avatarName = avatar.name;
     result.avatarLook = avatar.look;
@@ -861,8 +680,9 @@ DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt)
     result.scriptPrompt = project.prompt;
     result.script = script;
     result.subtitleCount = subtitleCount;
-    result.mouthSync = QStringLiteral("98.6%");
-    result.draftGenerated = true;
+    result.mouthSync = QStringLiteral("已对齐");
+    result.draftGenerated = false;
+    result.voiceModel = voice.cloned ? voice.cloneModel : QStringLiteral("seed-tts-2.0");
     result.highlights = {
         {QStringLiteral("数字人形象"),
          QStringLiteral("%1 · 视频驱动").arg(avatar.name)},
@@ -871,78 +691,12 @@ DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt)
              .arg(voice.name,
                   voice.cloned ? QStringLiteral("克隆音色") : voice.label)},
         {QStringLiteral("包装模板"), tmpl.name},
-        {QStringLiteral("口型同步"), QStringLiteral("98.6%")},
+        {QStringLiteral("口型同步"), QStringLiteral("已对齐")},
         {QStringLiteral("智能字幕"),
          QStringLiteral("%1 条 · 关键词高亮").arg(subtitleCount)},
         {QStringLiteral("BGM"), tmpl.bgm},
     };
     return result;
-}
-
-QVector<DigitalResult> recentResults()
-{
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    const qint64 hour = 60 * 60 * 1000;
-    const qint64 day = 24 * hour;
-
-    struct Seed {
-        const char *templateId;
-        int avatarIndex;
-        const char *voiceId;
-        const char *ratio;
-        qint64 offsetMs;
-        const char *prompt;
-        const char *projectName;
-        const char *title;
-        const char *description;
-        const char *tags;
-    };
-    const Seed seeds[] = {
-        {"knowledge", 0, "zh_female_vv_uranus_bigtts", "9:16", 2 * hour,
-         "夏天通勤防晒怎么选", nullptr, nullptr, nullptr, nullptr},
-        {"business", 1, "zh_male_cixingjieshuonan_uranus_bigtts", "16:9",
-         26 * hour, "油皮防晒闷痘原理", "早八护肤科普 · 数字人口播",
-         "早八人 5 分钟护肤，数字人讲清每一步",
-         "洁面、精华、防晒三步走，赶地铁也不慌。",
-         "#数字人口播 #早八护肤 #通勤日常 #护肤科普"},
-        {"finance", 2, "zh_female_shuangkuaisisi_uranus_bigtts", "9:16",
-         3 * day, "通勤防晒好物推荐", "新品开箱种草 · 数字人口播",
-         "开箱这支防晒，数字人替你先试用",
-         "包装、质地、上脸肤感，一次讲清楚。",
-         "#数字人口播 #开箱 #防晒推荐 #通勤好物"},
-        {"knowledge", 0, "zh_female_wenroumama_uranus_bigtts", "16:9",
-         6 * day, "敏感肌换季护肤顺序", "敏感肌护理 · 数字人口播",
-         "换季敏感泛红？数字人讲清维稳三步",
-         "精简护肤、修护屏障，敏感期别再叠加功效。",
-         "#数字人口播 #敏感肌 #换季护肤 #屏障修护"},
-        {"business", 1, "zh_male_shenyeboke_uranus_bigtts", "9:16",
-         12 * day, "周末出行化妆包分享", "周末好物分享 · 数字人口播",
-         "周末短途出行，化妆包只带这 5 样",
-         "轻装出门，补涂和补妆都靠它们。",
-         "#数字人口播 #周末出游 #化妆包 #好物分享"},
-    };
-
-    QVector<DigitalResult> results;
-    for (const Seed &seed : seeds) {
-        DigitalProject project;
-        project.hasAvatar = true;
-        project.avatar = presetAvatars().at(seed.avatarIndex);
-        project.voiceId = QString::fromLatin1(seed.voiceId);
-        project.prompt = QString::fromUtf8(seed.prompt);
-        project.templateId = QString::fromLatin1(seed.templateId);
-        project.analysis = Analysis::Ready;
-        project.script = generateScript(project.prompt, 0);
-        project.ratio = QString::fromLatin1(seed.ratio);
-        DigitalResult result = makeResult(project, now - seed.offsetMs);
-        if (seed.projectName) {
-            result.projectName = QString::fromUtf8(seed.projectName);
-            result.title = QString::fromUtf8(seed.title);
-            result.description = QString::fromUtf8(seed.description);
-            result.tags = QString::fromUtf8(seed.tags).split(QLatin1Char(' '));
-        }
-        results.append(result);
-    }
-    return results;
 }
 
 /* ------------------------------------------------------------------ */
@@ -985,6 +739,12 @@ QJsonObject resultToJson(const DigitalResult &result)
     object.insert(QStringLiteral("subtitleCount"), result.subtitleCount);
     object.insert(QStringLiteral("mouthSync"), result.mouthSync);
     object.insert(QStringLiteral("draftGenerated"), result.draftGenerated);
+    object.insert(QStringLiteral("filePath"), result.filePath);
+    object.insert(QStringLiteral("draftPath"), result.draftPath);
+    object.insert(QStringLiteral("previewPath"), result.previewPath);
+    object.insert(QStringLiteral("videoUrl"), result.videoUrl);
+    object.insert(QStringLiteral("bgmName"), result.bgmName);
+    object.insert(QStringLiteral("voiceModel"), result.voiceModel);
     QJsonArray highlights;
     for (const QPair<QString, QString> &item : result.highlights) {
         QJsonObject entry;
@@ -1037,6 +797,12 @@ DigitalResult resultFromJson(const QJsonObject &object)
     result.mouthSync = object.value(QStringLiteral("mouthSync")).toString();
     result.draftGenerated =
         object.value(QStringLiteral("draftGenerated")).toBool(true);
+    result.filePath = object.value(QStringLiteral("filePath")).toString();
+    result.draftPath = object.value(QStringLiteral("draftPath")).toString();
+    result.previewPath = object.value(QStringLiteral("previewPath")).toString();
+    result.videoUrl = object.value(QStringLiteral("videoUrl")).toString();
+    result.bgmName = object.value(QStringLiteral("bgmName")).toString();
+    result.voiceModel = object.value(QStringLiteral("voiceModel")).toString();
     for (const QJsonValue &value :
          object.value(QStringLiteral("highlights")).toArray()) {
         const QJsonObject entry = value.toObject();

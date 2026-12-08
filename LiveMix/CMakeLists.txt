@@ -212,6 +212,23 @@ qt_add_executable(LiveMixStudio
     src/mixcut/MixcutPipelineService.h
     src/mixcut/MixcutPipelineService.cpp
 
+    # 数字人口播：AI 写稿 → 语音合成 / 声音复刻 → 视频对口型 →
+    # capcut-mate 包装渲染。与口播、混剪流水线相互独立。
+    src/digital/DigitalApiClient.h
+    src/digital/DigitalApiClient.cpp
+    src/digital/DigitalAssetsClient.h
+    src/digital/DigitalAssetsClient.cpp
+    src/digital/DigitalCapCutClient.h
+    src/digital/DigitalCapCutClient.cpp
+    src/digital/DigitalMediaUtils.h
+    src/digital/DigitalMediaUtils.cpp
+    src/digital/DigitalPipelineService.h
+    src/digital/DigitalPipelineService.cpp
+    src/digital/DigitalScriptTask.h
+    src/digital/DigitalScriptTask.cpp
+    src/digital/DigitalVoiceCloneTask.h
+    src/digital/DigitalVoiceCloneTask.cpp
+
     src/ui/Icons.h
     src/ui/Icons.cpp
     src/ui/Controls.h
