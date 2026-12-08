@@ -57,6 +57,10 @@ enum class Glyph {
     Image,
     Expand,
     ChevronRight,
+    // 数字人口播：数字人形象与口型同步。
+    DigitalHuman,
+    FaceScan,
+    Lock,
 };
 
 void paint(QPainter *painter, const QRectF &rect, Glyph glyph, const QColor &color,

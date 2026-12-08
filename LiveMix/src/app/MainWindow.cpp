@@ -19,6 +19,7 @@
 #include "../pages/DashboardPage.h"
 #include "../pages/MaterialPage.h"
 #include "../pages/OralPage.h"
+#include "../pages/DigitalPage.h"
 #include "../pages/MixcutPage.h"
 #include "../pages/PipelinePage.h"
 #include "../pages/PromptPage.h"
@@ -965,6 +966,9 @@ void MainWindow::buildPages()
     // 智能口播需要读取设置页的 API 地址与密钥；传入配置存储但不修改它。
     m_oral = new OralPage(m_configStore.get());
     addPage(QStringLiteral("oral"), m_oral);
+    // 数字人口播按设计稿模拟生成过程；配置用于草稿输出目录。
+    m_digital = new DigitalPage(m_configStore.get());
+    addPage(QStringLiteral("digital"), m_digital);
     // 智能混剪需要读取设置页的 API 地址、密钥与全局成片设置。
     m_mixcut = new MixcutPage(m_configStore.get());
     addPage(QStringLiteral("mixcut"), m_mixcut);
@@ -1122,6 +1126,22 @@ void MainWindow::wireSignals()
                     }
                 });
     }
+    if (m_digital) {
+        connect(m_digital, &DigitalPage::toastRequested, this,
+                &MainWindow::showToast);
+        connect(m_digital, &DigitalPage::navigateRequested, this,
+                &MainWindow::navigateTo);
+        connect(m_digital, &DigitalPage::draftDirectoryConfigureRequested, this,
+                &MainWindow::showDraftDirectorySettings);
+        connect(m_digital, &DigitalPage::taskStatusChanged, this,
+                [this](const QString &text, bool running) {
+                    if (running) {
+                        m_shell->statusBar()->setDigitalTaskStatus(text);
+                    } else {
+                        m_shell->statusBar()->clearDigitalTaskStatus();
+                    }
+                });
+    }
     if (m_mixcut) {
         connect(m_mixcut, &MixcutPage::toastRequested, this, &MainWindow::showToast);
         connect(m_mixcut, &MixcutPage::navigateRequested, this,
@@ -1139,6 +1159,9 @@ void MainWindow::wireSignals()
     }
     connect(m_shell->statusBar(), &StatusBar::oralTaskRequested, this, [this] {
         navigateTo(QStringLiteral("oral"));
+    });
+    connect(m_shell->statusBar(), &StatusBar::digitalTaskRequested, this, [this] {
+        navigateTo(QStringLiteral("digital"));
     });
     connect(m_shell->statusBar(), &StatusBar::mixcutTaskRequested, this, [this] {
         navigateTo(QStringLiteral("mixcut"));
@@ -1502,7 +1525,8 @@ void MainWindow::navigateTo(const QString &pageId)
 
     static const QSet<QString> primaryPages = {
         QStringLiteral("dash"), QStringLiteral("material"), QStringLiteral("prompt"),
-        QStringLiteral("tasks"), QStringLiteral("oral"), QStringLiteral("mixcut"),
+        QStringLiteral("tasks"), QStringLiteral("oral"),
+        QStringLiteral("digital"), QStringLiteral("mixcut"),
         QStringLiteral("settings"), QStringLiteral("spec"),
     };
     m_sideBar->setActivePage(primaryPages.contains(pageId) ? pageId : QString());
@@ -1532,6 +1556,9 @@ void MainWindow::navigateTo(const QString &pageId)
     } else if (pageId == QLatin1String("oral")) {
         documentName = QStringLiteral("智能口播");
         projectLabel = QStringLiteral("· 智能口播");
+    } else if (pageId == QLatin1String("digital")) {
+        documentName = QStringLiteral("数字人口播");
+        projectLabel = QStringLiteral("· 数字人口播");
     } else if (pageId == QLatin1String("mixcut")) {
         documentName = QStringLiteral("智能混剪");
         projectLabel = QStringLiteral("· 智能混剪");

@@ -170,9 +170,11 @@ public:
     // 真实的运行状态；未配置/未找到时明确展示，而不是固定假数据。
     void setServiceStatus(const QString &text, bool ok, const QString &tooltip = QString());
     void setQueueCount(int count);
-    // 智能口播 / 智能混剪的后台任务入口，点击回到对应工作区。
+    // 智能口播 / 数字人口播 / 智能混剪的后台任务入口，点击回到对应工作区。
     void setOralTaskStatus(const QString &text);
     void clearOralTaskStatus();
+    void setDigitalTaskStatus(const QString &text);
+    void clearDigitalTaskStatus();
     void setMixcutTaskStatus(const QString &text);
     void clearMixcutTaskStatus();
     void setDraftCount(int count);
@@ -185,6 +187,7 @@ signals:
     void draftBatchRequested();
     void videoExportRequested(qint64 draftRowId);
     void oralTaskRequested();
+    void digitalTaskRequested();
     void mixcutTaskRequested();
 
 protected:
@@ -198,6 +201,7 @@ private:
     QLabel *m_draftCountLabel = nullptr;
     QLabel *m_ffmpegLabel = nullptr;
     LinkLabel *m_oralStatus = nullptr;
+    LinkLabel *m_digitalStatus = nullptr;
     LinkLabel *m_mixcutStatus = nullptr;
     LinkLabel *m_draftStatus = nullptr;
     LinkLabel *m_videoStatus = nullptr;

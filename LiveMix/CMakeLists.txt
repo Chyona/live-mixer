@@ -121,6 +121,8 @@ qt_add_executable(LiveMixStudio
     src/data/ClipTypes.cpp
     src/data/StudioData.h
     src/data/StudioData.cpp
+    src/data/DigitalData.h
+    src/data/DigitalData.cpp
     src/data/MediaRepository.h
     src/data/MediaRepository.cpp
     src/data/MediaTypes.h
@@ -230,6 +232,8 @@ qt_add_executable(LiveMixStudio
     src/ui/StudioWidgets.cpp
     src/ui/StudioPosters.h
     src/ui/StudioPosters.cpp
+    src/ui/DigitalPosters.h
+    src/ui/DigitalPosters.cpp
 
     src/pages/DashboardPage.h
     src/pages/DashboardPage.cpp
@@ -237,6 +241,17 @@ qt_add_executable(LiveMixStudio
     src/pages/OralPage.cpp
     src/pages/MixcutPage.h
     src/pages/MixcutPage.cpp
+    src/pages/DigitalPage.h
+    src/pages/DigitalPage.cpp
+    src/pages/DigitalPageHelpers.h
+    src/pages/DigitalPageHelpers.cpp
+    src/pages/DigitalPageWidgets.h
+    src/pages/DigitalPageWidgets.cpp
+    src/pages/DigitalPageHub.cpp
+    src/pages/DigitalPageStudio.cpp
+    src/pages/DigitalPageDialogs.cpp
+    src/pages/DigitalPageProcessing.cpp
+    src/pages/DigitalPageResult.cpp
     src/pages/MaterialPage.h
     src/pages/MaterialPage.cpp
     src/pages/ResultsPage.h

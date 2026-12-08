@@ -1,0 +1,330 @@
+#include "DigitalPage.h"
+
+#include "DigitalPageHelpers.h"
+
+#include "../core/AppConfig.h"
+#include "../ui/Controls.h"
+#include "../ui/DigitalPosters.h"
+#include "../ui/Icons.h"
+#include "../ui/StudioWidgets.h"
+#include "../ui/WindowChrome.h"
+
+#include <QAudioOutput>
+#include <QClipboard>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QMediaPlayer>
+#include <QSaveFile>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QStackedWidget>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QUrl>
+#include <QVBoxLayout>
+
+#include <cmath>
+
+using namespace DigitalData;
+
+DigitalPage::DigitalPage(ConfigStore *config, QWidget *parent)
+    : QWidget(parent)
+    , m_config(config)
+{
+    m_project = defaultProject();
+    loadHistory();
+
+    m_scriptTimer = new QTimer(this);
+    m_scriptTimer->setInterval(60);
+    connect(m_scriptTimer, &QTimer::timeout, this, &DigitalPage::tickScript);
+
+    m_runTimer = new QTimer(this);
+    m_runTimer->setInterval(100);
+    connect(m_runTimer, &QTimer::timeout, this, [this] {
+        if (!m_hasRun) {
+            return;
+        }
+        const qint64 elapsed =
+            QDateTime::currentMSecsSinceEpoch() - m_runStartedAt;
+        m_run = computeRun(m_project, elapsed, m_runId);
+        updateProcessing();
+        updateRunStatusBar();
+        if (m_run.done) {
+            m_runTimer->stop();
+            finishRun();
+        }
+    });
+
+    m_playTimer = new QTimer(this);
+    m_playTimer->setInterval(100);
+    connect(m_playTimer, &QTimer::timeout, this, &DigitalPage::updatePlayback);
+
+    m_clockTimer = new QTimer(this);
+    m_clockTimer->setInterval(10 * 1000);
+    connect(m_clockTimer, &QTimer::timeout, this,
+            &DigitalPage::updateGenerationClock);
+    m_clockTimer->start();
+
+    m_samplePlayer = new QMediaPlayer(this);
+    m_sampleAudio = new QAudioOutput(this);
+    m_sampleAudio->setVolume(0.78);
+    m_samplePlayer->setAudioOutput(m_sampleAudio);
+    connect(m_samplePlayer, &QMediaPlayer::mediaStatusChanged, this,
+            [this](QMediaPlayer::MediaStatus status) {
+                if (status == QMediaPlayer::EndOfMedia
+                    || status == QMediaPlayer::InvalidMedia) {
+                    stopVoiceSample();
+                }
+            });
+    connect(m_samplePlayer, &QMediaPlayer::errorOccurred, this,
+            [this](QMediaPlayer::Error, const QString &) {
+                stopVoiceSample();
+            });
+
+    buildUi();
+}
+
+DigitalPage::~DigitalPage()
+{
+    if (m_runTimer) {
+        m_runTimer->stop();
+    }
+    if (m_scriptTimer) {
+        m_scriptTimer->stop();
+    }
+    if (m_playTimer) {
+        m_playTimer->stop();
+    }
+    if (m_samplePlayer) {
+        m_samplePlayer->stop();
+    }
+}
+
+void DigitalPage::buildUi()
+{
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    m_stack = new QStackedWidget(this);
+    m_stack->setStyleSheet(
+        QStringLiteral("QStackedWidget { background: transparent; }"));
+    root->addWidget(m_stack);
+
+    // 首页：固定页头 + 可滚动的入口与最近记录。
+    m_hubScreen = new QWidget(m_stack);
+    auto *hubRoot = new QVBoxLayout(m_hubScreen);
+    hubRoot->setContentsMargins(0, 0, 0, 0);
+    hubRoot->setSpacing(0);
+    auto *hubHeaderHost = new QWidget(m_hubScreen);
+    auto *hubHeaderLayout = new QVBoxLayout(hubHeaderHost);
+    hubHeaderLayout->setContentsMargins(22, 18, 22, 0);
+    hubHeaderLayout->setSpacing(0);
+    auto *hubHeader = new PageHeader(
+        QStringLiteral("数字人口播"),
+        QStringLiteral("上传正脸视频生成数字人，选择或克隆声音；AI 写好口播稿，"
+                       "套用包装模板后一键生成口型同步的成片。"),
+        hubHeaderHost);
+    hubHeader->setTitleMeta(new Chip(QStringLiteral("新功能"), Chip::Ai,
+                                     hubHeader));
+    auto *hubStart = new Button(QStringLiteral("开始创作"), Button::Primary,
+                                hubHeader);
+    hubStart->setLeadingGlyph(Icons::Glyph::Sparkle);
+    connect(hubStart, &QAbstractButton::clicked, this, [this] { startProject(); });
+    hubHeader->addAction(hubStart);
+    hubHeaderLayout->addWidget(hubHeader);
+    hubRoot->addWidget(hubHeaderHost);
+
+    m_hubContent = new QWidget;
+    m_hubLayout = new QVBoxLayout(m_hubContent);
+    m_hubLayout->setContentsMargins(22, 0, 22, 24);
+    m_hubLayout->setSpacing(0);
+    m_hubLayout->setAlignment(Qt::AlignTop);
+    m_hubScroll = new QScrollArea(m_hubScreen);
+    m_hubScroll->setFrameShape(QFrame::NoFrame);
+    m_hubScroll->setWidgetResizable(true);
+    m_hubScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_hubScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_hubScroll->setStyleSheet(QStringLiteral(
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: transparent; }"));
+    m_hubScroll->viewport()->setAutoFillBackground(false);
+    m_hubScroll->setWidget(m_hubContent);
+    hubRoot->addWidget(m_hubScroll, 1);
+    m_stack->addWidget(m_hubScreen);
+
+    m_studioScreen = new QWidget(m_stack);
+    m_stack->addWidget(m_studioScreen);
+    m_processingScreen = new QWidget(m_stack);
+    m_stack->addWidget(m_processingScreen);
+    m_resultScreen = new QWidget(m_stack);
+    m_stack->addWidget(m_resultScreen);
+
+    rebuildHub();
+}
+
+void DigitalPage::rememberHubScroll()
+{
+    if (m_hubScroll && m_hubScroll->verticalScrollBar()
+        && m_screen == Screen::Hub) {
+        m_hubScrollTop = m_hubScroll->verticalScrollBar()->value();
+    }
+}
+
+void DigitalPage::showHub()
+{
+    if (m_screen == Screen::Result) {
+        resetPlayback();
+    }
+    rememberHubScroll();
+    m_screen = Screen::Hub;
+    rebuildHub();
+    m_stack->setCurrentWidget(m_hubScreen);
+    QTimer::singleShot(0, this, [this] {
+        if (m_hubScroll && m_hubScroll->verticalScrollBar()) {
+            m_hubScroll->verticalScrollBar()->setValue(m_hubScrollTop);
+        }
+    });
+}
+
+void DigitalPage::showStudio()
+{
+    if (m_screen == Screen::Hub) {
+        rememberHubScroll();
+    }
+    if (m_screen == Screen::Result) {
+        resetPlayback();
+    }
+    m_screen = Screen::Studio;
+    rebuildStudio();
+    m_stack->setCurrentWidget(m_studioScreen);
+}
+
+void DigitalPage::showProcessing()
+{
+    if (m_screen == Screen::Result) {
+        resetPlayback();
+    }
+    m_screen = Screen::Processing;
+    m_stack->setCurrentWidget(m_processingScreen);
+}
+
+void DigitalPage::showResult()
+{
+    if (m_screen == Screen::Hub) {
+        rememberHubScroll();
+    }
+    m_screen = Screen::Result;
+    rebuildResult();
+    m_stack->setCurrentWidget(m_resultScreen);
+}
+
+bool DigitalPage::isRunning() const
+{
+    return m_runTimer && m_runTimer->isActive();
+}
+
+QString DigitalPage::historyFilePath() const
+{
+    QString dir =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (dir.isEmpty()) {
+        dir = QDir::homePath() + QStringLiteral("/.livemix");
+    }
+    return QDir(dir).filePath(QStringLiteral("digital_history.json"));
+}
+
+void DigitalPage::loadHistory()
+{
+    m_persistedHistory.clear();
+    QFile file(historyFilePath());
+    if (file.exists() && file.open(QIODevice::ReadOnly)) {
+        const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+        QJsonArray results;
+        if (document.isArray()) {
+            results = document.array();
+        } else if (document.isObject()) {
+            results =
+                document.object().value(QStringLiteral("results")).toArray();
+        }
+        for (const QJsonValue &value : results) {
+            DigitalResult result = resultFromJson(value.toObject());
+            if (!result.id.isEmpty()) {
+                m_persistedHistory.append(result);
+            }
+        }
+    }
+    m_history = m_persistedHistory;
+    m_history.append(recentResults());
+}
+
+void DigitalPage::saveHistory()
+{
+    while (m_persistedHistory.size() > 30) {
+        m_persistedHistory.removeLast();
+    }
+    const QString dir = QFileInfo(historyFilePath()).absolutePath();
+    if (!QDir().mkpath(dir)) {
+        return;
+    }
+    QJsonArray results;
+    for (const DigitalResult &result : m_persistedHistory) {
+        results.append(resultToJson(result));
+    }
+    QJsonObject root;
+    root.insert(QStringLiteral("version"), 1);
+    root.insert(QStringLiteral("results"), results);
+    QSaveFile file(historyFilePath());
+    if (!file.open(QIODevice::WriteOnly)) {
+        return;
+    }
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    file.commit();
+}
+
+QString DigitalPage::draftRootDir() const
+{
+    const AppConfig config =
+        m_config ? m_config->config() : ConfigStore::defaults();
+    return config.storage.draftDir.trimmed();
+}
+
+void DigitalPage::copyText(const QString &text, const QString &label)
+{
+    QGuiApplication::clipboard()->setText(text);
+    emit toastRequested(QStringLiteral("已复制%1").arg(label));
+}
+
+void DigitalPage::updateGenerationClock()
+{
+    if (!m_resultGenerationLabel) {
+        return;
+    }
+    const QString label = StudioData::formatGenerationTime(m_result.generatedAt);
+    m_resultGenerationLabel->setText(label);
+    m_resultGenerationLabel->setStyleSheet(
+        QStringLiteral("color:%1; background:transparent;")
+            .arg((label.startsWith(QStringLiteral("刚刚")) ? Theme::Success
+                                                           : Theme::Text1)
+                     .name()));
+}
+
+void DigitalPage::updateRunStatusBar()
+{
+    const int percent = m_run.done
+        ? 100
+        : qMin(99, static_cast<int>(std::floor(m_run.progress)));
+    emit taskStatusChanged(
+        QStringLiteral("数字人口播中 %1% · %2")
+            .arg(percent)
+            .arg(StudioData::formatElapsed(m_run.elapsedMs)),
+        true);
+}

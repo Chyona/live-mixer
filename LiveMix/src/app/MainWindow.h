@@ -13,6 +13,7 @@ class BatchExportDialog;
 class Button;
 class ConfigStore;
 class DashboardPage;
+class DigitalPage;
 class DraftDownloadDialog;
 class DraftDownloadManager;
 class FullscreenEditor;
@@ -136,6 +137,7 @@ private:
     DashboardPage *m_dashboard = nullptr;
     MaterialPage *m_material = nullptr;
     OralPage *m_oral = nullptr;
+    DigitalPage *m_digital = nullptr;
     MixcutPage *m_mixcut = nullptr;
     ResultsPage *m_results = nullptr;
     PipelinePage *m_pipeline = nullptr;
