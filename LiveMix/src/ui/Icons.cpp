@@ -109,6 +109,12 @@ const char *sourceFor(Glyph glyph)
         return R"(<path d="M9 3H3v6M15 3h6v6M21 15v6h-6M3 15v6h6"/>)";
     case Glyph::ChevronRight:
         return R"(<path d="m9 18 6-6-6-6"/>)";
+    case Glyph::DigitalHuman:
+        return R"(<circle cx="12" cy="9" r="3.6"/><path d="M5.5 20c0-3.6 2.9-6.5 6.5-6.5s6.5 2.9 6.5 6.5"/><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/>)";
+    case Glyph::FaceScan:
+        return R"(<path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/><circle cx="12" cy="10.5" r="2.8"/><path d="M7.5 17.5c1.2-1.8 2.7-2.7 4.5-2.7s3.3.9 4.5 2.7"/>)";
+    case Glyph::Lock:
+        return R"(<rect x="4.5" y="10" width="15" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15" r="1"/>)";
     }
     return "";
 }

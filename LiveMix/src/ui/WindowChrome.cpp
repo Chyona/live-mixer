@@ -985,7 +985,8 @@ Sidebar::Sidebar(QWidget *parent)
     root->addSpacing(10);
     addGroupLabel(QStringLiteral("智能创作"));
     const NavSpec aiSpecs[] = {
-        {"oral", Icons::Glyph::Mic, "智能口播", "AI", true},
+        {"oral", Icons::Glyph::Mic, "真人口播", "AI", true},
+        {"digital", Icons::Glyph::DigitalHuman, "数字人口播", "AI", true},
         {"mixcut", Icons::Glyph::Mixcut, "智能混剪", "AI", true},
     };
     for (const auto &spec : aiSpecs) {
@@ -1161,6 +1162,17 @@ StatusBar::StatusBar(QWidget *parent)
     connect(m_oralStatus, &QAbstractButton::clicked, this,
             &StatusBar::oralTaskRequested);
 
+    m_digitalStatus = new LinkLabel(QString(), this);
+    m_digitalStatus->setPixelSize(11);
+    m_digitalStatus->setMonoFont(true);
+    m_digitalStatus->setTextColor(Theme::Ai);
+    m_digitalStatus->setHoverColor(Theme::PrimaryHover);
+    m_digitalStatus->setToolTip(QStringLiteral("返回数字人口播"));
+    m_digitalStatus->hide();
+    layout->addWidget(m_digitalStatus);
+    connect(m_digitalStatus, &QAbstractButton::clicked, this,
+            &StatusBar::digitalTaskRequested);
+
     m_mixcutStatus = new LinkLabel(QString(), this);
     m_mixcutStatus->setPixelSize(11);
     m_mixcutStatus->setMonoFont(true);
@@ -1329,6 +1341,23 @@ void StatusBar::clearOralTaskStatus()
     if (m_oralStatus) {
         m_oralStatus->hide();
         m_oralStatus->setText(QString());
+    }
+}
+
+void StatusBar::setDigitalTaskStatus(const QString &text)
+{
+    if (!m_digitalStatus) {
+        return;
+    }
+    m_digitalStatus->setText(QStringLiteral("● ") + text);
+    m_digitalStatus->show();
+}
+
+void StatusBar::clearDigitalTaskStatus()
+{
+    if (m_digitalStatus) {
+        m_digitalStatus->hide();
+        m_digitalStatus->setText(QString());
     }
 }
 
