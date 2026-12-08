@@ -3,6 +3,8 @@
 #include "DigitalPageHelpers.h"
 #include "DigitalPageWidgets.h"
 
+#include "../core/AppConfig.h"
+#include "../digital/DigitalVoiceCloneTask.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
 #include "../ui/Overlays.h"
@@ -10,6 +12,7 @@
 
 #include <QAudioOutput>
 #include <QDateTime>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -17,11 +20,15 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMediaPlayer>
+#include <QMessageBox>
+#include <QPointer>
 #include <QScrollArea>
 #include <QShortcut>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QTextEdit>
 #include <QTextCursor>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -42,20 +49,6 @@ QString formatSampleSize(qint64 bytes)
         return QStringLiteral("%1 KB").arg(qMax(1, int(std::lround(bytes / 1024.0))));
     }
     return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
-}
-
-QString cloneStage(int progress)
-{
-    if (progress < 28) {
-        return QStringLiteral("上传样本并降噪处理");
-    }
-    if (progress < 62) {
-        return QStringLiteral("提取音色特征与语调");
-    }
-    if (progress < 90) {
-        return QStringLiteral("训练专属音色模型");
-    }
-    return QStringLiteral("写入我的克隆音色");
 }
 
 } // namespace
@@ -531,7 +524,6 @@ void DigitalPage::openCloneVoiceDialog()
         QString sampleDuration;
         QString name;
         int progress = 0;
-        qint64 startedAt = 0;
         bool previewing = false;
         QStackedWidget *pages = nullptr;
         QWidget *formPage = nullptr;
@@ -553,8 +545,9 @@ void DigitalPage::openCloneVoiceDialog()
         Button *startButton = nullptr;
         Button *cancelCloneButton = nullptr;
         QWidget *doneFooter = nullptr;
-        QTimer *timer = nullptr;
         QTimer *closeTimer = nullptr;
+        QPointer<QThread> cloneThread;
+        QPointer<Digital::VoiceCloneTask> cloneTask;
         QMediaPlayer *player = nullptr;
         QAudioOutput *audio = nullptr;
         GlyphButton *samplePlay = nullptr;
@@ -568,8 +561,6 @@ void DigitalPage::openCloneVoiceDialog()
     state->audio = new QAudioOutput(card);
     state->audio->setVolume(0.8);
     state->player->setAudioOutput(state->audio);
-    state->timer = new QTimer(card);
-    state->timer->setInterval(80);
     state->closeTimer = new QTimer(card);
     state->closeTimer->setSingleShot(true);
     state->closeTimer->setInterval(900);
@@ -585,7 +576,7 @@ void DigitalPage::openCloneVoiceDialog()
     formLayout->setContentsMargins(0, 0, 0, 0);
     formLayout->setSpacing(0);
     auto *description = Ui::label(
-        QStringLiteral("上传 10–60 秒清晰人声样本（干声最佳），AI 会提取音色"
+        QStringLiteral("上传 3–30 秒清晰人声样本（干声最佳），AI 会提取音色"
                        "特征，生成可在数字人口播中使用的专属音色。"),
         10, QFont::Normal, Theme::Text3, state->formPage);
     description->setWordWrap(true);
@@ -609,7 +600,7 @@ void DigitalPage::openCloneVoiceDialog()
                                     11, QFont::Medium, Theme::Text1, drop),
                           0, Qt::AlignHCenter);
     auto *dropHint = Ui::label(
-        QStringLiteral("支持 MP3 / WAV / M4A / MP4，10–60 秒，单人说话、"
+        QStringLiteral("支持 MP3 / WAV / M4A / MP4，3–30 秒，单人说话、"
                        "背景安静效果更好。"),
         9, QFont::Normal, Theme::Text3, drop);
     dropHint->setAlignment(Qt::AlignCenter);
@@ -701,7 +692,7 @@ void DigitalPage::openCloneVoiceDialog()
     nameLabelLayout->addWidget(autoType);
     nameBlockLayout->addWidget(nameLabelRow);
     state->nameEdit = new QLineEdit(state->name, nameBlock);
-    state->nameEdit->setMaxLength(16);
+    state->nameEdit->setMaxLength(30);
     state->nameEdit->setFixedHeight(32);
     state->nameEdit->setPlaceholderText(QStringLiteral("例如：我的声音"));
     state->nameEdit->setStyleSheet(
@@ -731,8 +722,8 @@ void DigitalPage::openCloneVoiceDialog()
                                              Theme::Ai, noteRow), 0,
                           Qt::AlignTop);
     auto *noteLabel = Ui::label(
-        QStringLiteral("音色克隆在本地完成，样本不会上传到公共模型；本原型"
-                       "仅模拟克隆过程。"),
+        QStringLiteral("音色克隆由云端语音服务完成：样本会上传用于训练，"
+                       "每个音色约需 1–3 分钟，创建成功后按次计费。"),
         8, QFont::Normal, Theme::Text3, noteRow);
     noteLabel->setWordWrap(true);
     noteLayout->addWidget(noteLabel, 1);
@@ -1031,68 +1022,48 @@ void DigitalPage::openCloneVoiceDialog()
                 }
             });
 
-    auto stopTimers = [state] {
-        if (state->timer) {
-            state->timer->stop();
+    auto stopCloneTask = [state] {
+        if (state->cloneTask) {
+            state->cloneTask->cancel();
+            disconnect(state->cloneTask, nullptr, nullptr, nullptr);
+            state->cloneTask = nullptr;
         }
+        if (state->cloneThread) {
+            state->cloneThread->quit();
+            state->cloneThread->wait(3000);
+            state->cloneThread = nullptr;
+        }
+    };
+    auto stopTimers = [state, stopCloneTask] {
+        stopCloneTask();
         if (state->closeTimer) {
             state->closeTimer->stop();
         }
     };
 
-    connect(state->timer, &QTimer::timeout, card,
-            [this, state, stopTimers] {
-                const qint64 elapsed = QDateTime::currentMSecsSinceEpoch()
-                    - state->startedAt;
-                state->progress = qBound(
-                    0, int(elapsed * 100.0 / 2800.0), 100);
-                if (state->stageLabel) {
-                    state->stageLabel->setText(
-                        QStringLiteral("%1 · 请保持页面打开")
-                            .arg(cloneStage(state->progress)));
-                }
-                if (state->progressPercent) {
-                    state->progressPercent->setText(
-                        QStringLiteral("%1%").arg(state->progress));
-                }
-                if (state->progressBar) {
-                    state->progressBar->setValue(qMax(3, state->progress));
-                }
-                if (state->progress >= 100) {
-                    stopTimers();
-                    state->voice = makeClonedVoice(
-                        state->nameEdit->text().trimmed(), state->samplePath,
-                        state->sampleLabel, m_project.clonedVoices.size());
-                    // 立即写入「我的克隆」：完成页之后可能被 Esc/关闭按钮提前
-                    // 关闭，不能把音色添加延后到自动关闭计时器。
-                    addClonedVoice(state->voice);
-                    state->step = CloneState::Step::Done;
-                    if (state->doneText) {
-                        state->doneText->setText(
-                            QStringLiteral("「%1」已加入「我的克隆」，并设为"
-                                           "当前音色")
-                                .arg(state->nameEdit->text().trimmed()));
-                    }
-                    if (state->refresh) {
-                        state->refresh();
-                    }
-                    state->closeTimer->start();
-                }
-            });
     connect(state->closeTimer, &QTimer::timeout, card,
             [overlay] { overlay->closeModal(); });
     connect(state->startButton, &QAbstractButton::clicked, card,
-            [state, stopPreview] {
+            [this, state, stopPreview, stopCloneTask, overlay] {
                 if (state->step != CloneState::Step::Form
                     || state->samplePath.isEmpty()
                     || state->nameEdit->text().trimmed().isEmpty()
                     || !state->consent->isChecked()) {
                     return;
                 }
+                const AppConfig config =
+                    m_config ? m_config->config() : AppConfig();
+                if (config.service.apiKey.trimmed().isEmpty()) {
+                    emit toastRequested(
+                        QStringLiteral("克隆音色需要 API Key，请先在设置中填写"));
+                    overlay->closeModal();
+                    emit navigateRequested(QStringLiteral("settings"));
+                    return;
+                }
                 stopPreview();
+                stopCloneTask();
                 state->step = CloneState::Step::Cloning;
                 state->progress = 0;
-                state->startedAt = QDateTime::currentMSecsSinceEpoch();
                 if (state->progressName) {
                     state->progressName->setText(state->sampleLabel);
                 }
@@ -1104,13 +1075,110 @@ void DigitalPage::openCloneVoiceDialog()
                 }
                 if (state->stageLabel) {
                     state->stageLabel->setText(
-                        QStringLiteral("%1 · 请保持页面打开")
-                            .arg(cloneStage(0)));
+                        QStringLiteral("正在准备人声样本 · 请保持页面打开"));
                 }
                 if (state->refresh) {
                     state->refresh();
                 }
-                state->timer->start();
+
+                QString cacheDir = QStandardPaths::writableLocation(
+                    QStandardPaths::CacheLocation);
+                if (cacheDir.isEmpty()) {
+                    cacheDir = QDir::tempPath();
+                }
+                Digital::VoiceCloneRequest request;
+                request.baseUrl = config.service.apiUrl;
+                request.apiKey = config.service.apiKey.trimmed();
+                request.samplePath = state->samplePath;
+                request.sampleLabel = state->sampleLabel;
+                request.name = state->nameEdit->text().trimmed();
+                request.workDir =
+                    QDir(cacheDir).filePath(
+                        QStringLiteral("digital/clone_%1")
+                            .arg(QDateTime::currentMSecsSinceEpoch()));
+
+                auto *task = new Digital::VoiceCloneTask(request);
+                auto *thread = new QThread;
+                task->moveToThread(thread);
+                connect(thread, &QThread::started, task,
+                        &Digital::VoiceCloneTask::run);
+                connect(task, &Digital::VoiceCloneTask::progressChanged,
+                        this, [state](int percent, const QString &status) {
+                            if (state->step != CloneState::Step::Cloning) {
+                                return;
+                            }
+                            state->progress = qBound(0, percent, 100);
+                            if (state->stageLabel) {
+                                state->stageLabel->setText(
+                                    QStringLiteral("%1 · 请保持页面打开")
+                                        .arg(status));
+                            }
+                            if (state->progressPercent) {
+                                state->progressPercent->setText(
+                                    QStringLiteral("%1%").arg(percent));
+                            }
+                            if (state->progressBar) {
+                                state->progressBar->setValue(
+                                    qMax(3, percent));
+                            }
+                        });
+                connect(task, &Digital::VoiceCloneTask::finished, this,
+                        [this, state](
+                            bool success, const QString &voiceId,
+                            const QString &voiceModel, const QString &name,
+                            const QString &error) {
+                            if (state->step != CloneState::Step::Cloning) {
+                                return;
+                            }
+                            if (state->cloneThread) {
+                                state->cloneThread->quit();
+                                state->cloneThread->wait(2000);
+                                state->cloneThread = nullptr;
+                            }
+                            state->cloneTask = nullptr;
+                            if (!success) {
+                                state->progress = 0;
+                                state->step = CloneState::Step::Form;
+                                if (state->refresh) {
+                                    state->refresh();
+                                }
+                                QMessageBox::warning(
+                                    this, QStringLiteral("克隆音色失败"),
+                                    error.isEmpty()
+                                        ? QStringLiteral("请稍后重试。")
+                                        : error);
+                                emit toastRequested(
+                                    QStringLiteral("克隆音色失败：%1")
+                                        .arg(error));
+                                return;
+                            }
+                            state->voice = makeClonedVoice(
+                                name, state->samplePath, state->sampleLabel,
+                                m_project.clonedVoices.size(), voiceId,
+                                voiceModel);
+                            // 立即写入「我的克隆」：完成页之后可能被
+                            // Esc/关闭按钮提前关闭，不能延后到自动关闭。
+                            addClonedVoice(state->voice);
+                            state->step = CloneState::Step::Done;
+                            state->progress = 100;
+                            if (state->doneText) {
+                                state->doneText->setText(
+                                    QStringLiteral("「%1」已加入「我的克隆」，"
+                                                   "并设为当前音色")
+                                        .arg(name));
+                            }
+                            if (state->refresh) {
+                                state->refresh();
+                            }
+                            state->closeTimer->start();
+                        });
+                connect(thread, &QThread::finished, task,
+                        &QObject::deleteLater);
+                connect(thread, &QThread::finished, thread,
+                        &QObject::deleteLater);
+                state->cloneTask = task;
+                state->cloneThread = thread;
+                thread->start();
             });
     connect(state->cancelCloneButton, &QAbstractButton::clicked, card,
             [state, stopTimers, stopPreview] {

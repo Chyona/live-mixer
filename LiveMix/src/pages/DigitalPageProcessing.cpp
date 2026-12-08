@@ -2,6 +2,8 @@
 
 #include "DigitalPageHelpers.h"
 
+#include "../core/AppConfig.h"
+#include "../digital/DigitalPipelineService.h"
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
 #include "../ui/Icons.h"
@@ -10,14 +12,19 @@
 #include "../ui/WindowChrome.h"
 
 #include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
 #include <QRadialGradient>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QStandardPaths>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -76,28 +83,182 @@ QScrollArea *makeLogScroll(QWidget *content, QWidget *parent)
 
 void DigitalPage::startGeneration()
 {
-    if (!canStart()) {
+    if (!canStart() || isRunning()) {
         return;
     }
+    const AppConfig config =
+        m_config ? m_config->config() : AppConfig();
+    const QString apiKey = config.service.apiKey.trimmed();
+    if (apiKey.isEmpty()) {
+        emit toastRequested(
+            QStringLiteral("请先在设置中填写 API Key，再开始生成数字人口播"));
+        emit navigateRequested(QStringLiteral("settings"));
+        return;
+    }
+    if (!m_project.hasAvatar || m_project.avatar.sample
+        || m_project.avatar.filePath.trimmed().isEmpty()) {
+        emit toastRequested(QStringLiteral(
+            "示例形象仅用于界面预览，请先上传一段本地正脸视频"));
+        return;
+    }
+    if (!QFileInfo::exists(m_project.avatar.filePath)) {
+        emit toastRequested(QStringLiteral("人像视频文件不存在，请重新上传"));
+        return;
+    }
+    const StudioData::MixcutScriptStats scriptStats =
+        StudioData::mixcutScriptStats(m_project.script);
+    if (scriptStats.seconds > 115) {
+        emit toastRequested(QStringLiteral(
+            "口播稿预计超过 2 分钟，视频对口型最多支持 120 秒，请精简文案"));
+        return;
+    }
+
     m_scriptTimer->stop();
+    stopScriptTask();
     m_playTimer->stop();
     resetPlayback();
     stopVoiceSample();
     m_project.analysis = Analysis::Ready;
 
+    const QString movies =
+        QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+    const QString baseDir = movies.isEmpty() ? QDir::homePath() : movies;
+    QString cacheDir = QStandardPaths::writableLocation(
+        QStandardPaths::CacheLocation);
+    if (cacheDir.isEmpty()) {
+        cacheDir = QDir::tempPath();
+    }
+    cacheDir = QDir(cacheDir).filePath(QStringLiteral("digital"));
+    const QString draftRoot =
+        m_config ? m_config->ensureDraftDirectory() : QString();
+
+    stopPipeline();
     ++m_runId;
-    m_run = computeRun(m_project, 0, m_runId);
-    m_runStartedAt = QDateTime::currentMSecsSinceEpoch();
+    Digital::PipelineRequest request;
+    request.runId = m_runId;
+    request.apiKey = apiKey;
+    request.gatewayBaseUrl = config.service.apiUrl;
+    request.project = m_project;
+    request.cacheDir = cacheDir;
+    request.outputDir =
+        QDir(baseDir).filePath(QStringLiteral("LiveMix/数字人口播"));
+    request.draftRoot = draftRoot;
+    request.includeBgm = config.finish.bgm;
+
+    m_run = initialRun(m_project, m_runId);
     m_hasRun = true;
     m_hasResult = false;
+    m_pipelineRunning = true;
     m_logCount = -1;
     m_lastLogId.clear();
 
     buildProcessingScreen();
     updateProcessing();
     showProcessing();
+    emit taskStatusChanged(QStringLiteral("数字人口播中 0% · 00:00"), true);
+
+    auto *service = new Digital::PipelineService(request);
+    auto *thread = new QThread;
+    service->moveToThread(thread);
+    connect(thread, &QThread::started, service, &Digital::PipelineService::run);
+    // 捕获 service：取消旧项目后，旧线程晚到的信号必须被丢弃。
+    connect(service, &Digital::PipelineService::runUpdated, this,
+            [this, service, runId = m_runId](
+                const DigitalData::DigitalRun &run) {
+                if (service == m_pipelineService && runId == m_runId) {
+                    onPipelineRunUpdated(run);
+                }
+            });
+    connect(service, &Digital::PipelineService::finished, this,
+            [this, service, runId = m_runId](
+                bool success, const QString &message,
+                const DigitalData::DigitalResult &result) {
+                if (service == m_pipelineService && runId == m_runId) {
+                    onPipelineFinished(success, message, result);
+                }
+            });
+    connect(thread, &QThread::finished, service, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_pipelineService = service;
+    m_pipelineThread = thread;
+    thread->start();
+}
+
+void DigitalPage::onPipelineRunUpdated(const DigitalData::DigitalRun &run)
+{
+    if (!m_hasRun || run.runId != m_runId) {
+        return;
+    }
+    m_run = run;
+    updateProcessing();
     updateRunStatusBar();
-    m_runTimer->start();
+}
+
+void DigitalPage::onPipelineFinished(
+    bool success, const QString &message,
+    const DigitalData::DigitalResult &result)
+{
+    if (!m_pipelineRunning) {
+        return;
+    }
+    if (sender() && m_pipelineService && sender() != m_pipelineService) {
+        return;
+    }
+    m_pipelineRunning = false;
+    m_pipelineService = nullptr;
+    if (m_pipelineThread) {
+        m_pipelineThread->quit();
+        m_pipelineThread = nullptr;
+    }
+    emit taskStatusChanged(QString(), false);
+
+    if (!success) {
+        m_hasRun = false;
+        if (!message.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("数字人口播生成失败"),
+                                 message);
+            emit toastRequested(
+                QStringLiteral("数字人口播生成失败：%1").arg(message));
+        }
+        showStudio();
+        return;
+    }
+
+    m_hasRun = false;
+    m_run.done = true;
+    m_run.progress = 100.0;
+    updateProcessing();
+    m_result = result;
+    m_hasResult = true;
+    m_history.prepend(m_result);
+    m_persistedHistory.prepend(m_result);
+    saveHistory();
+    m_hubScrollTop = 0;
+    showResult();
+    if (!isVisible()) {
+        emit toastRequested(
+            QStringLiteral("数字人口播成片已生成并自动下载，可预览查看"));
+    }
+}
+
+void DigitalPage::stopPipeline()
+{
+    if (m_pipelineService) {
+        m_pipelineService->cancel();
+        disconnect(m_pipelineService, nullptr, this, nullptr);
+        m_pipelineService = nullptr;
+    }
+    if (m_pipelineThread) {
+        m_pipelineThread->quit();
+        m_pipelineThread->wait(3000);
+        m_pipelineThread = nullptr;
+    }
+    const bool wasRunning = m_pipelineRunning;
+    m_pipelineRunning = false;
+    m_hasRun = false;
+    if (wasRunning) {
+        emit taskStatusChanged(QString(), false);
+    }
 }
 
 void DigitalPage::buildProcessingScreen()
@@ -161,8 +322,10 @@ void DigitalPage::buildProcessingScreen()
     titleLine->addWidget(new Chip(QStringLiteral("数字人生成中"), Chip::Run,
                                   top));
     titleLine->addWidget(DigitalUi::monoLabel(
-        QStringLiteral("%1 · 成片 + 剪映草稿").arg(m_project.ratio), 10,
-        Theme::Text3, top));
+        draftRootDir().trimmed().isEmpty()
+            ? QStringLiteral("%1 · 成片").arg(m_project.ratio)
+            : QStringLiteral("%1 · 成片 + 剪映草稿").arg(m_project.ratio),
+        10, Theme::Text3, top));
     titleLine->addStretch(1);
     titleTexts->addLayout(titleLine);
     auto *metaLine = new QHBoxLayout;
@@ -322,7 +485,7 @@ void DigitalPage::buildProcessingScreen()
     m_mouthWave->setColor(Theme::alpha(Theme::Ai, 0.7));
     mouthRow->addWidget(m_mouthWave, 0, Qt::AlignVCenter);
     auto *mouthHint = new ElidedLabel(
-        QStringLiteral("逐帧对齐音素与表情"), mouthContent);
+        QStringLiteral("逐帧对齐口型与语音"), mouthContent);
     mouthHint->setPixelSize(8);
     mouthHint->setTextColor(Theme::Text3);
     mouthRow->addWidget(mouthHint, 1);
@@ -719,31 +882,5 @@ void DigitalPage::updateProcessing()
                     m_logScroll->verticalScrollBar()->maximum());
             }
         });
-    }
-}
-
-void DigitalPage::finishRun()
-{
-    const bool wasVisible = isVisible();
-    m_hasRun = false;
-    if (m_runTimer) {
-        m_runTimer->stop();
-    }
-    m_run.done = true;
-    m_run.progress = 100.0;
-    m_run.etaSeconds = 0;
-    m_run = computeRun(m_project, m_run.totalMs, m_runId);
-
-    m_result = makeResult(m_project, QDateTime::currentMSecsSinceEpoch());
-    m_hasResult = true;
-    m_history.prepend(m_result);
-    m_persistedHistory.prepend(m_result);
-    saveHistory();
-    m_hubScrollTop = 0;
-    emit taskStatusChanged(QString(), false);
-    showResult();
-    if (!wasVisible) {
-        emit toastRequested(
-            QStringLiteral("数字人口播成片已生成并自动下载，可预览查看"));
     }
 }

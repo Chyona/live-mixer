@@ -7,6 +7,7 @@
 #include "../data/DigitalData.h"
 
 #include <QColor>
+#include <QImage>
 #include <QRectF>
 #include <QString>
 #include <QWidget>
@@ -30,6 +31,8 @@ struct DigitalPosterSpec {
     int progress = -1;
     bool showPlay = false;
     bool dimmed = false;
+    // 真实成片首帧；为空时绘制设计稿的数字人插画。
+    QImage frameImage;
     // 0 = sm（首页、最近记录、模板缩略图），1 = md（过程与结果）。
     int size = 1;
 };

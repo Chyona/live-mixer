@@ -10,6 +10,7 @@
 
 #include <QEnterEvent>
 #include <QGridLayout>
+#include <QImage>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMouseEvent>
@@ -197,7 +198,7 @@ protected:
 
         const QFont pillFont = Theme::font(9);
         const QFontMetrics pillMetrics(pillFont);
-        const QString lipText = QStringLiteral("口型同步 98.6%");
+        const QString lipText = QStringLiteral("口型同步 自动对齐");
         const QRectF lipPill(area.left(),
                              area.top() + 62,
                              pillMetrics.horizontalAdvance(lipText) + 26, 19);
@@ -259,20 +260,20 @@ void DigitalPage::rebuildHub()
     auto addStat = [&](const QString &html) {
         statsLayout->addWidget(Ui::richLabel(html, 10, Theme::Text3, stats));
     };
-    addStat(QStringLiteral("本月已生成 <b style=\"color:%1\">16</b> 条数字人口播")
-                .arg(Theme::Text1.name()));
+    addStat(QStringLiteral("已保存 <b style=\"color:%1\">%2</b> 条数字人口播")
+                .arg(Theme::Text1.name())
+                .arg(m_history.size()));
     statsLayout->addWidget(Ui::label(QStringLiteral("·"), 10, QFont::Normal,
                                      Theme::BorderStrong, stats));
-    addStat(QStringLiteral("平均生成用时 <b style=\"color:%1\">1 分 52 秒</b>")
-                .arg(Theme::Text1.name()));
-    statsLayout->addWidget(Ui::label(QStringLiteral("·"), 10, QFont::Normal,
-                                     Theme::BorderStrong, stats));
-    addStat(QStringLiteral("口型同步准确率 <b style=\"color:%1\">98.6%</b>")
+    addStat(QStringLiteral("口型同步 <b style=\"color:%1\">自动对齐</b>")
                 .arg(Theme::Success.name()));
+    statsLayout->addWidget(Ui::label(QStringLiteral("·"), 10, QFont::Normal,
+                                     Theme::BorderStrong, stats));
+    addStat(QStringLiteral("配音与字幕由 AI 自动完成"));
     statsLayout->addStretch(1);
     statsLayout->addWidget(new StatusDot(6, Theme::Success, stats));
     statsLayout->addWidget(Ui::label(
-        QStringLiteral("形象库已就绪 · %1 个预置形象 · %2 套模板")
+        QStringLiteral("形象库已就绪 · %1 个预置示例 · %2 套模板")
             .arg(presetAvatars().size())
             .arg(templates().size()),
         10, QFont::Normal, Theme::Text3, stats));
@@ -327,12 +328,12 @@ void DigitalPage::rebuildHub()
     } else {
         auto *empty = new Studio::EmptyRecent(
             QStringLiteral("还没有数字人口播记录"),
-            QStringLiteral("完成第一条数字人口播后，成片、发布文案与剪映草稿会"
-                           "自动保存到这里，随时回看或重新生成。"),
+            QStringLiteral("完成第一条数字人口播后，成片与发布文案会自动保存；"
+                           "配置剪映草稿目录后还会自动下载草稿。"),
             {QStringLiteral("成片自动下载"),
              QStringLiteral("AI 文案可换一版"),
              QStringLiteral("可回看与重新生成")},
-            QStringLiteral("用示例数字人体验"),
+            QStringLiteral("查看示例工作台"),
             QStringLiteral("创建第一条数字人口播"), m_hubContent);
         connect(empty, &Studio::EmptyRecent::startRequested, this,
                 [this] { startProject(); });
@@ -417,7 +418,7 @@ QWidget *DigitalPage::buildHubHero()
         QStringLiteral("3 套包装模板：知识付费 / 商业认知 / 财经金融"),
         Theme::Ai, left));
     leftLayout->addWidget(DigitalUi::bullet(
-        QStringLiteral("口型与微表情自动同步"), Theme::Ai, left));
+        QStringLiteral("只换口型，保留原视频动作与镜头"), Theme::Ai, left));
     leftLayout->addStretch(1);
     auto *action = new QWidget(left);
     auto *actionLayout = new QHBoxLayout(action);
@@ -526,6 +527,14 @@ QWidget *DigitalPage::createRecentCard(const DigitalResult &result,
     spec.timecode = result.durationLabel;
     spec.badge = QStringLiteral("成片");
     spec.size = 0;
+    if (!result.previewPath.trimmed().isEmpty()) {
+        spec.frameImage = QImage(result.previewPath);
+    }
+    if (!spec.frameImage.isNull()) {
+        spec.title.clear();
+        spec.caption.clear();
+        spec.highlight.clear();
+    }
     poster->setSpec(spec);
     layout->addWidget(poster, 0, Qt::AlignTop);
 

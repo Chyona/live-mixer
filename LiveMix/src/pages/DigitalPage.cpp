@@ -17,6 +17,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -41,27 +42,11 @@ DigitalPage::DigitalPage(ConfigStore *config, QWidget *parent)
 {
     m_project = defaultProject();
     loadHistory();
+    loadClonedVoices();
 
     m_scriptTimer = new QTimer(this);
     m_scriptTimer->setInterval(60);
     connect(m_scriptTimer, &QTimer::timeout, this, &DigitalPage::tickScript);
-
-    m_runTimer = new QTimer(this);
-    m_runTimer->setInterval(100);
-    connect(m_runTimer, &QTimer::timeout, this, [this] {
-        if (!m_hasRun) {
-            return;
-        }
-        const qint64 elapsed =
-            QDateTime::currentMSecsSinceEpoch() - m_runStartedAt;
-        m_run = computeRun(m_project, elapsed, m_runId);
-        updateProcessing();
-        updateRunStatusBar();
-        if (m_run.done) {
-            m_runTimer->stop();
-            finishRun();
-        }
-    });
 
     m_playTimer = new QTimer(this);
     m_playTimer->setInterval(100);
@@ -94,9 +79,8 @@ DigitalPage::DigitalPage(ConfigStore *config, QWidget *parent)
 
 DigitalPage::~DigitalPage()
 {
-    if (m_runTimer) {
-        m_runTimer->stop();
-    }
+    stopPipeline();
+    stopScriptTask();
     if (m_scriptTimer) {
         m_scriptTimer->stop();
     }
@@ -106,6 +90,16 @@ DigitalPage::~DigitalPage()
     if (m_samplePlayer) {
         m_samplePlayer->stop();
     }
+}
+
+void DigitalPage::hideEvent(QHideEvent *event)
+{
+    // 切到其他页面时停止成片播放与音色试听，避免后台继续出声。
+    stopVoiceSample();
+    if (m_playing || m_resultPlayer) {
+        resetPlayback();
+    }
+    QWidget::hideEvent(event);
 }
 
 void DigitalPage::buildUi()
@@ -229,7 +223,7 @@ void DigitalPage::showResult()
 
 bool DigitalPage::isRunning() const
 {
-    return m_runTimer && m_runTimer->isActive();
+    return m_pipelineRunning;
 }
 
 QString DigitalPage::historyFilePath() const
@@ -257,13 +251,15 @@ void DigitalPage::loadHistory()
         }
         for (const QJsonValue &value : results) {
             DigitalResult result = resultFromJson(value.toObject());
-            if (!result.id.isEmpty()) {
+            // 旧版本按设计稿模拟生成的历史没有本地成片，回看时无法播放，
+            // 不再混入真实记录列表。
+            if (!result.id.isEmpty()
+                && !result.filePath.trimmed().isEmpty()) {
                 m_persistedHistory.append(result);
             }
         }
     }
     m_history = m_persistedHistory;
-    m_history.append(recentResults());
 }
 
 void DigitalPage::saveHistory()
@@ -295,6 +291,85 @@ QString DigitalPage::draftRootDir() const
     const AppConfig config =
         m_config ? m_config->config() : ConfigStore::defaults();
     return config.storage.draftDir.trimmed();
+}
+
+QString DigitalPage::voicesFilePath() const
+{
+    QString dir =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (dir.isEmpty()) {
+        dir = QDir::homePath() + QStringLiteral("/.livemix");
+    }
+    return QDir(dir).filePath(QStringLiteral("digital_voices.json"));
+}
+
+void DigitalPage::loadClonedVoices()
+{
+    QVector<DigitalVoice> voices;
+    QString selectedVoiceId;
+    QFile file(voicesFilePath());
+    if (file.exists() && file.open(QIODevice::ReadOnly)) {
+        const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+        QJsonArray array;
+        if (document.isArray()) {
+            array = document.array();
+        } else if (document.isObject()) {
+            array = document.object().value(QStringLiteral("voices")).toArray();
+            selectedVoiceId = document.object()
+                                  .value(QStringLiteral("selectedVoiceId"))
+                                  .toString();
+        }
+        for (const QJsonValue &value : array) {
+            DigitalVoice voice = voiceFromJson(value.toObject());
+            if (!voice.id.isEmpty() && !voice.cloneModel.isEmpty()) {
+                voices.append(voice);
+            }
+        }
+    }
+    m_project.clonedVoices = voices;
+    if (selectedVoiceId.isEmpty()) {
+        return;
+    }
+    bool valid = false;
+    for (const DigitalVoice &voice : voices) {
+        if (voice.id == selectedVoiceId) {
+            valid = true;
+            break;
+        }
+    }
+    if (!valid) {
+        for (const DigitalVoice &voice : presetVoices()) {
+            if (voice.id == selectedVoiceId) {
+                valid = true;
+                break;
+            }
+        }
+    }
+    if (valid) {
+        m_project.voiceId = selectedVoiceId;
+    }
+}
+
+void DigitalPage::saveClonedVoices()
+{
+    const QString dir = QFileInfo(voicesFilePath()).absolutePath();
+    if (!QDir().mkpath(dir)) {
+        return;
+    }
+    QJsonArray array;
+    for (const DigitalVoice &voice : m_project.clonedVoices) {
+        array.append(voiceToJson(voice));
+    }
+    QJsonObject root;
+    root.insert(QStringLiteral("version"), 1);
+    root.insert(QStringLiteral("selectedVoiceId"), m_project.voiceId);
+    root.insert(QStringLiteral("voices"), array);
+    QSaveFile file(voicesFilePath());
+    if (!file.open(QIODevice::WriteOnly)) {
+        return;
+    }
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    file.commit();
 }
 
 void DigitalPage::copyText(const QString &text, const QString &label)
