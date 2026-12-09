@@ -51,6 +51,7 @@ private:
     bool m_selected = false;
 };
 
+// 工作台内联的快捷形象位：姓名 + 性别标识 + 选中勾，不再展示缩略图。
 class AvatarPresetTile : public QAbstractButton
 {
 public:
@@ -68,6 +69,47 @@ protected:
 private:
     DigitalData::DigitalAvatar m_avatar;
     bool m_selected = false;
+    bool m_hovered = false;
+};
+
+// 形象库弹窗中的候选项：单选圆点 + 姓名 + 「当前」/性别标识。
+class AvatarOptionTile : public QAbstractButton
+{
+public:
+    AvatarOptionTile(const DigitalData::DigitalAvatar &avatar, bool selected,
+                     bool current, QWidget *parent = nullptr);
+
+    void setSelected(bool selected);
+    QString avatarId() const { return m_avatar.id; }
+    QSize sizeHint() const override;
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+
+private:
+    DigitalData::DigitalAvatar m_avatar;
+    bool m_selected = false;
+    bool m_current = false;
+    bool m_hovered = false;
+};
+
+// 预置形象标题行右侧的「全部 N 个」入口。
+class PresetLibraryButton : public QAbstractButton
+{
+public:
+    explicit PresetLibraryButton(int count, QWidget *parent = nullptr);
+
+    QSize sizeHint() const override;
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+
+private:
+    QString m_text;
     bool m_hovered = false;
 };
 

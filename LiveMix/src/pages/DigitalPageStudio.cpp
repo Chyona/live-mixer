@@ -36,6 +36,34 @@ using namespace DigitalData;
 
 namespace {
 
+// 工作台内联展示 3 个快捷位；完整形象库放在弹窗中。
+constexpr int kQuickPresetCount = 3;
+
+QVector<DigitalAvatar> quickPresetAvatars(const DigitalAvatar &current)
+{
+    const QVector<DigitalAvatar> &all = presetAvatars();
+    QVector<DigitalAvatar> quick = all.mid(0, kQuickPresetCount);
+    if (!current.preset) {
+        return quick;
+    }
+    for (const DigitalAvatar &preset : quick) {
+        if (preset.id == current.id) {
+            return quick;
+        }
+    }
+    for (const DigitalAvatar &preset : all) {
+        if (preset.id == current.id) {
+            // 当前形象在形象库深处时，占掉最后一个快捷位，保持可见。
+            if (quick.size() >= kQuickPresetCount) {
+                quick.removeLast();
+            }
+            quick.append(preset);
+            break;
+        }
+    }
+    return quick;
+}
+
 QScrollArea *makeStudioScroll(QWidget *content, QWidget *parent)
 {
     auto *area = new QScrollArea(parent);
@@ -726,24 +754,33 @@ QWidget *DigitalPage::buildAvatarCard()
         auto *presetHead = new QWidget(card);
         auto *presetHeadLayout = new QHBoxLayout(presetHead);
         presetHeadLayout->setContentsMargins(0, 0, 0, 6);
-        presetHeadLayout->setSpacing(6);
+        presetHeadLayout->setSpacing(8);
         presetHeadLayout->addWidget(Ui::label(QStringLiteral("预置数字人"), 9,
                                                QFont::Normal, Theme::Text3,
                                                presetHead));
-        presetHeadLayout->addWidget(Ui::label(
-            QStringLiteral("点击切换，上传视频后可随时替换"), 8, QFont::Normal,
-            Theme::alpha(Theme::Text3, 0.7), presetHead));
-        presetHeadLayout->addStretch(1);
+        auto *presetHint = new ElidedLabel(
+            QStringLiteral("点击切换，所选形象在上方实时预览"), presetHead);
+        presetHint->setPixelSize(9);
+        presetHint->setTextColor(Theme::alpha(Theme::Text3, 0.7));
+        presetHeadLayout->addWidget(presetHint, 1);
+        const int presetCount = presetAvatars().size();
+        if (presetCount > kQuickPresetCount) {
+            auto *libraryButton = new DigitalUi::PresetLibraryButton(
+                presetCount, presetHead);
+            connect(libraryButton, &QAbstractButton::clicked, this,
+                    &DigitalPage::openAvatarPicker);
+            presetHeadLayout->addWidget(libraryButton, 0, Qt::AlignVCenter);
+        }
         body->addWidget(presetHead);
         auto *presetGridHost = new QWidget(card);
         auto *presetGrid = new QGridLayout(presetGridHost);
         presetGrid->setContentsMargins(0, 0, 0, 0);
         presetGrid->setHorizontalSpacing(6);
         presetGrid->setVerticalSpacing(6);
-        const QVector<DigitalAvatar> presets = presetAvatars();
+        const QVector<DigitalAvatar> presets =
+            quickPresetAvatars(m_project.avatar);
         for (int index = 0; index < presets.size(); ++index) {
-            DigitalAvatar avatar = presets.at(index);
-            Digital::AvatarCache::applyLocalState(&avatar);
+            const DigitalAvatar avatar = presets.at(index);
             auto *tile = new DigitalUi::AvatarPresetTile(
                 avatar, avatar.id == m_project.avatar.id, presetGridHost);
             connect(tile, &QAbstractButton::clicked, this,
@@ -832,23 +869,33 @@ QWidget *DigitalPage::buildAvatarCard()
     auto *presetHead = new QWidget(card);
     auto *presetHeadLayout = new QHBoxLayout(presetHead);
     presetHeadLayout->setContentsMargins(0, 0, 0, 6);
-    presetHeadLayout->setSpacing(6);
+    presetHeadLayout->setSpacing(8);
     presetHeadLayout->addWidget(Studio::iconLabel(Icons::Glyph::Plus, 10,
-                                                   Theme::Text3, presetHead));
+                                                   Theme::Text3, presetHead),
+                                0, Qt::AlignVCenter);
     presetHeadLayout->addWidget(Ui::label(
         QStringLiteral("或选择预置数字人"), 9, QFont::Normal, Theme::Text3,
         presetHead));
-    presetHeadLayout->addWidget(Ui::label(
-        QStringLiteral("首次使用自动下载到本地"), 8, QFont::Normal,
-        Theme::alpha(Theme::Text3, 0.7), presetHead));
-    presetHeadLayout->addStretch(1);
+    auto *presetHint = new ElidedLabel(
+        QStringLiteral("无需上传 · 选择后在形象区域预览"), presetHead);
+    presetHint->setPixelSize(9);
+    presetHint->setTextColor(Theme::alpha(Theme::Text3, 0.7));
+    presetHeadLayout->addWidget(presetHint, 1);
+    const int presetCount = presetAvatars().size();
+    if (presetCount > kQuickPresetCount) {
+        auto *libraryButton =
+            new DigitalUi::PresetLibraryButton(presetCount, presetHead);
+        connect(libraryButton, &QAbstractButton::clicked, this,
+                &DigitalPage::openAvatarPicker);
+        presetHeadLayout->addWidget(libraryButton, 0, Qt::AlignVCenter);
+    }
     body->addWidget(presetHead);
     auto *presetGridHost = new QWidget(card);
     auto *presetGrid = new QGridLayout(presetGridHost);
     presetGrid->setContentsMargins(0, 0, 0, 0);
     presetGrid->setHorizontalSpacing(6);
     presetGrid->setVerticalSpacing(6);
-    const QVector<DigitalAvatar> presets = presetAvatars();
+    const QVector<DigitalAvatar> presets = quickPresetAvatars(DigitalAvatar());
     for (int index = 0; index < presets.size(); ++index) {
         const DigitalAvatar avatar = presets.at(index);
         auto *tile = new DigitalUi::AvatarPresetTile(avatar, false,

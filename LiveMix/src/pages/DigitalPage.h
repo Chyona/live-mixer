@@ -128,6 +128,7 @@ private:
     void addClonedVoice(const DigitalData::DigitalVoice &voice);
     void chooseTemplate(const QString &templateId);
     void openVoicePicker();
+    void openAvatarPicker();
     void openCloneVoiceDialog();
     void toggleVoiceSample(const QString &voiceId);
     void stopVoiceSample();
