@@ -15,6 +15,8 @@
   `GET /openapi/assets/v1/resources/{resource_id}`（AK/SK 签名）换取视频
   地址，下载到 `AppDataLocation/digital/avatars/<id>.mp4`，并写入同名的
   `.json` 元数据、截取首帧作为缩略图；之后直接复用本地文件，不重复下载。
+- 形象卡内联展示 3 个快捷位（姓名 + 性别标识 + 选中勾）；预置形象超过 3 个时
+  标题行出现「全部 N 个」入口，打开形象库弹窗，支持名称搜索、性别筛选与确认应用。
 - 形象卡上的「预览形象」在主窗口内用 `VideoPreviewCard` 播放本地缓存视频；
   未下载时按钮先触发下载，完成后自动预览。
 

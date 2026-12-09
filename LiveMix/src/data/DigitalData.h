@@ -31,6 +31,7 @@ enum class AvatarLook { Luna, Kai, Mei };
 struct DigitalAvatar {
     QString id;
     QString name;
+    // 形象性别（女 / 男）：用于形象库筛选与姓名后的性别标识。
     QString gender;
     bool preset = false;
     AvatarLook look = AvatarLook::Luna;

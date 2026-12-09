@@ -125,7 +125,77 @@ void CheckDotWidget::paintEvent(QPaintEvent *)
 }
 
 /* ------------------------------------------------------------------ */
-/* 形象缩略图                                                           */
+/* 性别标识与选中勾                                                     */
+/* ------------------------------------------------------------------ */
+
+namespace {
+
+constexpr int kPresetTileHeight = 28;
+constexpr int kAvatarOptionHeight = 33;
+constexpr qreal kBadgeHeight = 13;
+
+QString genderBadgeText(const QString &gender)
+{
+    const QString trimmed = gender.trimmed();
+    return trimmed.isEmpty() ? QStringLiteral("未知") : trimmed;
+}
+
+QColor genderBadgeTextColor(const QString &gender)
+{
+    if (gender == QStringLiteral("男")) {
+        return QColor(QStringLiteral("#9DB2FF"));
+    }
+    if (gender == QStringLiteral("女")) {
+        return QColor(QStringLiteral("#FF9FB8"));
+    }
+    return Theme::Text3;
+}
+
+QColor genderBadgeBackground(const QString &gender)
+{
+    if (gender == QStringLiteral("男")) {
+        return QColor(0x6E, 0x8B, 0xFF, 36);
+    }
+    if (gender == QStringLiteral("女")) {
+        return QColor(0xFF, 0x8A, 0xA8, 36);
+    }
+    return Theme::Surface3;
+}
+
+QFont badgeFont(int pixelSize)
+{
+    return Theme::font(pixelSize, QFont::Medium);
+}
+
+qreal badgeWidth(const QString &text, int pixelSize)
+{
+    return QFontMetrics(badgeFont(pixelSize)).horizontalAdvance(text) + 8;
+}
+
+void paintBadge(QPainter &painter, const QRectF &rect, const QString &text,
+                const QColor &color, const QColor &background, int pixelSize,
+                qreal radius)
+{
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(background);
+    painter.drawRoundedRect(rect, radius, radius);
+    painter.setFont(badgeFont(pixelSize));
+    painter.setPen(color);
+    painter.drawText(rect, Qt::AlignCenter, text);
+}
+
+void paintGenderBadge(QPainter &painter, const QRectF &rect,
+                      const QString &gender)
+{
+    paintBadge(painter, rect, genderBadgeText(gender),
+               genderBadgeTextColor(gender), genderBadgeBackground(gender), 8,
+               3);
+}
+
+} // namespace
+
+/* ------------------------------------------------------------------ */
+/* 预置形象快捷位                                                       */
 /* ------------------------------------------------------------------ */
 
 AvatarPresetTile::AvatarPresetTile(const DigitalData::DigitalAvatar &avatar,
@@ -135,15 +205,16 @@ AvatarPresetTile::AvatarPresetTile(const DigitalData::DigitalAvatar &avatar,
     , m_selected(selected)
 {
     setCursor(Qt::PointingHandCursor);
-    setMinimumHeight(58);
+    setFixedHeight(kPresetTileHeight);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setAttribute(Qt::WA_Hover, true);
     setText(avatar.name);
-    setToolTip(QStringLiteral("使用预置数字人「%1」%2")
-                   .arg(avatar.name,
-                        avatar.gender.isEmpty()
-                            ? QString()
-                            : QStringLiteral("（%1）").arg(avatar.gender)));
+    const QString genderLabel =
+        avatar.gender.trimmed().isEmpty() ? QStringLiteral("未标注性别")
+                                          : avatar.gender.trimmed();
+    setToolTip(QStringLiteral("%1 · %2").arg(avatar.name, genderLabel));
+    setAccessibleName(
+        QStringLiteral("%1，%2").arg(avatar.name, genderLabel));
 }
 
 void AvatarPresetTile::setSelected(bool selected)
@@ -157,7 +228,7 @@ void AvatarPresetTile::setSelected(bool selected)
 
 QSize AvatarPresetTile::sizeHint() const
 {
-    return QSize(100, 58);
+    return QSize(100, kPresetTileHeight);
 }
 
 void AvatarPresetTile::paintEvent(QPaintEvent *)
@@ -165,96 +236,47 @@ void AvatarPresetTile::paintEvent(QPaintEvent *)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
     const QRectF rect = QRectF(this->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-    QPainterPath clip;
-    clip.addRoundedRect(rect, 7, 7);
-    painter.setClipPath(clip);
 
-    painter.fillRect(rect, m_selected ? Theme::alpha(Theme::Primary, 0.12)
-                                      : Theme::alpha(Theme::Surface2, 0.45));
-    const QRectF imageRect = rect.adjusted(1, 1, -1, -1);
-    QImage thumbnail;
-    if (!m_avatar.thumbnailPath.isEmpty()) {
-        thumbnail = QImage(m_avatar.thumbnailPath);
+    QColor background = Theme::alpha(Theme::Surface2, 0.45);
+    QColor border = Theme::Border;
+    if (m_selected) {
+        background = Theme::alpha(Theme::Primary, 0.12);
+        border = Theme::alpha(Theme::Primary, 0.60);
+    } else if (m_hovered) {
+        background = Theme::alpha(Theme::Surface3, 0.35);
+        border = Theme::BorderStrong;
     }
-    if (!thumbnail.isNull()) {
-        painter.save();
-        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        Studio::paintImageCover(painter, imageRect, thumbnail);
-        painter.restore();
-    } else {
-        Studio::paintDigitalAvatar(painter, imageRect, m_avatar.look);
-    }
+    painter.setPen(QPen(border, 1.0));
+    painter.setBrush(background);
+    painter.drawRoundedRect(rect, 7, 7);
 
-    QLinearGradient shade(rect.topLeft(), rect.bottomLeft());
-    shade.setColorAt(0.45, QColor(4, 5, 9, 0));
-    shade.setColorAt(1.0, QColor(4, 5, 9, 179));
-    painter.fillRect(rect, shade);
+    const qreal centerY = rect.center().y();
+    const qreal checkSide = 10;
+    const QRectF checkRect(rect.right() - 8 - checkSide,
+                           centerY - checkSide / 2.0, checkSide, checkSide);
+    const QString gender = m_avatar.gender.trimmed();
+    const qreal genderWidth = badgeWidth(genderBadgeText(gender), 8);
+    const QRectF genderRect(checkRect.left() - 6 - genderWidth,
+                            centerY - kBadgeHeight / 2.0, genderWidth,
+                            kBadgeHeight);
+    paintGenderBadge(painter, genderRect, gender);
 
-    // 时长角标：已知时长时显示（预置数字人下载后才有）。
-    if (!m_avatar.duration.isEmpty()) {
-        const QFont smallFont = Theme::font(7);
-        const QFontMetrics smallMetrics(smallFont);
-        const QRectF durationBadge(
-            rect.left() + 4, rect.top() + 4,
-            smallMetrics.horizontalAdvance(m_avatar.duration) + 18, 13);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(0, 0, 0, 140));
-        painter.drawRoundedRect(durationBadge, 3, 3);
-        Icons::paint(&painter,
-                     QRectF(durationBadge.left() + 4,
-                            durationBadge.center().y() - 4, 8, 8),
-                     Icons::Glyph::Film, QColor(255, 255, 255, 217), 1.8);
-        painter.setFont(smallFont);
-        painter.setPen(QColor(255, 255, 255, 217));
-        painter.drawText(durationBadge.adjusted(14, 0, -2, 0),
-                         Qt::AlignLeft | Qt::AlignVCenter, m_avatar.duration);
-    }
+    const qreal nameLeft = rect.left() + 8;
+    const qreal nameRight = genderRect.left() - 6;
+    const QFont nameFont = Theme::font(10, QFont::Medium);
+    const QFontMetrics nameMetrics(nameFont);
+    const int nameWidth = qMax(0, int(nameRight - nameLeft));
+    painter.setFont(nameFont);
+    painter.setPen(Theme::Text1);
+    painter.drawText(
+        QRectF(nameLeft, rect.top(), nameWidth, rect.height()),
+        Qt::AlignLeft | Qt::AlignVCenter,
+        nameMetrics.elidedText(m_avatar.name, Qt::ElideRight, nameWidth));
 
     if (m_selected) {
-        const QRectF check(rect.right() - 18, rect.top() + 4, 14, 14);
-        painter.setPen(QPen(Theme::Primary, 1.0));
-        painter.setBrush(Theme::Primary);
-        painter.drawEllipse(check);
-        Icons::paint(&painter, check.adjusted(4, 4, -4, -4),
-                     Icons::Glyph::Check, Theme::OnAccent, 2.4);
+        Icons::paint(&painter, checkRect, Icons::Glyph::Check, Theme::Primary,
+                     2.2);
     }
-
-    // 名称与「预置」标签。
-    const QFont nameFont = Theme::font(9, QFont::Medium);
-    const QFontMetrics nameMetrics(nameFont);
-    const QString tag = QStringLiteral("预置");
-    const QFont tagFont = Theme::font(7, QFont::Medium);
-    const QFontMetrics tagMetrics(tagFont);
-    const qreal tagWidth = m_avatar.preset
-        ? tagMetrics.horizontalAdvance(tag) + 6
-        : 0;
-    const qreal nameWidth =
-        qMax<qreal>(10, rect.width() - 12 - tagWidth - 4);
-    painter.setFont(nameFont);
-    painter.setPen(Qt::white);
-    painter.drawText(
-        QRectF(rect.left() + 6, rect.bottom() - 16, nameWidth, 13),
-        Qt::AlignLeft | Qt::AlignVCenter,
-        nameMetrics.elidedText(m_avatar.name, Qt::ElideRight,
-                               static_cast<int>(nameWidth)));
-    if (m_avatar.preset) {
-        const QRectF tagRect(rect.left() + 6 + nameWidth + 2,
-                             rect.bottom() - 15, tagWidth, 11);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(Theme::alpha(Theme::Ai, 0.85));
-        painter.drawRoundedRect(tagRect, 2, 2);
-        painter.setFont(tagFont);
-        painter.setPen(QColor(QStringLiteral("#1b1509")));
-        painter.drawText(tagRect, Qt::AlignCenter, tag);
-    }
-
-    painter.setClipping(false);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(m_selected ? Theme::alpha(Theme::Primary, 0.6)
-                                   : (m_hovered ? Theme::BorderStrong
-                                                : Theme::Border),
-                        1.0));
-    painter.drawRoundedRect(rect, 7, 7);
 }
 
 void AvatarPresetTile::enterEvent(QEnterEvent *event)
@@ -265,6 +287,186 @@ void AvatarPresetTile::enterEvent(QEnterEvent *event)
 }
 
 void AvatarPresetTile::leaveEvent(QEvent *event)
+{
+    m_hovered = false;
+    update();
+    QAbstractButton::leaveEvent(event);
+}
+
+/* ------------------------------------------------------------------ */
+/* 形象库候选项                                                         */
+/* ------------------------------------------------------------------ */
+
+AvatarOptionTile::AvatarOptionTile(const DigitalData::DigitalAvatar &avatar,
+                                   bool selected, bool current,
+                                   QWidget *parent)
+    : QAbstractButton(parent)
+    , m_avatar(avatar)
+    , m_selected(selected)
+    , m_current(current)
+{
+    setCursor(Qt::PointingHandCursor);
+    setFixedHeight(kAvatarOptionHeight);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setAttribute(Qt::WA_Hover, true);
+    setText(avatar.name);
+    const QString genderLabel =
+        avatar.gender.trimmed().isEmpty() ? QStringLiteral("未标注性别")
+                                          : avatar.gender.trimmed();
+    setToolTip(QStringLiteral("%1 · %2").arg(avatar.name, genderLabel));
+    setAccessibleName(QStringLiteral("%1，%2%3")
+                          .arg(avatar.name, genderLabel,
+                               current ? QStringLiteral("，当前使用")
+                                       : QString()));
+}
+
+void AvatarOptionTile::setSelected(bool selected)
+{
+    if (m_selected == selected) {
+        return;
+    }
+    m_selected = selected;
+    update();
+}
+
+QSize AvatarOptionTile::sizeHint() const
+{
+    return QSize(160, kAvatarOptionHeight);
+}
+
+void AvatarOptionTile::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF rect = QRectF(this->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+
+    QColor background = Theme::alpha(Theme::Surface2, 0.40);
+    QColor border = Theme::Border;
+    if (m_selected) {
+        background = Theme::alpha(Theme::Primary, 0.16);
+        border = Theme::alpha(Theme::Primary, 0.55);
+    } else if (m_hovered) {
+        background = Theme::alpha(Theme::Surface3, 0.35);
+        border = Theme::BorderStrong;
+    }
+    painter.setPen(QPen(border, 1.0));
+    painter.setBrush(background);
+    painter.drawRoundedRect(rect, 8, 8);
+
+    const qreal centerY = rect.center().y();
+    const QRectF radioRect(rect.left() + 10, centerY - 6.5, 13, 13);
+    if (m_selected) {
+        painter.setPen(QPen(Theme::Primary, 1.0));
+        painter.setBrush(Theme::Primary);
+        painter.drawEllipse(radioRect);
+        Icons::paint(&painter, radioRect.adjusted(4, 4, -4, -4),
+                     Icons::Glyph::Check, Theme::OnAccent, 2.4);
+    } else {
+        painter.setPen(QPen(m_hovered ? Theme::alpha(Theme::Primary, 0.50)
+                                      : Theme::BorderStrong,
+                            1.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(radioRect);
+    }
+
+    const QString gender = m_avatar.gender.trimmed();
+    const qreal genderWidth = badgeWidth(genderBadgeText(gender), 8);
+    const QRectF genderRect(rect.right() - 10 - genderWidth,
+                            centerY - kBadgeHeight / 2.0, genderWidth,
+                            kBadgeHeight);
+    paintGenderBadge(painter, genderRect, gender);
+
+    qreal rightEdge = genderRect.left() - 8;
+    if (m_current) {
+        const QString currentText = QStringLiteral("当前");
+        const qreal currentWidth = badgeWidth(currentText, 7);
+        const QRectF currentRect(rightEdge - currentWidth,
+                                 centerY - kBadgeHeight / 2.0, currentWidth,
+                                 kBadgeHeight);
+        paintBadge(painter, currentRect, currentText, Theme::Primary,
+                   Theme::alpha(Theme::Primary, 0.14), 7, 2);
+        rightEdge = currentRect.left() - 8;
+    }
+
+    const qreal nameLeft = radioRect.right() + 8;
+    const QFont nameFont = Theme::font(10, QFont::Medium);
+    const QFontMetrics nameMetrics(nameFont);
+    const int nameWidth = qMax(0, int(rightEdge - nameLeft));
+    painter.setFont(nameFont);
+    painter.setPen(Theme::Text1);
+    painter.drawText(
+        QRectF(nameLeft, rect.top(), nameWidth, rect.height()),
+        Qt::AlignLeft | Qt::AlignVCenter,
+        nameMetrics.elidedText(m_avatar.name, Qt::ElideRight, nameWidth));
+}
+
+void AvatarOptionTile::enterEvent(QEnterEvent *event)
+{
+    m_hovered = true;
+    update();
+    QAbstractButton::enterEvent(event);
+}
+
+void AvatarOptionTile::leaveEvent(QEvent *event)
+{
+    m_hovered = false;
+    update();
+    QAbstractButton::leaveEvent(event);
+}
+
+/* ------------------------------------------------------------------ */
+/* 「全部 N 个」入口                                                    */
+/* ------------------------------------------------------------------ */
+
+PresetLibraryButton::PresetLibraryButton(int count, QWidget *parent)
+    : QAbstractButton(parent)
+    , m_text(QStringLiteral("全部 %1 个").arg(count))
+{
+    setCursor(Qt::PointingHandCursor);
+    setAttribute(Qt::WA_Hover, true);
+    setFixedHeight(20);
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    setText(m_text);
+    setAccessibleName(m_text);
+}
+
+QSize PresetLibraryButton::sizeHint() const
+{
+    const QFontMetrics metrics(Theme::font(9, QFont::Medium));
+    return QSize(metrics.horizontalAdvance(m_text) + 2 + 10 + 12, 20);
+}
+
+void PresetLibraryButton::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF rect = QRectF(this->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    if (m_hovered) {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(Theme::Surface3);
+        painter.drawRoundedRect(rect, 4, 4);
+    }
+    const QColor color = m_hovered ? Theme::Primary : Theme::Text3;
+    const QFont font = Theme::font(9, QFont::Medium);
+    const QFontMetrics metrics(font);
+    painter.setFont(font);
+    painter.setPen(color);
+    painter.drawText(QRectF(rect.left() + 6, rect.top(),
+                            metrics.horizontalAdvance(m_text), rect.height()),
+                     Qt::AlignLeft | Qt::AlignVCenter, m_text);
+    Icons::paint(&painter,
+                 QRectF(rect.right() - 6 - 10, rect.center().y() - 5, 10, 10),
+                 Icons::Glyph::ChevronRight, color, 2.0);
+}
+
+void PresetLibraryButton::enterEvent(QEnterEvent *event)
+{
+    m_hovered = true;
+    update();
+    QAbstractButton::enterEvent(event);
+}
+
+void PresetLibraryButton::leaveEvent(QEvent *event)
 {
     m_hovered = false;
     update();
