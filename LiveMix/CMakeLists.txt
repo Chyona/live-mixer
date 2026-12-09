@@ -218,6 +218,10 @@ qt_add_executable(LiveMixStudio
     src/digital/DigitalApiClient.cpp
     src/digital/DigitalAssetsClient.h
     src/digital/DigitalAssetsClient.cpp
+    src/digital/DigitalAvatarCache.h
+    src/digital/DigitalAvatarCache.cpp
+    src/digital/DigitalAvatarDownloadTask.h
+    src/digital/DigitalAvatarDownloadTask.cpp
     src/digital/DigitalCapCutClient.h
     src/digital/DigitalCapCutClient.cpp
     src/digital/DigitalMediaUtils.h

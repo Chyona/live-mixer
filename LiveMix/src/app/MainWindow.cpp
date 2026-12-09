@@ -1133,6 +1133,24 @@ void MainWindow::wireSignals()
                 &MainWindow::navigateTo);
         connect(m_digital, &DigitalPage::draftDirectoryConfigureRequested, this,
                 &MainWindow::showDraftDirectorySettings);
+        connect(m_digital, &DigitalPage::previewRequested, this,
+                [this](const QString &title, const QString &filePath,
+                       bool video) {
+                    if (!m_modalOverlay) {
+                        return;
+                    }
+                    if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+                        showToast(QStringLiteral("素材文件不存在，无法预览"));
+                        return;
+                    }
+                    ModalCard *card = nullptr;
+                    if (video) {
+                        card = new VideoPreviewCard(title, filePath);
+                    } else {
+                        card = new ImagePreviewCard(title, filePath);
+                    }
+                    m_modalOverlay->showModal(card);
+                });
         connect(m_digital, &DigitalPage::taskStatusChanged, this,
                 [this](const QString &text, bool running) {
                     if (running) {

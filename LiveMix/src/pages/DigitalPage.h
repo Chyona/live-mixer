@@ -33,6 +33,7 @@ class ProgressBar;
 class SeekBar;
 
 namespace Digital {
+class AvatarDownloadTask;
 class PipelineService;
 class ScriptTask;
 }
@@ -56,6 +57,9 @@ public:
 signals:
     void toastRequested(const QString &message);
     void navigateRequested(const QString &pageId);
+    // 请求主窗口用应用内播放器预览本地素材（video=true 为视频）。
+    void previewRequested(const QString &title, const QString &filePath,
+                          bool video);
     // 导出到剪映时未找到剪映草稿目录，请主窗口引导用户到设置页配置。
     void draftDirectoryConfigureRequested();
     void taskStatusChanged(const QString &text, bool running);
@@ -97,6 +101,9 @@ private:
 
     int activeStep() const;
     bool hasAvatar() const;
+    bool avatarReady() const;
+    bool avatarDownloading() const;
+    QString avatarMetaText() const;
     bool scriptReady() const;
     bool scriptJobRunning() const;
     bool canStart() const;
@@ -110,6 +117,13 @@ private:
     void chooseAvatar(const DigitalData::DigitalAvatar &avatar);
     void removeAvatar();
     void uploadAvatar();
+    void previewAvatar();
+    void startAvatarDownload(const DigitalData::DigitalAvatar &avatar,
+                             bool previewAfter);
+    void stopAvatarDownload();
+    void onAvatarDownloadProgress(qint64 received, qint64 total);
+    void onAvatarDownloadFinished(bool success, const QString &avatarId,
+                                  const QString &error);
     void chooseVoice(const QString &voiceId);
     void addClonedVoice(const DigitalData::DigitalVoice &voice);
     void chooseTemplate(const QString &templateId);
@@ -174,6 +188,15 @@ private:
 
     QScrollArea *m_studioScroll = nullptr;
     DigitalData::DigitalProject m_project;
+
+    // 预置数字人下载：首次选择时在后台下载到本地缓存，完成后可本地预览。
+    QPointer<Digital::AvatarDownloadTask> m_avatarTask;
+    QPointer<QThread> m_avatarThread;
+    QString m_avatarDownloadingId;
+    int m_avatarDownloadProgress = -1;
+    QString m_avatarDownloadError;
+    bool m_previewAfterAvatarDownload = false;
+    QLabel *m_avatarDownloadMeta = nullptr;
 
     // 历史记录：本次会话生成的记录在前，持久化记录从本地 JSON 读取。
     QVector<DigitalData::DigitalResult> m_history;

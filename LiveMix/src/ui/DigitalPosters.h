@@ -45,6 +45,9 @@ void paintDigitalAvatar(QPainter &painter, const QRectF &rect,
 // 数字人形象卡的宽幅演播室画面（640×360 构图）。
 void paintDigitalStudioScene(QPainter &painter, const QRectF &rect,
                              DigitalData::AvatarLook look);
+// 按 cover 方式绘制图片：保持比例并居中裁切到 rect。
+void paintImageCover(QPainter &painter, const QRectF &rect,
+                     const QImage &image);
 
 class DigitalPosterWidget : public QWidget
 {
@@ -87,12 +90,15 @@ public:
     explicit DigitalStudioSceneView(QWidget *parent = nullptr);
 
     void setLook(DigitalData::AvatarLook look);
+    // 预置数字人下载后的首帧；为空时绘制设计稿插画。
+    void setFrameImage(const QImage &image);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
 
 private:
     DigitalData::AvatarLook m_look = DigitalData::AvatarLook::Luna;
+    QImage m_frameImage;
 };
 
 } // namespace Studio

@@ -71,7 +71,7 @@ private:
     void emitRun();
     void updateOverall();
 
-    bool prepareAvatar(CapCutClient *capcut, QString *error);
+    bool prepareAvatar(CapCutClient *capcut, HttpClient *http, QString *error);
     bool prepareVoice(ApiClient *api, CapCutClient *capcut, QString *error);
     bool driveAvatar(ApiClient *api, QString *error);
     bool composeDraft(CapCutClient *capcut, AssetsClient *assets,

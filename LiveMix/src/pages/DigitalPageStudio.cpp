@@ -4,6 +4,8 @@
 #include "DigitalPageWidgets.h"
 
 #include "../core/AppConfig.h"
+#include "../digital/DigitalAvatarCache.h"
+#include "../digital/DigitalAvatarDownloadTask.h"
 #include "../digital/DigitalScriptTask.h"
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
@@ -13,7 +15,6 @@
 #include "../ui/WindowChrome.h"
 
 #include <QDateTime>
-#include <QDesktopServices>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -29,7 +30,6 @@
 #include <QTextEdit>
 #include <QThread>
 #include <QTimer>
-#include <QUrl>
 #include <QVBoxLayout>
 
 using namespace DigitalData;
@@ -129,6 +129,56 @@ bool DigitalPage::hasAvatar() const
     return m_project.hasAvatar;
 }
 
+bool DigitalPage::avatarReady() const
+{
+    if (!m_project.hasAvatar || m_project.avatar.sample) {
+        return false;
+    }
+    const QString path = m_project.avatar.filePath.trimmed();
+    return !path.isEmpty() && QFileInfo::exists(path);
+}
+
+bool DigitalPage::avatarDownloading() const
+{
+    return !m_avatarDownloadingId.isEmpty();
+}
+
+QString DigitalPage::avatarMetaText() const
+{
+    const DigitalAvatar &avatar = m_project.avatar;
+    if (avatar.sample) {
+        return QStringLiteral("示例形象 · 仅用于界面预览");
+    }
+    if (avatar.preset && !avatarReady()) {
+        if (avatarDownloading()) {
+            return m_avatarDownloadProgress >= 0
+                ? QStringLiteral("正在下载预置数字人视频 %1%")
+                      .arg(m_avatarDownloadProgress)
+                : QStringLiteral("正在下载预置数字人视频…");
+        }
+        if (!m_avatarDownloadError.isEmpty()) {
+            return QStringLiteral("预置数字人视频下载失败 · 点击「重试下载」");
+        }
+        return QStringLiteral("预置数字人视频尚未下载 · 点击「下载形象」");
+    }
+    QStringList parts;
+    if (!avatar.duration.isEmpty()) {
+        parts.append(avatar.duration);
+    }
+    if (!avatar.resolution.isEmpty()) {
+        parts.append(avatar.resolution);
+    }
+    if (!avatar.size.isEmpty()) {
+        parts.append(avatar.size);
+    }
+    if (avatar.preset) {
+        parts.append(QStringLiteral("预置数字人"));
+    }
+    return parts.isEmpty() ? QStringLiteral("原片")
+                           : QStringLiteral("原片 %1")
+                                 .arg(parts.join(QStringLiteral(" · ")));
+}
+
 bool DigitalPage::scriptReady() const
 {
     return m_project.analysis == Analysis::Ready
@@ -143,14 +193,24 @@ bool DigitalPage::scriptJobRunning() const
 
 bool DigitalPage::canStart() const
 {
-    return hasAvatar() && !m_project.avatar.sample && scriptReady()
-        && !scriptJobRunning();
+    return avatarReady() && scriptReady() && !scriptJobRunning();
 }
 
 QString DigitalPage::headerDescription() const
 {
     if (!hasAvatar()) {
         return QStringLiteral("选择或上传数字人形象，再选择音色或克隆专属声音。");
+    }
+    if (!m_project.avatar.sample && m_project.avatar.preset
+        && !avatarReady()) {
+        return avatarDownloading()
+            ? QStringLiteral("正在把预置数字人视频下载到本地，完成后即可预览"
+                             "与生成。")
+            : QStringLiteral("预置数字人视频尚未下载，点击「%1」后即可预览"
+                             "与生成。")
+                  .arg(m_avatarDownloadError.isEmpty()
+                           ? QStringLiteral("下载形象")
+                           : QStringLiteral("重试下载"));
     }
     if (m_project.analysis == Analysis::Generating) {
         return QStringLiteral("AI 正在按你的输入撰写口播稿，完成后即可生成成片。");
@@ -182,7 +242,25 @@ QString DigitalPage::footerSummary() const
         return QStringLiteral("输入已更新 · 请重新生成 AI 文案");
     }
     if (m_project.avatar.sample) {
-        return QStringLiteral("示例形象仅用于界面预览 · 请上传本地正脸视频");
+        return QStringLiteral("示例形象仅用于界面预览 · 请选择预置数字人"
+                              "或上传本地正脸视频");
+    }
+    if (m_project.avatar.preset && !avatarReady()) {
+        if (avatarDownloading()) {
+            return m_avatarDownloadProgress >= 0
+                ? QStringLiteral("正在下载预置数字人「%1」%2%")
+                      .arg(m_project.avatar.name)
+                      .arg(m_avatarDownloadProgress)
+                : QStringLiteral("正在下载预置数字人「%1」…")
+                      .arg(m_project.avatar.name);
+        }
+        return QStringLiteral("预置数字人「%1」尚未下载 · 点击「%2」")
+            .arg(m_project.avatar.name,
+                 m_avatarDownloadError.isEmpty() ? QStringLiteral("下载形象")
+                                                 : QStringLiteral("重试下载"));
+    }
+    if (!avatarReady()) {
+        return QStringLiteral("人像视频文件不存在 · 请重新上传");
     }
     if (stats.chars == 0) {
         return QStringLiteral("文案待生成 · 填写提示词后点击「生成文案」");
@@ -198,7 +276,20 @@ QString DigitalPage::footerHint() const
         return QStringLiteral("上传 5–15 秒正脸视频即可生成数字人");
     }
     if (m_project.avatar.sample) {
-        return QStringLiteral("示例形象仅用于界面预览；真实生成请上传本地正脸视频");
+        return QStringLiteral("示例形象仅用于界面预览；真实生成请选择预置数字人"
+                              "或上传本地正脸视频");
+    }
+    if (m_project.avatar.preset && !avatarReady()) {
+        return avatarDownloading()
+            ? QStringLiteral("预置数字人首次使用需下载视频，之后直接复用本地缓存")
+            : QStringLiteral("预置数字人视频尚未下载，点击「%1」后即可本地预览"
+                             "与生成")
+                  .arg(m_avatarDownloadError.isEmpty()
+                           ? QStringLiteral("下载形象")
+                           : QStringLiteral("重试下载"));
+    }
+    if (!avatarReady()) {
+        return QStringLiteral("人像视频文件不存在，请重新上传");
     }
     if (m_project.analysis == Analysis::Generating) {
         return QStringLiteral("生成后可直接一键成片，也可点「换一版」反复调整");
@@ -255,6 +346,7 @@ void DigitalPage::rebuildStudio()
     m_footerHint = nullptr;
     m_startButton = nullptr;
     m_voiceSampleButton = nullptr;
+    m_avatarDownloadMeta = nullptr;
     m_clonePlayButtons.clear();
 
     root->addWidget(buildStudioHeader());
@@ -443,9 +535,22 @@ QWidget *DigitalPage::buildAvatarCard()
     auto *card = new Studio::SectionCard(Icons::Glyph::DigitalHuman,
                                           QStringLiteral("数字人形象"),
                                           m_studioScreen);
-    card->setMeta(hasAvatar()
-                      ? QStringLiteral("%1 · 视频形象").arg(m_project.avatar.name)
-                      : QStringLiteral("必填 · 上传正脸视频"));
+    QString avatarMeta = QStringLiteral("必填 · 预置数字人或上传视频");
+    if (hasAvatar()) {
+        if (m_project.avatar.sample) {
+            avatarMeta = QStringLiteral("%1 · 示例形象")
+                             .arg(m_project.avatar.name);
+        } else {
+            avatarMeta = QStringLiteral("%1 · %2")
+                             .arg(m_project.avatar.name,
+                                  m_project.avatar.preset
+                                      ? (avatarReady()
+                                             ? QStringLiteral("预置数字人")
+                                             : QStringLiteral("预置数字人 · 待下载"))
+                                      : QStringLiteral("视频形象"));
+        }
+    }
+    card->setMeta(avatarMeta);
     auto *upload = new Button(hasAvatar() ? QStringLiteral("替换视频")
                                           : QStringLiteral("上传视频"),
                               Button::Ghost, card);
@@ -475,6 +580,10 @@ QWidget *DigitalPage::buildAvatarCard()
         auto *grid = new QGridLayout(scene);
         grid->setContentsMargins(0, 0, 0, 0);
         auto *sceneView = new Studio::DigitalStudioSceneView(scene);
+        sceneView->setLook(m_project.avatar.look);
+        if (!m_project.avatar.thumbnailPath.isEmpty()) {
+            sceneView->setFrameImage(QImage(m_project.avatar.thumbnailPath));
+        }
         grid->addWidget(sceneView, 0, 0);
         auto *sceneOverlay = new QWidget(scene);
         sceneOverlay->setStyleSheet(QStringLiteral("background:transparent;"));
@@ -490,11 +599,14 @@ QWidget *DigitalPage::buildAvatarCard()
                                          Icons::Glyph::Close, Theme::Ai, topRow,
                                          8),
                              0, Qt::AlignVCenter);
-        if (m_project.avatar.sample) {
-            topLayout->addWidget(overlayPill(QStringLiteral("预置视频"),
-                                             QColor(), Icons::Glyph::Close,
-                                             Theme::Text3, topRow, 8),
-                                 0, Qt::AlignVCenter);
+        if (m_project.avatar.preset) {
+            topLayout->addWidget(
+                overlayPill(m_project.avatar.sample
+                                ? QStringLiteral("示例形象")
+                                : QStringLiteral("预置数字人"),
+                            QColor(), Icons::Glyph::Close, Theme::Text3, topRow,
+                            8),
+                0, Qt::AlignVCenter);
         }
         topLayout->addStretch(1);
         auto *resolution = new QWidget(topRow);
@@ -505,8 +617,11 @@ QWidget *DigitalPage::buildAvatarCard()
         auto *resolutionLayout = new QHBoxLayout(resolution);
         resolutionLayout->setContentsMargins(6, 1, 6, 1);
         resolutionLayout->addWidget(DigitalUi::monoLabel(
-            m_project.avatar.resolution, 9,
-            QColor(255, 255, 255, 217), resolution));
+            m_project.avatar.resolution.isEmpty()
+                ? (m_project.avatar.preset ? QStringLiteral("预置")
+                                           : QStringLiteral("本地"))
+                : m_project.avatar.resolution,
+            9, QColor(255, 255, 255, 217), resolution));
         topLayout->addWidget(resolution, 0, Qt::AlignVCenter);
         sceneLayout->addWidget(topRow);
         sceneLayout->addStretch(1);
@@ -514,25 +629,34 @@ QWidget *DigitalPage::buildAvatarCard()
         auto *bottomLayout = new QHBoxLayout(bottomRow);
         bottomLayout->setContentsMargins(0, 0, 0, 0);
         bottomLayout->setSpacing(6);
-        auto *preview = new Button(QStringLiteral("预览形象"), Button::Default,
-                                   bottomRow);
-        preview->setCompact(true);
-        preview->setLeadingGlyph(Icons::Glyph::Play);
-        preview->setFixedHeight(24);
-        connect(preview, &QAbstractButton::clicked, this, [this] {
-            if (!m_project.avatar.filePath.trimmed().isEmpty()
-                && QFileInfo::exists(m_project.avatar.filePath)) {
-                if (!QDesktopServices::openUrl(
-                        QUrl::fromLocalFile(m_project.avatar.filePath))) {
-                    emit toastRequested(
-                        QStringLiteral("无法打开人像视频：%1")
-                            .arg(m_project.avatar.filePath));
-                }
-                return;
+        QString previewText = QStringLiteral("预览形象");
+        Icons::Glyph previewGlyph = Icons::Glyph::Play;
+        bool previewEnabled = true;
+        const bool downloadingThis =
+            avatarDownloading() && m_avatarDownloadingId == m_project.avatar.id;
+        if (m_project.avatar.sample) {
+            previewText = QStringLiteral("示例形象");
+            previewEnabled = false;
+        } else if (m_project.avatar.preset && !avatarReady()) {
+            previewEnabled = !downloadingThis;
+            if (downloadingThis) {
+                previewText = QStringLiteral("下载中…");
+                previewGlyph = Icons::Glyph::Film;
+            } else if (!m_avatarDownloadError.isEmpty()) {
+                previewText = QStringLiteral("重试下载");
+                previewGlyph = Icons::Glyph::Download;
+            } else {
+                previewText = QStringLiteral("下载形象");
+                previewGlyph = Icons::Glyph::Download;
             }
-            emit toastRequested(QStringLiteral(
-                "预置形象仅用于界面预览，上传本地正脸视频后可预览原片"));
-        });
+        }
+        auto *preview = new Button(previewText, Button::Default, bottomRow);
+        preview->setCompact(true);
+        preview->setLeadingGlyph(previewGlyph);
+        preview->setFixedHeight(24);
+        preview->setEnabled(previewEnabled);
+        connect(preview, &QAbstractButton::clicked, this,
+                &DigitalPage::previewAvatar);
         bottomLayout->addWidget(preview, 0, Qt::AlignVCenter);
         bottomLayout->addStretch(1);
         auto *status = new QWidget(bottomRow);
@@ -571,19 +695,19 @@ QWidget *DigitalPage::buildAvatarCard()
         name->setFontWeight(QFont::Medium);
         name->setTextColor(Theme::Text1);
         nameRow->addWidget(name);
+        if (!m_project.avatar.gender.isEmpty()) {
+            nameRow->addWidget(
+                Studio::tagLabel(m_project.avatar.gender, Theme::Text2,
+                                 Theme::Surface3, 8, infoRow));
+        }
         nameRow->addWidget(Studio::tagLabel(QStringLiteral("视频驱动"),
                                              Theme::Text2, Theme::Surface3, 8,
                                              infoRow));
         nameRow->addStretch(1);
         infoTexts->addLayout(nameRow);
-        infoTexts->addWidget(Ui::label(
-            QStringLiteral("原片 %1 · %2 · %3")
-                .arg(m_project.avatar.duration,
-                     m_project.avatar.resolution,
-                     m_project.avatar.size.isEmpty()
-                         ? QStringLiteral("预置视频")
-                         : m_project.avatar.size),
-            9, QFont::Normal, Theme::Text3, infoRow));
+        m_avatarDownloadMeta = Ui::label(avatarMetaText(), 9, QFont::Normal,
+                                         Theme::Text3, infoRow);
+        infoTexts->addWidget(m_avatarDownloadMeta);
         infoLayout->addLayout(infoTexts, 1);
         auto *remove = new LinkLabel(QStringLiteral("移除"), infoRow);
         remove->setPixelSize(9);
@@ -603,7 +727,7 @@ QWidget *DigitalPage::buildAvatarCard()
         auto *presetHeadLayout = new QHBoxLayout(presetHead);
         presetHeadLayout->setContentsMargins(0, 0, 0, 6);
         presetHeadLayout->setSpacing(6);
-        presetHeadLayout->addWidget(Ui::label(QStringLiteral("预置视频形象"), 9,
+        presetHeadLayout->addWidget(Ui::label(QStringLiteral("预置数字人"), 9,
                                                QFont::Normal, Theme::Text3,
                                                presetHead));
         presetHeadLayout->addWidget(Ui::label(
@@ -618,7 +742,8 @@ QWidget *DigitalPage::buildAvatarCard()
         presetGrid->setVerticalSpacing(6);
         const QVector<DigitalAvatar> presets = presetAvatars();
         for (int index = 0; index < presets.size(); ++index) {
-            const DigitalAvatar avatar = presets.at(index);
+            DigitalAvatar avatar = presets.at(index);
+            Digital::AvatarCache::applyLocalState(&avatar);
             auto *tile = new DigitalUi::AvatarPresetTile(
                 avatar, avatar.id == m_project.avatar.id, presetGridHost);
             connect(tile, &QAbstractButton::clicked, this,
@@ -711,10 +836,10 @@ QWidget *DigitalPage::buildAvatarCard()
     presetHeadLayout->addWidget(Studio::iconLabel(Icons::Glyph::Plus, 10,
                                                    Theme::Text3, presetHead));
     presetHeadLayout->addWidget(Ui::label(
-        QStringLiteral("或选择预置视频形象"), 9, QFont::Normal, Theme::Text3,
+        QStringLiteral("或选择预置数字人"), 9, QFont::Normal, Theme::Text3,
         presetHead));
     presetHeadLayout->addWidget(Ui::label(
-        QStringLiteral("仅用于界面预览"), 8, QFont::Normal,
+        QStringLiteral("首次使用自动下载到本地"), 8, QFont::Normal,
         Theme::alpha(Theme::Text3, 0.7), presetHead));
     presetHeadLayout->addStretch(1);
     body->addWidget(presetHead);
@@ -1566,26 +1691,36 @@ void DigitalPage::refreshFooter()
         m_startButton->setText(m_project.analysis == Analysis::Generating
                                    ? QStringLiteral("文案生成中…")
                                    : QStringLiteral("一键生成"));
-        m_startButton->setToolTip(
-            canStart()
-                ? QStringLiteral("套用「%1」模板，生成「%2」配音并合成数字人成片"
-                                 "（语音、口型与云渲染按量计费）")
-                      .arg(getTemplate(m_project.templateId).name,
-                           getVoice(m_project.voiceId,
-                                    m_project.clonedVoices).name)
-                : (m_project.analysis == Analysis::Generating
-                       ? QStringLiteral("AI 正在撰写文案")
-                       : (!hasAvatar()
-                              ? QStringLiteral("请先选择或上传数字人形象")
-                              : (m_project.avatar.sample
-                                     ? QStringLiteral(
-                                           "示例形象仅用于界面预览，请上传"
-                                           "本地正脸视频")
-                                     : (m_project.scriptStale
-                                            ? QStringLiteral(
-                                                  "请重新生成 AI 文案")
-                                            : QStringLiteral(
-                                                  "请先生成 AI 口播文案"))))));
+        QString tooltip;
+        if (canStart()) {
+            tooltip =
+                QStringLiteral("套用「%1」模板，生成「%2」配音并合成数字人成片"
+                               "（语音、口型与云渲染按量计费）")
+                    .arg(getTemplate(m_project.templateId).name,
+                         getVoice(m_project.voiceId,
+                                  m_project.clonedVoices).name);
+        } else if (m_project.analysis == Analysis::Generating) {
+            tooltip = QStringLiteral("AI 正在撰写文案");
+        } else if (!hasAvatar()) {
+            tooltip = QStringLiteral("请先选择预置数字人或上传数字人形象");
+        } else if (m_project.avatar.sample) {
+            tooltip = QStringLiteral(
+                "示例形象仅用于界面预览，请选择预置数字人或上传本地正脸视频");
+        } else if (m_project.avatar.preset && !avatarReady()) {
+            tooltip = avatarDownloading()
+                ? QStringLiteral("预置数字人视频正在下载，请稍候")
+                : QStringLiteral("预置数字人视频尚未下载，请先点击「%1」")
+                      .arg(m_avatarDownloadError.isEmpty()
+                               ? QStringLiteral("下载形象")
+                               : QStringLiteral("重试下载"));
+        } else if (!avatarReady()) {
+            tooltip = QStringLiteral("人像视频文件不存在，请重新上传");
+        } else if (m_project.scriptStale) {
+            tooltip = QStringLiteral("请重新生成 AI 文案");
+        } else {
+            tooltip = QStringLiteral("请先生成 AI 口播文案");
+        }
+        m_startButton->setToolTip(tooltip);
     }
 }
 
@@ -1639,6 +1774,8 @@ bool DigitalPage::beginProject(bool sample)
         stopPipeline();
     }
     stopScriptTask();
+    stopAvatarDownload();
+    m_avatarDownloadError.clear();
     m_scriptTimer->stop();
     m_playTimer->stop();
     stopVoiceSample();
@@ -1672,19 +1809,168 @@ bool DigitalPage::beginProject(bool sample)
 
 void DigitalPage::chooseAvatar(const DigitalAvatar &avatar)
 {
+    stopAvatarDownload();
+    m_avatarDownloadError.clear();
     m_project.hasAvatar = true;
     m_project.avatar = avatar;
-    emit toastRequested(
-        QStringLiteral("已选择数字人形象「%1」，生成时按配音自动驱动口型")
-            .arg(avatar.name));
+    // 预置数字人优先复用本地缓存；首次选择时才下载。
+    Digital::AvatarCache::applyLocalState(&m_project.avatar);
+    if (m_project.avatar.preset && !avatarReady()) {
+        startAvatarDownload(m_project.avatar, false);
+        emit toastRequested(
+            QStringLiteral("已选择预置数字人「%1」，正在下载视频…")
+                .arg(avatar.name));
+    } else {
+        emit toastRequested(
+            QStringLiteral("已选择数字人形象「%1」，生成时按配音自动驱动口型")
+                .arg(avatar.name));
+    }
     rebuildStudio();
 }
 
 void DigitalPage::removeAvatar()
 {
+    stopAvatarDownload();
+    m_avatarDownloadError.clear();
     m_project.hasAvatar = false;
     m_project.avatar = DigitalAvatar();
     rebuildStudio();
+}
+
+void DigitalPage::previewAvatar()
+{
+    if (!hasAvatar()) {
+        return;
+    }
+    if (m_project.avatar.sample) {
+        emit toastRequested(
+            QStringLiteral("示例形象仅用于界面预览，请选择预置数字人或上传"
+                           "本地正脸视频"));
+        return;
+    }
+    if (avatarReady()) {
+        emit previewRequested(m_project.avatar.name,
+                              m_project.avatar.filePath, true);
+        return;
+    }
+    if (m_project.avatar.preset) {
+        if (avatarDownloading()
+            && m_avatarDownloadingId == m_project.avatar.id) {
+            m_previewAfterAvatarDownload = true;
+            emit toastRequested(
+                QStringLiteral("正在下载预置数字人视频，完成后自动播放预览"));
+            return;
+        }
+        startAvatarDownload(m_project.avatar, true);
+        emit toastRequested(QStringLiteral("正在下载预置数字人「%1」…")
+                                .arg(m_project.avatar.name));
+        rebuildStudio();
+        return;
+    }
+    emit toastRequested(QStringLiteral("人像视频文件不存在，请重新上传"));
+}
+
+void DigitalPage::startAvatarDownload(const DigitalAvatar &avatar,
+                                      bool previewAfter)
+{
+    stopAvatarDownload();
+    m_previewAfterAvatarDownload = previewAfter;
+    m_avatarDownloadingId = avatar.id;
+    m_avatarDownloadProgress = -1;
+    m_avatarDownloadError.clear();
+
+    auto *task = new Digital::AvatarDownloadTask(avatar.id);
+    auto *thread = new QThread;
+    task->moveToThread(thread);
+    connect(thread, &QThread::started, task,
+            &Digital::AvatarDownloadTask::run);
+    connect(task, &Digital::AvatarDownloadTask::progress, this,
+            &DigitalPage::onAvatarDownloadProgress);
+    connect(task, &Digital::AvatarDownloadTask::finished, this,
+            &DigitalPage::onAvatarDownloadFinished);
+    connect(thread, &QThread::finished, task, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    m_avatarTask = task;
+    m_avatarThread = thread;
+    thread->start();
+}
+
+void DigitalPage::stopAvatarDownload()
+{
+    if (m_avatarTask) {
+        disconnect(m_avatarTask, nullptr, this, nullptr);
+        m_avatarTask->cancel();
+        m_avatarTask = nullptr;
+    }
+    if (m_avatarThread) {
+        // 取消后下载会在 120ms 内中断，线程随后自行退出并删除。
+        m_avatarThread->quit();
+        m_avatarThread = nullptr;
+    }
+    m_avatarDownloadingId.clear();
+    m_avatarDownloadProgress = -1;
+    m_previewAfterAvatarDownload = false;
+}
+
+void DigitalPage::onAvatarDownloadProgress(qint64 received, qint64 total)
+{
+    if (!m_avatarTask || (sender() && sender() != m_avatarTask)
+        || m_avatarDownloadingId.isEmpty() || total <= 0) {
+        return;
+    }
+    const int percent = int(qBound<qint64>(
+        qint64(0), received * 100 / total, qint64(100)));
+    if (percent == m_avatarDownloadProgress) {
+        return;
+    }
+    m_avatarDownloadProgress = percent;
+    if (m_avatarDownloadMeta) {
+        m_avatarDownloadMeta->setText(
+            QStringLiteral("正在下载预置数字人视频 %1%").arg(percent));
+    }
+    refreshFooter();
+}
+
+void DigitalPage::onAvatarDownloadFinished(bool success,
+                                           const QString &avatarId,
+                                           const QString &error)
+{
+    if (!m_avatarTask || (sender() && sender() != m_avatarTask)
+        || avatarId != m_avatarDownloadingId) {
+        return;
+    }
+    const bool previewAfter = m_previewAfterAvatarDownload;
+    m_avatarTask = nullptr;
+    if (m_avatarThread) {
+        m_avatarThread->quit();
+        m_avatarThread = nullptr;
+    }
+    m_avatarDownloadingId.clear();
+    m_avatarDownloadProgress = -1;
+    m_previewAfterAvatarDownload = false;
+
+    if (!success) {
+        m_avatarDownloadError = error;
+        if (m_project.avatar.id == avatarId) {
+            emit toastRequested(
+                QStringLiteral("预置数字人视频下载失败：%1").arg(error));
+            rebuildStudio();
+        }
+        return;
+    }
+    m_avatarDownloadError.clear();
+    if (m_project.avatar.id != avatarId) {
+        return;
+    }
+    Digital::AvatarCache::applyLocalState(&m_project.avatar);
+    emit toastRequested(
+        QStringLiteral("预置数字人「%1」已下载到本地，可直接预览")
+            .arg(m_project.avatar.name));
+    rebuildStudio();
+    if (previewAfter && avatarReady()) {
+        emit previewRequested(m_project.avatar.name,
+                              m_project.avatar.filePath, true);
+    }
 }
 
 void DigitalPage::uploadAvatar()

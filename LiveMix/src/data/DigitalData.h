@@ -1,9 +1,9 @@
 #pragma once
 
-// 数字人口播的数据模型与界面示例数据。
+// 数字人口播的数据模型与界面数据。
 // 真实生成流程由 Digital::PipelineService 在独立线程完成：AI 写稿、语音合成、
-// 视频对口型和 capcut-mate 包装渲染；这里保留界面需要的模型、历史记录与
-// 离线示例文案（仅在未接入 AI 服务时兜底展示）。
+// 视频对口型和 capcut-mate 包装渲染；预置数字人配置内置在 presetAvatars()，
+// 其视频由 Digital::AvatarCache 在首次使用时下载并缓存到本地。
 
 #include "StudioData.h"
 
@@ -19,6 +19,7 @@ namespace DigitalData {
 
 QString formatElapsed(qint64 milliseconds);
 QString formatEta(int seconds);
+QString formatMediaSize(qint64 bytes);
 QString shortCaption(const QString &text, int maxLength = 20);
 
 /* ------------------------------------------------------------------ */
@@ -30,14 +31,17 @@ enum class AvatarLook { Luna, Kai, Mei };
 struct DigitalAvatar {
     QString id;
     QString name;
+    QString gender;
     bool preset = false;
     AvatarLook look = AvatarLook::Luna;
     QString resolution;
     QString size;
     QString duration;
     bool sample = false;
-    // 用户上传的正脸视频路径；示例形象为空。
+    // 用户上传的正脸视频路径，或预置数字人首次使用后下载到本地的缓存路径。
     QString filePath;
+    // 预置数字人本地缓存的首帧缩略图；未下载或截帧失败时为空。
+    QString thumbnailPath;
 };
 
 const QVector<DigitalAvatar> &presetAvatars();
