@@ -110,7 +110,6 @@ private:
     void chooseAvatar(const DigitalData::DigitalAvatar &avatar);
     void removeAvatar();
     void uploadAvatar();
-    void useDemoAvatar();
     void chooseVoice(const QString &voiceId);
     void addClonedVoice(const DigitalData::DigitalVoice &voice);
     void chooseTemplate(const QString &templateId);
@@ -205,7 +204,6 @@ private:
     QLabel *m_scriptSave = nullptr;
     ElidedLabel *m_footerSummary = nullptr;
     QLabel *m_footerHint = nullptr;
-    Button *m_sampleButton = nullptr;
     Button *m_startButton = nullptr;
     Button *m_voiceSampleButton = nullptr;
     // 我的克隆音色卡上的播放/暂停按钮，试听状态变化时同步图标。
