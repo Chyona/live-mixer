@@ -195,8 +195,7 @@ QString DigitalPage::footerSummary() const
 QString DigitalPage::footerHint() const
 {
     if (!hasAvatar()) {
-        return QStringLiteral("上传 5–15 秒正脸视频即可生成数字人 · "
-                              "可先使用示例形象了解流程");
+        return QStringLiteral("上传 5–15 秒正脸视频即可生成数字人");
     }
     if (m_project.avatar.sample) {
         return QStringLiteral("示例形象仅用于界面预览；真实生成请上传本地正脸视频");
@@ -254,7 +253,6 @@ void DigitalPage::rebuildStudio()
     m_scriptSave = nullptr;
     m_footerSummary = nullptr;
     m_footerHint = nullptr;
-    m_sampleButton = nullptr;
     m_startButton = nullptr;
     m_voiceSampleButton = nullptr;
     m_clonePlayButtons.clear();
@@ -665,13 +663,6 @@ QWidget *DigitalPage::buildAvatarCard()
     connect(uploadButton, &QAbstractButton::clicked, this,
             &DigitalPage::uploadAvatar);
     dropButtonLayout->addWidget(uploadButton);
-    auto *sampleButton = new Button(QStringLiteral("使用示例形象"),
-                                    Button::Default, dropButtons);
-    sampleButton->setCompact(true);
-    sampleButton->setLeadingGlyph(Icons::Glyph::Play);
-    connect(sampleButton, &QAbstractButton::clicked, this,
-            &DigitalPage::useDemoAvatar);
-    dropButtonLayout->addWidget(sampleButton);
     dropButtonLayout->addStretch(1);
     dropLayout->addWidget(dropButtons);
     dropLayout->addSpacing(10);
@@ -1434,14 +1425,6 @@ QWidget *DigitalPage::buildStudioFooter()
     texts->addWidget(m_footerHint);
     layout->addLayout(texts, 1);
 
-    if (!hasAvatar()) {
-        m_sampleButton = new Button(QStringLiteral("使用示例"), Button::Default,
-                                    footer);
-        m_sampleButton->setLeadingGlyph(Icons::Glyph::Sparkle);
-        connect(m_sampleButton, &QAbstractButton::clicked, this,
-                [this] { startSampleProject(); });
-        layout->addWidget(m_sampleButton);
-    }
     m_startButton = new Button(QStringLiteral("一键生成"), Button::Primary,
                                footer);
     m_startButton->setLeadingGlyph(Icons::Glyph::Sparkle);
@@ -1604,9 +1587,6 @@ void DigitalPage::refreshFooter()
                                             : QStringLiteral(
                                                   "请先生成 AI 口播文案"))))));
     }
-    if (m_sampleButton) {
-        m_sampleButton->setVisible(!hasAvatar());
-    }
 }
 
 void DigitalPage::refreshVoiceSampleButton()
@@ -1721,11 +1701,6 @@ void DigitalPage::uploadAvatar()
     }
     const QFileInfo info(path);
     chooseAvatar(avatarFromFile(path, info.size(), 0));
-}
-
-void DigitalPage::useDemoAvatar()
-{
-    chooseAvatar(demoAvatar());
 }
 
 void DigitalPage::chooseVoice(const QString &voiceId)
