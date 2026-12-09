@@ -3,6 +3,8 @@
 #include "DigitalPageHelpers.h"
 
 #include "../core/AppConfig.h"
+#include "../digital/DigitalAvatarCache.h"
+#include "../digital/DigitalAvatarDownloadTask.h"
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
 #include "../ui/Icons.h"
@@ -28,6 +30,7 @@
 #include <QScrollBar>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -81,6 +84,7 @@ DigitalPage::~DigitalPage()
 {
     stopPipeline();
     stopScriptTask();
+    stopAvatarDownload();
     if (m_scriptTimer) {
         m_scriptTimer->stop();
     }

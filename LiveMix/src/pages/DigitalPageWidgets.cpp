@@ -139,7 +139,11 @@ AvatarPresetTile::AvatarPresetTile(const DigitalData::DigitalAvatar &avatar,
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     setAttribute(Qt::WA_Hover, true);
     setText(avatar.name);
-    setToolTip(QStringLiteral("使用预置形象「%1」").arg(avatar.name));
+    setToolTip(QStringLiteral("使用预置数字人「%1」%2")
+                   .arg(avatar.name,
+                        avatar.gender.isEmpty()
+                            ? QString()
+                            : QStringLiteral("（%1）").arg(avatar.gender)));
 }
 
 void AvatarPresetTile::setSelected(bool selected)
@@ -167,32 +171,44 @@ void AvatarPresetTile::paintEvent(QPaintEvent *)
 
     painter.fillRect(rect, m_selected ? Theme::alpha(Theme::Primary, 0.12)
                                       : Theme::alpha(Theme::Surface2, 0.45));
-    Studio::paintDigitalAvatar(painter, rect.adjusted(1, 1, -1, -1),
-                               m_avatar.look);
+    const QRectF imageRect = rect.adjusted(1, 1, -1, -1);
+    QImage thumbnail;
+    if (!m_avatar.thumbnailPath.isEmpty()) {
+        thumbnail = QImage(m_avatar.thumbnailPath);
+    }
+    if (!thumbnail.isNull()) {
+        painter.save();
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        Studio::paintImageCover(painter, imageRect, thumbnail);
+        painter.restore();
+    } else {
+        Studio::paintDigitalAvatar(painter, imageRect, m_avatar.look);
+    }
 
     QLinearGradient shade(rect.topLeft(), rect.bottomLeft());
     shade.setColorAt(0.45, QColor(4, 5, 9, 0));
     shade.setColorAt(1.0, QColor(4, 5, 9, 179));
     painter.fillRect(rect, shade);
 
-    // 时长角标。
-    const QFont smallFont = Theme::font(7);
-    const QFontMetrics smallMetrics(smallFont);
-    const QRectF durationBadge(rect.left() + 4, rect.top() + 4,
-                               smallMetrics.horizontalAdvance(m_avatar.duration)
-                                   + 18,
-                               13);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(0, 0, 0, 140));
-    painter.drawRoundedRect(durationBadge, 3, 3);
-    Icons::paint(&painter,
-                 QRectF(durationBadge.left() + 4,
-                        durationBadge.center().y() - 4, 8, 8),
-                 Icons::Glyph::Film, QColor(255, 255, 255, 217), 1.8);
-    painter.setFont(smallFont);
-    painter.setPen(QColor(255, 255, 255, 217));
-    painter.drawText(durationBadge.adjusted(14, 0, -2, 0),
-                     Qt::AlignLeft | Qt::AlignVCenter, m_avatar.duration);
+    // 时长角标：已知时长时显示（预置数字人下载后才有）。
+    if (!m_avatar.duration.isEmpty()) {
+        const QFont smallFont = Theme::font(7);
+        const QFontMetrics smallMetrics(smallFont);
+        const QRectF durationBadge(
+            rect.left() + 4, rect.top() + 4,
+            smallMetrics.horizontalAdvance(m_avatar.duration) + 18, 13);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0, 0, 0, 140));
+        painter.drawRoundedRect(durationBadge, 3, 3);
+        Icons::paint(&painter,
+                     QRectF(durationBadge.left() + 4,
+                            durationBadge.center().y() - 4, 8, 8),
+                     Icons::Glyph::Film, QColor(255, 255, 255, 217), 1.8);
+        painter.setFont(smallFont);
+        painter.setPen(QColor(255, 255, 255, 217));
+        painter.drawText(durationBadge.adjusted(14, 0, -2, 0),
+                         Qt::AlignLeft | Qt::AlignVCenter, m_avatar.duration);
+    }
 
     if (m_selected) {
         const QRectF check(rect.right() - 18, rect.top() + 4, 14, 14);
@@ -209,7 +225,7 @@ void AvatarPresetTile::paintEvent(QPaintEvent *)
     const QString tag = QStringLiteral("预置");
     const QFont tagFont = Theme::font(7, QFont::Medium);
     const QFontMetrics tagMetrics(tagFont);
-    const qreal tagWidth = m_avatar.sample
+    const qreal tagWidth = m_avatar.preset
         ? tagMetrics.horizontalAdvance(tag) + 6
         : 0;
     const qreal nameWidth =
@@ -221,7 +237,7 @@ void AvatarPresetTile::paintEvent(QPaintEvent *)
         Qt::AlignLeft | Qt::AlignVCenter,
         nameMetrics.elidedText(m_avatar.name, Qt::ElideRight,
                                static_cast<int>(nameWidth)));
-    if (m_avatar.sample) {
+    if (m_avatar.preset) {
         const QRectF tagRect(rect.left() + 6 + nameWidth + 2,
                              rect.bottom() - 15, tagWidth, 11);
         painter.setPen(Qt::NoPen);

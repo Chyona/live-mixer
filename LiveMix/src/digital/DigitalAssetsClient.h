@@ -25,6 +25,10 @@ public:
     // 随机取一首背景音乐（GET /openapi/assets/v1/bgm/random?limit=1）。
     bool randomBgm(BgmTrack *track, QString *error);
 
+    // 按全局资源 ID 取带签名的下载地址
+    // （GET /openapi/assets/v1/resources/:resource_id）。
+    bool resourceUrl(const QString &resourceId, QString *url, QString *error);
+
 private:
     HttpClient *m_http = nullptr;
 };

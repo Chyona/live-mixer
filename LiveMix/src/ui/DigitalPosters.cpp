@@ -833,6 +833,21 @@ void paintDigitalStudioScene(QPainter &painter, const QRectF &rect,
     painter.restore();
 }
 
+void paintImageCover(QPainter &painter, const QRectF &rect,
+                     const QImage &image)
+{
+    if (image.isNull() || rect.width() < 1 || rect.height() < 1) {
+        return;
+    }
+    const qreal scale = qMax(rect.width() / image.width(),
+                             rect.height() / image.height());
+    const QSizeF scaled(image.width() * scale, image.height() * scale);
+    const QRectF target(
+        rect.center() - QPointF(scaled.width() / 2.0, scaled.height() / 2.0),
+        scaled);
+    painter.drawImage(target, image);
+}
+
 void paintDigitalPoster(QPainter &painter, const QRectF &rect,
                         const DigitalPosterSpec &spec)
 {
@@ -1278,10 +1293,30 @@ void DigitalStudioSceneView::setLook(DigitalData::AvatarLook look)
     update();
 }
 
+void DigitalStudioSceneView::setFrameImage(const QImage &image)
+{
+    m_frameImage = image;
+    update();
+}
+
 void DigitalStudioSceneView::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
-    paintDigitalStudioScene(painter, QRectF(rect()), m_look);
+    const QRectF area = QRectF(rect());
+    if (m_frameImage.isNull()) {
+        paintDigitalStudioScene(painter, area, m_look);
+        return;
+    }
+    painter.save();
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.setClipRect(area);
+    paintImageCover(painter, area, m_frameImage);
+    QLinearGradient vignette(area.topLeft(), area.bottomLeft());
+    vignette.setColorAt(0.0, QColor(4, 5, 9, 40));
+    vignette.setColorAt(0.55, QColor(4, 5, 9, 0));
+    vignette.setColorAt(1.0, QColor(4, 5, 9, 130));
+    painter.fillRect(area, vignette);
+    painter.restore();
 }
 
 } // namespace Studio

@@ -5,6 +5,7 @@
 
 #include "DigitalApiClient.h"
 #include "DigitalAssetsClient.h"
+#include "DigitalAvatarCache.h"
 #include "DigitalCapCutClient.h"
 #include "DigitalMediaUtils.h"
 #include "../api/HttpClient.h"
@@ -247,7 +248,11 @@ void PipelineService::run()
     AssetsClient assets(&http);
 
     QString error;
-    if (!prepareAvatar(&capcut, &error)) {
+    if (!prepareAvatar(&capcut, &http, &error)) {
+        if (isCancelled()) {
+            emit finished(false, QStringLiteral("已取消生成"), DigitalResult());
+            return;
+        }
         addLog(Stage::Parse, error, StudioData::Tone::Muted);
         emit finished(false, error, DigitalResult());
         return;
@@ -415,7 +420,8 @@ void PipelineService::emitRun()
     emit runUpdated(m_run);
 }
 
-bool PipelineService::prepareAvatar(CapCutClient *capcut, QString *error)
+bool PipelineService::prepareAvatar(CapCutClient *capcut, HttpClient *http,
+                                    QString *error)
 {
     setStage(Stage::Parse, StudioData::StageStatus::Running, 2.0,
              QStringLiteral("正在校验数字人形象与口播文案"));
@@ -426,18 +432,68 @@ bool PipelineService::prepareAvatar(CapCutClient *capcut, QString *error)
         }
         return false;
     }
-    if (project.avatar.sample
-        || project.avatar.filePath.trimmed().isEmpty()) {
+    if (project.avatar.sample) {
         if (error) {
             *error = QStringLiteral(
-                "示例形象仅用于界面预览，请上传一段本地正脸视频后再生成。");
+                "示例形象仅用于界面预览，请选择预置数字人或上传本地正脸视频"
+                "后再生成。");
         }
         return false;
     }
-    if (!QFileInfo::exists(project.avatar.filePath)) {
+
+    // 预置数字人首次使用时解析素材地址并下载到本地，后续直接复用缓存。
+    QString sourcePath = project.avatar.filePath.trimmed();
+    if (project.avatar.preset) {
+        DigitalData::DigitalAvatar cached = project.avatar;
+        AvatarCache::applyLocalState(&cached);
+        if (!cached.filePath.isEmpty()) {
+            sourcePath = cached.filePath;
+            m_request.project.avatar = cached;
+        } else {
+            setStage(Stage::Parse, StudioData::StageStatus::Running, 3.0,
+                     QStringLiteral("正在下载预置数字人视频"));
+            int lastPercent = -1;
+            const auto onProgress = [this,
+                                     &lastPercent](qint64 received,
+                                                   qint64 total) {
+                if (total <= 0) {
+                    return;
+                }
+                const int percent = int(qBound<qint64>(
+                    qint64(0), received * 100 / total, qint64(100)));
+                if (percent == lastPercent) {
+                    return;
+                }
+                lastPercent = percent;
+                setStage(Stage::Parse, StudioData::StageStatus::Running,
+                         3.0 + 22.0 * percent / 100.0,
+                         QStringLiteral("正在下载预置数字人视频 %1%")
+                             .arg(percent));
+            };
+            QString downloadPath;
+            QString downloadError;
+            if (!AvatarCache::ensureVideo(
+                    http, project.avatar, &downloadPath, &downloadError,
+                    onProgress, [this] { return isCancelled(); })) {
+                if (error) {
+                    *error = downloadError;
+                }
+                return false;
+            }
+            sourcePath = downloadPath;
+            DigitalData::DigitalAvatar downloaded = project.avatar;
+            AvatarCache::applyLocalState(&downloaded);
+            m_request.project.avatar = downloaded;
+            addLog(Stage::Parse,
+                   QStringLiteral("预置数字人视频已缓存到本地，后续无需重复下载"),
+                   StudioData::Tone::Ok);
+        }
+    }
+    if (sourcePath.isEmpty() || !QFileInfo::exists(sourcePath)) {
         if (error) {
-            *error = QStringLiteral("人像视频文件不存在：%1")
-                         .arg(project.avatar.filePath);
+            *error = project.avatar.preset
+                ? QStringLiteral("预置数字人视频尚未下载完成，请稍后重试。")
+                : QStringLiteral("人像视频文件不存在，请重新上传。");
         }
         return false;
     }
@@ -451,8 +507,7 @@ bool PipelineService::prepareAvatar(CapCutClient *capcut, QString *error)
     }
 
     qint64 sourceDurationMs = 0;
-    if (!FfmpegUtils::mediaDurationMs(project.avatar.filePath,
-                                      &sourceDurationMs)
+    if (!FfmpegUtils::mediaDurationMs(sourcePath, &sourceDurationMs)
         || sourceDurationMs <= 0) {
         if (error) {
             *error = QStringLiteral("无法读取人像视频时长，请换一个 MP4 / MOV 文件。");
@@ -480,7 +535,7 @@ bool PipelineService::prepareAvatar(CapCutClient *capcut, QString *error)
              QStringLiteral("正在统一画幅与帧率"));
     QString mediaError;
     if (!MediaUtils::normalizeAvatarVideo(
-            project.avatar.filePath, normalized, canvas.first, canvas.second,
+            sourcePath, normalized, canvas.first, canvas.second,
             kAvatarMaxSeconds, &mediaError)) {
         if (error) {
             *error = QStringLiteral("人像视频预处理失败：%1").arg(mediaError);

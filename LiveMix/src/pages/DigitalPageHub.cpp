@@ -273,7 +273,7 @@ void DigitalPage::rebuildHub()
     statsLayout->addStretch(1);
     statsLayout->addWidget(new StatusDot(6, Theme::Success, stats));
     statsLayout->addWidget(Ui::label(
-        QStringLiteral("形象库已就绪 · %1 个预置示例 · %2 套模板")
+        QStringLiteral("形象库已就绪 · %1 个预置数字人 · %2 套模板")
             .arg(presetAvatars().size())
             .arg(templates().size()),
         10, QFont::Normal, Theme::Text3, stats));

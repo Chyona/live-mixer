@@ -2,6 +2,7 @@
 
 #include "DigitalPageHelpers.h"
 
+#include "../digital/DigitalAvatarCache.h"
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
 #include "../ui/Icons.h"
@@ -876,6 +877,7 @@ void DigitalPage::restartFromResult()
     DigitalAvatar avatar;
     if (m_result.avatarPreset) {
         avatar = getAvatar(m_result.avatarId);
+        Digital::AvatarCache::applyLocalState(&avatar);
     } else {
         avatar.id = m_result.avatarId;
         avatar.name = m_result.avatarName;

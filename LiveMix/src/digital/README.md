@@ -4,13 +4,25 @@
 智能混剪（`src/mixcut/`）完全解耦：只复用 `HttpClient`、`FfmpegUtils`、
 `MediaUtils` 等通用底层能力，不修改也不调用它们的业务代码。
 
-输入：上传的正脸视频 + AI 口播稿 + 所选音色 + 包装模板。
+输入：预置数字人或上传的正脸视频 + AI 口播稿 + 所选音色 + 包装模板。
 输出：口型同步的 MP4 成片 + 可继续编辑的剪映草稿。
+
+## 预置数字人
+
+- 预置配置内置在 `DigitalData.cpp`：`resource_id`、名称与性别写死，不读取
+  外部配置；示例项目使用的「示例形象」仍只用于界面演示。
+- 首次选择或生成时，`AvatarCache::ensureVideo` 通过素材服务 OpenAPI
+  `GET /openapi/assets/v1/resources/{resource_id}`（AK/SK 签名）换取视频
+  地址，下载到 `AppDataLocation/digital/avatars/<id>.mp4`，并写入同名的
+  `.json` 元数据、截取首帧作为缩略图；之后直接复用本地文件，不重复下载。
+- 形象卡上的「预览形象」在主窗口内用 `VideoPreviewCard` 播放本地缓存视频；
+  未下载时按钮先触发下载，完成后自动预览。
 
 ## 四步流水线
 
 1. **解析文案**（`PipelineService::prepareAvatar`）
-   - 校验形象文件与文案；预置示例形象不可用于真实生成；
+   - 校验形象文件与文案；示例形象不可用于真实生成；
+   - 预置数字人若还没有本地缓存，先按 resource_id 下载并复用；
    - 用 ffmpeg 统一为目标画幅（1080×1920 / 1920×1080）、30fps、H.264，
      最长取前 60 秒，满足数字人接口对时长、边长、帧率与体积的要求；
    - 通过剪映小助手 `upload_file` 上传人像视频，拿到公网 URL。
@@ -44,7 +56,9 @@
 | --- | --- |
 | `DigitalApiClient.*` | 网关：AI 写稿、TTS、声音复刻、视频对口型、字幕对齐 |
 | `DigitalCapCutClient.*` | capcut-mate：视频轨、富文本字幕、云渲染、草稿下载 |
-| `DigitalAssetsClient.*` | 独立签名的 BGM 素材服务 |
+| `DigitalAssetsClient.*` | 独立签名的素材服务（BGM、按 resource_id 取资源地址） |
+| `DigitalAvatarCache.*` | 预置数字人本地缓存、元数据与首帧缩略图 |
+| `DigitalAvatarDownloadTask.*` | 预置数字人后台下载工作线程 |
 | `DigitalMediaUtils.*` | 人像视频标准化、人声样本转码、配音拼接 |
 | `DigitalScriptTask.*` | AI 写稿工作线程 |
 | `DigitalVoiceCloneTask.*` | 声音复刻工作线程（上传样本 + 轮询状态） |

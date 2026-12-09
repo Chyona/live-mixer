@@ -104,6 +104,62 @@ AssetsClient::AssetsClient(HttpClient *http)
 {
 }
 
+bool AssetsClient::resourceUrl(const QString &resourceId, QString *url,
+                               QString *error)
+{
+    if (!m_http) {
+        if (error) {
+            *error = QStringLiteral("HTTP 客户端不可用。");
+        }
+        return false;
+    }
+    const QString id = resourceId.trimmed();
+    if (id.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("素材资源 ID 为空。");
+        }
+        return false;
+    }
+    const QUrl requestUrl = serviceUrl(QStringLiteral("resources/") + id);
+    const HttpResponse response =
+        m_http->getWithHeaders(requestUrl, signedHeaders(requestUrl), 15000);
+    if (!response.networkOk) {
+        if (error) {
+            *error = response.error.isEmpty() ? QStringLiteral("网络请求失败。")
+                                              : response.error;
+        }
+        return false;
+    }
+    if (response.httpStatus != 200 || response.json.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("素材服务返回 HTTP %1。")
+                         .arg(response.httpStatus);
+        }
+        return false;
+    }
+    if (response.json.value(QStringLiteral("code")).toInt(-1) != 0) {
+        if (error) {
+            *error = response.json.value(QStringLiteral("message")).toString();
+        }
+        return false;
+    }
+    const QString fileUrl = response.json.value(QStringLiteral("data"))
+                                .toObject()
+                                .value(QStringLiteral("file_url"))
+                                .toString()
+                                .trimmed();
+    if (fileUrl.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("素材服务返回的资源缺少文件地址。");
+        }
+        return false;
+    }
+    if (url) {
+        *url = fileUrl;
+    }
+    return true;
+}
+
 bool AssetsClient::randomBgm(BgmTrack *track, QString *error)
 {
     if (!m_http) {

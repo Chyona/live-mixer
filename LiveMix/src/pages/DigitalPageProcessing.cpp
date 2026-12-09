@@ -95,14 +95,25 @@ void DigitalPage::startGeneration()
         emit navigateRequested(QStringLiteral("settings"));
         return;
     }
-    if (!m_project.hasAvatar || m_project.avatar.sample
-        || m_project.avatar.filePath.trimmed().isEmpty()) {
-        emit toastRequested(QStringLiteral(
-            "示例形象仅用于界面预览，请先上传一段本地正脸视频"));
+    if (!m_project.hasAvatar) {
+        emit toastRequested(QStringLiteral("请先选择预置数字人或上传数字人形象"));
         return;
     }
-    if (!QFileInfo::exists(m_project.avatar.filePath)) {
-        emit toastRequested(QStringLiteral("人像视频文件不存在，请重新上传"));
+    if (m_project.avatar.sample) {
+        emit toastRequested(QStringLiteral(
+            "示例形象仅用于界面预览，请选择预置数字人或上传本地正脸视频"));
+        return;
+    }
+    if (!avatarReady()) {
+        if (m_project.avatar.preset) {
+            emit toastRequested(
+                avatarDownloading()
+                    ? QStringLiteral("预置数字人视频正在下载，请稍候")
+                    : QStringLiteral("预置数字人视频尚未下载完成，请重试下载"));
+        } else {
+            emit toastRequested(
+                QStringLiteral("人像视频文件不存在，请重新上传"));
+        }
         return;
     }
     const StudioData::MixcutScriptStats scriptStats =

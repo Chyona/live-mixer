@@ -167,6 +167,11 @@ QString formatEta(int seconds)
     return StudioData::formatEta(seconds);
 }
 
+QString formatMediaSize(qint64 bytes)
+{
+    return formatUploadSize(bytes);
+}
+
 QString shortCaption(const QString &text, int maxLength)
 {
     return StudioData::shortOralCaption(text, maxLength);
@@ -178,23 +183,24 @@ QString shortCaption(const QString &text, int maxLength)
 
 const QVector<DigitalAvatar> &presetAvatars()
 {
+    // 预置数字人配置内置在客户端：id 是素材服务的全局 resource_id，
+    // 名称与性别用于界面展示；视频地址在首次使用时通过 AK/SK 解析并下载。
     static const QVector<DigitalAvatar> avatars = [] {
         QVector<DigitalAvatar> list;
-        auto add = [](const char *id, const char *name, AvatarLook look,
-                      const char *duration) {
+        auto add = [](const char *id, const char *name, const char *gender,
+                      AvatarLook look) {
             DigitalAvatar avatar;
             avatar.id = QString::fromLatin1(id);
             avatar.name = QString::fromUtf8(name);
+            avatar.gender = QString::fromUtf8(gender);
             avatar.preset = true;
             avatar.look = look;
-            avatar.resolution = QStringLiteral("1080×1920");
-            avatar.duration = QString::fromLatin1(duration);
-            avatar.sample = true;
+            avatar.sample = false;
             return avatar;
         };
-        list.append(add("avatar-luna", "Luna", AvatarLook::Luna, "00:12"));
-        list.append(add("avatar-kai", "Kai", AvatarLook::Kai, "00:15"));
-        list.append(add("avatar-mei", "小美", AvatarLook::Mei, "00:10"));
+        list.append(add("2130573229411012608", "林语棠", "女", AvatarLook::Luna));
+        list.append(add("2130571469661409280", "苏婉清", "女", AvatarLook::Mei));
+        list.append(add("2130566198578909184", "周秉钧", "男", AvatarLook::Kai));
         return list;
     }();
     return avatars;
@@ -202,7 +208,10 @@ const QVector<DigitalAvatar> &presetAvatars()
 
 DigitalAvatar demoAvatar()
 {
-    return presetAvatars().first();
+    // 示例项目只用于界面演示：真实预置数字人不能被当作示例形象使用。
+    DigitalAvatar avatar = presetAvatars().first();
+    avatar.sample = true;
+    return avatar;
 }
 
 DigitalAvatar getAvatar(const QString &id)
