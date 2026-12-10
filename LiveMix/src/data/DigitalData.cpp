@@ -188,19 +188,23 @@ const QVector<DigitalAvatar> &presetAvatars()
     static const QVector<DigitalAvatar> avatars = [] {
         QVector<DigitalAvatar> list;
         auto add = [](const char *id, const char *name, const char *gender,
-                      AvatarLook look) {
+                      const char *accent, AvatarLook look) {
             DigitalAvatar avatar;
             avatar.id = QString::fromLatin1(id);
             avatar.name = QString::fromUtf8(name);
             avatar.gender = QString::fromUtf8(gender);
             avatar.preset = true;
             avatar.look = look;
+            avatar.accent = QColor(QString::fromLatin1(accent));
             avatar.sample = false;
             return avatar;
         };
-        list.append(add("2130573229411012608", "林语棠", "女", AvatarLook::Luna));
-        list.append(add("2130571469661409280", "苏婉清", "女", AvatarLook::Mei));
-        list.append(add("2130566198578909184", "周秉钧", "男", AvatarLook::Kai));
+        list.append(add("2130573229411012608", "林语棠", "女", "#FFB27A",
+                        AvatarLook::Luna));
+        list.append(add("2130571469661409280", "苏婉清", "女", "#F0A6CA",
+                        AvatarLook::Mei));
+        list.append(add("2130566198578909184", "周秉钧", "男", "#7FB3E8",
+                        AvatarLook::Kai));
         return list;
     }();
     return avatars;
@@ -235,6 +239,11 @@ bool isDigitalVideoFile(const QString &filePath)
 
 DigitalAvatar avatarFromFile(const QString &filePath, qint64 sizeBytes, int index)
 {
+    static const QStringList accents = {
+        QStringLiteral("#FFB27A"), QStringLiteral("#7FB3E8"),
+        QStringLiteral("#F0A6CA"), QStringLiteral("#E8C98A"),
+        QStringLiteral("#6FD3C7"), QStringLiteral("#C4B5FD"),
+        QStringLiteral("#9DB2FF"), QStringLiteral("#FFD37A")};
     const QFileInfo info(filePath);
     DigitalAvatar avatar;
     avatar.id = QStringLiteral("avatar-%1-%2")
@@ -246,6 +255,7 @@ DigitalAvatar avatarFromFile(const QString &filePath, qint64 sizeBytes, int inde
     }
     avatar.preset = false;
     avatar.look = avatarLooks().at(qAbs(index) % avatarLooks().size());
+    avatar.accent = QColor(accents.at(qAbs(index) % accents.size()));
     avatar.resolution = QStringLiteral("1920×1080");
     avatar.size = formatUploadSize(sizeBytes);
     avatar.duration = QStringLiteral("00:15");
@@ -596,6 +606,56 @@ QString digitalFileSize(int seconds, const QString &ratio)
 }
 
 /* ------------------------------------------------------------------ */
+/* 配音语速                                                             */
+/* ------------------------------------------------------------------ */
+
+double clampVoiceSpeed(double speed)
+{
+    if (!std::isfinite(speed)) {
+        return kVoiceSpeedDefaultTenths / 10.0;
+    }
+    const int tenths = qBound(kVoiceSpeedMinTenths, qRound(speed * 10.0),
+                              kVoiceSpeedMaxTenths);
+    return tenths / 10.0;
+}
+
+QString voiceSpeedLabel(double speed)
+{
+    return QStringLiteral("%1×").arg(clampVoiceSpeed(speed), 0, 'f', 1);
+}
+
+QString voiceSpeedHint(double speed)
+{
+    const double rate = clampVoiceSpeed(speed);
+    if (rate <= 0.8) {
+        return QStringLiteral("语气更舒缓，适合讲解");
+    }
+    if (rate >= 1.4) {
+        return QStringLiteral("节奏更快，适合快节奏口播");
+    }
+    if (rate < 1.0) {
+        return QStringLiteral("稍慢，吐字更清楚");
+    }
+    if (rate > 1.0) {
+        return QStringLiteral("稍快，节奏更紧凑");
+    }
+    return QStringLiteral("默认语速，自然清晰");
+}
+
+StudioData::MixcutScriptStats scriptStats(const QString &script, double speed)
+{
+    StudioData::MixcutScriptStats stats =
+        StudioData::mixcutScriptStats(script);
+    const double rate = clampVoiceSpeed(speed);
+    if (qFuzzyCompare(rate, 1.0)) {
+        return stats;
+    }
+    stats.seconds = qMax(1, qRound(stats.seconds / rate));
+    stats.durationLabel = StudioData::formatElapsed(stats.seconds * 1000);
+    return stats;
+}
+
+/* ------------------------------------------------------------------ */
 /* 生成过程                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -604,8 +664,7 @@ DigitalRun initialRun(const DigitalProject &project, int runId)
     DigitalRun run;
     run.runId = runId;
     run.stage = Stage::Parse;
-    run.durationLabel =
-        StudioData::mixcutScriptStats(project.script).durationLabel;
+    run.durationLabel = scriptStats(project.script, project.voiceSpeed).durationLabel;
 
     const QVector<QPair<Stage, QString>> stages = {
         {Stage::Parse, QStringLiteral("解析文案")},
@@ -636,7 +695,7 @@ DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt)
         script = generateScript(project.prompt, 0);
     }
     const StudioData::MixcutScriptStats stats =
-        StudioData::mixcutScriptStats(script);
+        scriptStats(script, project.voiceSpeed);
     const DigitalTemplate tmpl = getTemplate(project.templateId);
     const ResultCopy derived = resultCopy(script, tmpl);
     const QString title = project.scriptTitle.trimmed().isEmpty()
@@ -671,6 +730,7 @@ DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt)
     result.avatarName = avatar.name;
     result.avatarLook = avatar.look;
     result.avatarPreset = avatar.preset;
+    result.avatarAccent = avatar.accent;
     result.avatarResolution = avatar.resolution;
     result.avatarDuration = avatar.duration;
     result.avatarSize = avatar.size;
@@ -679,6 +739,7 @@ DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt)
     result.voiceName = voice.name;
     result.voiceLabel = voice.label;
     result.voiceCloned = voice.cloned;
+    result.voiceSpeed = clampVoiceSpeed(project.voiceSpeed);
     result.templateId = tmpl.id;
     result.ratio = project.ratio;
     result.durationLabel = stats.durationLabel;
@@ -696,9 +757,13 @@ DigitalResult makeResult(const DigitalProject &project, qint64 generatedAt)
         {QStringLiteral("数字人形象"),
          QStringLiteral("%1 · 视频驱动").arg(avatar.name)},
         {QStringLiteral("配音音色"),
-         QStringLiteral("%1 · %2")
+         QStringLiteral("%1 · %2%3")
              .arg(voice.name,
-                  voice.cloned ? QStringLiteral("克隆音色") : voice.label)},
+                  voice.cloned ? QStringLiteral("我的声音") : voice.label,
+                  qFuzzyCompare(clampVoiceSpeed(project.voiceSpeed), 1.0)
+                      ? QString()
+                      : QStringLiteral(" · 语速 %1")
+                            .arg(voiceSpeedLabel(project.voiceSpeed)))},
         {QStringLiteral("包装模板"), tmpl.name},
         {QStringLiteral("口型同步"), QStringLiteral("已对齐")},
         {QStringLiteral("智能字幕"),
@@ -728,6 +793,8 @@ QJsonObject resultToJson(const DigitalResult &result)
     object.insert(QStringLiteral("avatarName"), result.avatarName);
     object.insert(QStringLiteral("avatarLook"), avatarLookKey(result.avatarLook));
     object.insert(QStringLiteral("avatarPreset"), result.avatarPreset);
+    object.insert(QStringLiteral("avatarAccent"),
+                  result.avatarAccent.name(QColor::HexArgb));
     object.insert(QStringLiteral("avatarResolution"), result.avatarResolution);
     object.insert(QStringLiteral("avatarDuration"), result.avatarDuration);
     object.insert(QStringLiteral("avatarSize"), result.avatarSize);
@@ -736,6 +803,7 @@ QJsonObject resultToJson(const DigitalResult &result)
     object.insert(QStringLiteral("voiceName"), result.voiceName);
     object.insert(QStringLiteral("voiceLabel"), result.voiceLabel);
     object.insert(QStringLiteral("voiceCloned"), result.voiceCloned);
+    object.insert(QStringLiteral("voiceSpeed"), result.voiceSpeed);
     object.insert(QStringLiteral("templateId"), result.templateId);
     object.insert(QStringLiteral("ratio"), result.ratio);
     object.insert(QStringLiteral("durationLabel"), result.durationLabel);
@@ -780,6 +848,11 @@ DigitalResult resultFromJson(const QJsonObject &object)
     result.avatarLook =
         avatarLookFromKey(object.value(QStringLiteral("avatarLook")).toString());
     result.avatarPreset = object.value(QStringLiteral("avatarPreset")).toBool(true);
+    const QString accentKey =
+        object.value(QStringLiteral("avatarAccent")).toString();
+    if (!accentKey.isEmpty()) {
+        result.avatarAccent = QColor(accentKey);
+    }
     result.avatarResolution =
         object.value(QStringLiteral("avatarResolution")).toString();
     result.avatarDuration =
@@ -791,6 +864,8 @@ DigitalResult resultFromJson(const QJsonObject &object)
     result.voiceName = object.value(QStringLiteral("voiceName")).toString();
     result.voiceLabel = object.value(QStringLiteral("voiceLabel")).toString();
     result.voiceCloned = object.value(QStringLiteral("voiceCloned")).toBool();
+    result.voiceSpeed = clampVoiceSpeed(
+        object.value(QStringLiteral("voiceSpeed")).toDouble(1.0));
     result.templateId = object.value(QStringLiteral("templateId")).toString();
     result.ratio = object.value(QStringLiteral("ratio")).toString();
     result.durationLabel =

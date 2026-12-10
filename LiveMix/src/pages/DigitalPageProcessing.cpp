@@ -117,7 +117,7 @@ void DigitalPage::startGeneration()
         return;
     }
     const StudioData::MixcutScriptStats scriptStats =
-        StudioData::mixcutScriptStats(m_project.script);
+        DigitalData::scriptStats(m_project.script, m_project.voiceSpeed);
     if (scriptStats.seconds > 115) {
         emit toastRequested(QStringLiteral(
             "口播稿预计超过 2 分钟，视频对口型最多支持 120 秒，请精简文案"));
@@ -307,7 +307,7 @@ void DigitalPage::buildProcessingScreen()
     const DigitalVoice voice = getVoice(m_project.voiceId,
                                         m_project.clonedVoices);
     const StudioData::MixcutScriptStats stats =
-        StudioData::mixcutScriptStats(m_project.script);
+        DigitalData::scriptStats(m_project.script, m_project.voiceSpeed);
     const QString projectLabel =
         shortCaption(m_project.script, 16).isEmpty()
         ? tmpl.name
@@ -353,7 +353,14 @@ void DigitalPage::buildProcessingScreen()
                                        top));
     };
     addMeta(QStringLiteral("形象：%1").arg(m_project.avatar.name));
-    addMeta(QStringLiteral("音色：%1").arg(voice.name));
+    addMeta(QStringLiteral("音色：%1%2")
+                .arg(voice.name,
+                     qFuzzyCompare(
+                         DigitalData::clampVoiceSpeed(m_project.voiceSpeed), 1.0)
+                         ? QString()
+                         : QStringLiteral(" · %1 语速")
+                               .arg(DigitalData::voiceSpeedLabel(
+                                   m_project.voiceSpeed))));
     addMeta(QStringLiteral("模板：%1").arg(tmpl.name));
     m_processingMeta = Ui::label(QStringLiteral("已用时 00:00"), 10,
                                   QFont::Normal, Theme::Text3, top);
@@ -468,8 +475,16 @@ void DigitalPage::buildProcessingScreen()
     m_voiceWave->setFixedHeight(14);
     m_voiceWave->setColor(voice.accent);
     voiceWaveRow->addWidget(m_voiceWave, 1);
-    voiceWaveRow->addWidget(Ui::label(voice.label, 8, QFont::Normal,
-                                      Theme::Text3, voiceContent));
+    voiceWaveRow->addWidget(Ui::label(
+        QStringLiteral("%1%2").arg(
+            voice.label,
+            qFuzzyCompare(DigitalData::clampVoiceSpeed(m_project.voiceSpeed),
+                          1.0)
+                ? QString()
+                : QStringLiteral(" · %1")
+                      .arg(DigitalData::voiceSpeedLabel(
+                          m_project.voiceSpeed))),
+        8, QFont::Normal, Theme::Text3, voiceContent));
     voiceContentLayout->addLayout(voiceWaveRow);
     infoLayout->addWidget(DigitalUi::infoPanel(
                               QStringLiteral("合成语音"), Icons::Glyph::Mic,

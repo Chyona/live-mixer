@@ -273,9 +273,10 @@ void DigitalPage::rebuildHub()
     statsLayout->addStretch(1);
     statsLayout->addWidget(new StatusDot(6, Theme::Success, stats));
     statsLayout->addWidget(Ui::label(
-        QStringLiteral("形象库已就绪 · %1 个预置数字人 · %2 套模板")
+        QStringLiteral("形象库已就绪 · %1 个预置 · 我的形象 %2 · 我的声音 %3")
             .arg(presetAvatars().size())
-            .arg(templates().size()),
+            .arg(m_myAvatars.size())
+            .arg(m_project.clonedVoices.size()),
         10, QFont::Normal, Theme::Text3, stats));
     m_hubLayout->addWidget(stats);
 
@@ -402,18 +403,18 @@ QWidget *DigitalPage::buildHubHero()
         QFont::DemiBold, Theme::Text1, left));
     leftLayout->addSpacing(4);
     auto *description = Ui::label(
-        QStringLiteral("上传一段正脸视频生成数字人，选择预置音色或克隆专属声音；"
-                       "输入提示词，AI 写好口播稿，选好包装模板后一键生成口型"
-                       "同步的成片。"),
+        QStringLiteral("上传正脸视频生成数字人并存为「我的形象」，选择或克隆声音"
+                       "存为「我的声音」；之后输入提示词，AI 写好口播稿并一键生成"
+                       "口型同步的成片。"),
         11, QFont::Normal, Theme::Text2, left);
     description->setWordWrap(true);
-    description->setMaximumWidth(360);
+    description->setMaximumWidth(380);
     leftLayout->addWidget(description);
     leftLayout->addSpacing(10);
     leftLayout->addWidget(DigitalUi::bullet(
-        QStringLiteral("上传正脸视频，生成数字人形象"), Theme::Ai, left));
+        QStringLiteral("上传正脸视频，保存为我的形象"), Theme::Ai, left));
     leftLayout->addWidget(DigitalUi::bullet(
-        QStringLiteral("预置音色，或克隆专属声音"), Theme::Ai, left));
+        QStringLiteral("预置音色，或克隆为我的声音"), Theme::Ai, left));
     leftLayout->addWidget(DigitalUi::bullet(
         QStringLiteral("3 套包装模板：知识付费 / 商业认知 / 财经金融"),
         Theme::Ai, left));
@@ -465,7 +466,7 @@ QWidget *DigitalPage::buildHubProcessPanel()
 
     layout->addWidget(makeStepRow(
         QStringLiteral("形象与声音"),
-        QStringLiteral("上传正脸视频生成数字人，挑选音色或克隆专属声音。"),
+        QStringLiteral("上传正脸视频生成数字人并存为「我的形象」，选择或克隆声音存为「我的声音」。"),
         Icons::Glyph::DigitalHuman, 0, panel));
     layout->addSpacing(8);
     layout->addWidget(makeStepRow(

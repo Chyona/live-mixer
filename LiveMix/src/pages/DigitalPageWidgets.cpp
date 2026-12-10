@@ -18,6 +18,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QRadialGradient>
@@ -130,9 +131,43 @@ void CheckDotWidget::paintEvent(QPaintEvent *)
 
 namespace {
 
-constexpr int kPresetTileHeight = 28;
+constexpr int kPresetTileHeight = 34;
 constexpr int kAvatarOptionHeight = 33;
 constexpr qreal kBadgeHeight = 13;
+
+// 彩色人形标识：预置形象、我的形象与形象库共用同一个 22px 图标。
+void paintAvatarMark(QPainter &painter, const QRectF &rect,
+                     const QColor &accent)
+{
+    painter.setPen(QPen(QColor(accent.red(), accent.green(), accent.blue(), 77),
+                        1.0));
+    painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 31));
+    painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
+
+    const qreal scale = rect.width() / 24.0;
+    const QPointF origin = rect.topLeft();
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(accent);
+    painter.drawEllipse(origin + QPointF(12 * scale, 7.6 * scale),
+                        3.6 * scale, 3.6 * scale);
+    QPainterPath body;
+    body.moveTo(origin + QPointF(4.9 * scale, 20 * scale));
+    body.cubicTo(origin + QPointF(5.4 * scale, 16.1 * scale),
+                 origin + QPointF(8.3 * scale, 13.9 * scale),
+                 origin + QPointF(12 * scale, 13.9 * scale));
+    body.cubicTo(origin + QPointF(15.7 * scale, 13.9 * scale),
+                 origin + QPointF(18.6 * scale, 16.1 * scale),
+                 origin + QPointF(19.1 * scale, 20 * scale));
+    body.cubicTo(origin + QPointF(19.13 * scale, 20.3 * scale),
+                 origin + QPointF(18.9 * scale, 20.55 * scale),
+                 origin + QPointF(18.6 * scale, 20.55 * scale));
+    body.lineTo(origin + QPointF(5.4 * scale, 20.55 * scale));
+    body.cubicTo(origin + QPointF(5.1 * scale, 20.55 * scale),
+                 origin + QPointF(4.87 * scale, 20.3 * scale),
+                 origin + QPointF(4.9 * scale, 20 * scale));
+    body.closeSubpath();
+    painter.drawPath(body);
+}
 
 QString genderBadgeText(const QString &gender)
 {
@@ -194,6 +229,151 @@ void paintGenderBadge(QPainter &painter, const QRectF &rect,
 
 } // namespace
 
+QLabel *avatarMarkWidget(const DigitalData::DigitalAvatar &avatar, int size,
+                         QWidget *parent)
+{
+    constexpr qreal kPixelRatio = 2.0;
+    QPixmap pixmap(qRound(size * kPixelRatio), qRound(size * kPixelRatio));
+    pixmap.setDevicePixelRatio(kPixelRatio);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    paintAvatarMark(painter, QRectF(0, 0, size, size), avatar.accent);
+    painter.end();
+    auto *label = new QLabel(parent);
+    label->setPixmap(pixmap);
+    label->setFixedSize(size, size);
+    label->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    return label;
+}
+
+/* ------------------------------------------------------------------ */
+/* 卡片页签                                                             */
+/* ------------------------------------------------------------------ */
+
+TabBar::TabBar(const QStringList &labels, const QVector<int> &counts,
+               QWidget *parent)
+    : QWidget(parent)
+    , m_labels(labels)
+    , m_counts(counts)
+{
+    setFixedHeight(26);
+    setCursor(Qt::PointingHandCursor);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setAttribute(Qt::WA_Hover, true);
+}
+
+void TabBar::setCurrentIndex(int index)
+{
+    const int next = qBound(0, index, m_labels.size() - 1);
+    if (m_current == next) {
+        return;
+    }
+    m_current = next;
+    update();
+    emit currentChanged(next);
+}
+
+void TabBar::setCounts(const QVector<int> &counts)
+{
+    m_counts = counts;
+    update();
+}
+
+QSize TabBar::sizeHint() const
+{
+    return QSize(180, 26);
+}
+
+void TabBar::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const qreal baseline = height() - 1.0;
+    painter.setPen(QPen(Theme::Border, 1.0));
+    painter.drawLine(QPointF(0, baseline), QPointF(width(), baseline));
+
+    m_hitAreas.clear();
+    const QFont labelFont = Theme::font(10, QFont::Medium);
+    const QFont countFont = Theme::monoFont(8);
+    const QFontMetrics labelMetrics(labelFont);
+    const QFontMetrics countMetrics(countFont);
+    qreal x = 0;
+    for (int index = 0; index < m_labels.size(); ++index) {
+        const int count = m_counts.value(index, 0);
+        const QString countText = QString::number(count);
+        const qreal countWidth = countMetrics.horizontalAdvance(countText) + 8;
+        const qreal tabWidth =
+            labelMetrics.horizontalAdvance(m_labels.at(index)) + 6 + countWidth;
+        const QRectF tabRect(x, 0, tabWidth, height() - 2);
+        m_hitAreas.append(tabRect.toRect());
+
+        const bool active = index == m_current;
+        const bool hovered = index == m_hovered;
+        painter.setFont(labelFont);
+        painter.setPen(active ? Theme::Text1
+                              : (hovered ? Theme::Text2 : Theme::Text3));
+        painter.drawText(QRectF(x, 0, labelMetrics.horizontalAdvance(
+                                             m_labels.at(index)),
+                                height() - 2),
+                         Qt::AlignLeft | Qt::AlignVCenter, m_labels.at(index));
+
+        const QRectF badgeRect(x + labelMetrics.horizontalAdvance(
+                                       m_labels.at(index)) + 6,
+                               (height() - 2 - 13) / 2.0, countWidth, 13);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(active ? Theme::alpha(Theme::Primary, 0.14)
+                                : Theme::Surface3);
+        painter.drawRoundedRect(badgeRect, 3, 3);
+        painter.setFont(countFont);
+        painter.setPen(active ? Theme::Primary : Theme::Text3);
+        painter.drawText(badgeRect, Qt::AlignCenter, countText);
+
+        if (active) {
+            painter.setPen(QPen(Theme::Primary, 2.0));
+            painter.drawLine(QPointF(x, baseline - 0.5),
+                             QPointF(x + tabWidth, baseline - 0.5));
+        }
+        x += tabWidth + 18;
+    }
+}
+
+void TabBar::mouseMoveEvent(QMouseEvent *event)
+{
+    const int index = indexAt(event->pos());
+    if (index != m_hovered) {
+        m_hovered = index;
+        update();
+    }
+    QWidget::mouseMoveEvent(event);
+}
+
+void TabBar::mousePressEvent(QMouseEvent *event)
+{
+    const int index = indexAt(event->pos());
+    if (index >= 0) {
+        setCurrentIndex(index);
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void TabBar::leaveEvent(QEvent *event)
+{
+    m_hovered = -1;
+    update();
+    QWidget::leaveEvent(event);
+}
+
+int TabBar::indexAt(const QPoint &point) const
+{
+    for (int index = 0; index < m_hitAreas.size(); ++index) {
+        if (m_hitAreas.at(index).contains(point)) {
+            return index;
+        }
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ */
 /* 预置形象快捷位                                                       */
 /* ------------------------------------------------------------------ */
@@ -251,6 +431,9 @@ void AvatarPresetTile::paintEvent(QPaintEvent *)
     painter.drawRoundedRect(rect, 7, 7);
 
     const qreal centerY = rect.center().y();
+    const QRectF markRect(rect.left() + 6, centerY - 11, 22, 22);
+    paintAvatarMark(painter, markRect, m_avatar.accent);
+
     const qreal checkSide = 10;
     const QRectF checkRect(rect.right() - 8 - checkSide,
                            centerY - checkSide / 2.0, checkSide, checkSide);
@@ -261,7 +444,7 @@ void AvatarPresetTile::paintEvent(QPaintEvent *)
                             kBadgeHeight);
     paintGenderBadge(painter, genderRect, gender);
 
-    const qreal nameLeft = rect.left() + 8;
+    const qreal nameLeft = markRect.right() + 6;
     const qreal nameRight = genderRect.left() - 6;
     const QFont nameFont = Theme::font(10, QFont::Medium);
     const QFontMetrics nameMetrics(nameFont);
@@ -291,6 +474,116 @@ void AvatarPresetTile::leaveEvent(QEvent *event)
     m_hovered = false;
     update();
     QAbstractButton::leaveEvent(event);
+}
+
+/* ------------------------------------------------------------------ */
+/* 我的形象条目                                                         */
+/* ------------------------------------------------------------------ */
+
+MyAvatarTile::MyAvatarTile(const DigitalData::DigitalAvatar &avatar,
+                           bool selected, QWidget *parent)
+    : QWidget(parent)
+    , m_avatar(avatar)
+    , m_selected(selected)
+{
+    setCursor(Qt::PointingHandCursor);
+    setFixedHeight(kPresetTileHeight);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    setAttribute(Qt::WA_Hover, true);
+    setToolTip(QStringLiteral("%1 · 我的形象").arg(avatar.name));
+    setAccessibleName(QStringLiteral("%1，我的形象").arg(avatar.name));
+
+    auto *layout = new QHBoxLayout(this);
+    layout->setContentsMargins(6, 4, 4, 4);
+    layout->setSpacing(6);
+    layout->addWidget(avatarMarkWidget(avatar, 22, this), 0, Qt::AlignVCenter);
+    auto *name = new ElidedLabel(avatar.name, this);
+    name->setPixelSize(10);
+    name->setFontWeight(QFont::Medium);
+    name->setTextColor(Theme::Text1);
+    name->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    layout->addWidget(name, 1, Qt::AlignVCenter);
+    auto *check = new QLabel(this);
+    check->setFixedSize(10, 10);
+    check->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    check->setVisible(m_selected);
+    if (m_selected) {
+        QPixmap pixmap(20, 20);
+        pixmap.setDevicePixelRatio(2.0);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        Icons::paint(&painter, QRectF(0, 0, 10, 10), Icons::Glyph::Check,
+                     Theme::Primary, 2.2);
+        painter.end();
+        check->setPixmap(pixmap);
+    }
+    layout->addWidget(check, 0, Qt::AlignVCenter);
+
+    auto *rename = new GlyphButton(Icons::Glyph::Pencil, 20, this);
+    rename->setGlyphSize(9);
+    rename->setColors(Theme::alpha(Theme::Text3, 0.7), Theme::Primary);
+    rename->setBackgroundColors(Qt::transparent, Theme::Surface3);
+    rename->setToolTipText(QStringLiteral("重命名"));
+    rename->setAccessibleName(QStringLiteral("重命名我的形象%1").arg(avatar.name));
+    connect(rename, &QAbstractButton::clicked, this,
+            &MyAvatarTile::renameRequested);
+    layout->addWidget(rename, 0, Qt::AlignVCenter);
+
+    auto *remove = new GlyphButton(Icons::Glyph::Trash, 20, this);
+    remove->setGlyphSize(9);
+    remove->setColors(Theme::alpha(Theme::Text3, 0.7), Theme::Danger);
+    remove->setBackgroundColors(Qt::transparent, Theme::Surface3);
+    remove->setToolTipText(QStringLiteral("删除我的形象"));
+    remove->setAccessibleName(QStringLiteral("删除我的形象%1").arg(avatar.name));
+    connect(remove, &QAbstractButton::clicked, this,
+            &MyAvatarTile::removeRequested);
+    layout->addWidget(remove, 0, Qt::AlignVCenter);
+}
+
+void MyAvatarTile::setSelected(bool selected)
+{
+    if (m_selected == selected) {
+        return;
+    }
+    m_selected = selected;
+    update();
+}
+
+void MyAvatarTile::paintEvent(QPaintEvent *)
+{
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF rect = QRectF(this->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    painter.setPen(QPen(m_selected ? Theme::alpha(Theme::Primary, 0.55)
+                                   : (m_hovered ? Theme::BorderStrong
+                                                : Theme::Border),
+                        1.0));
+    painter.setBrush(m_selected ? Theme::alpha(Theme::Primary, 0.12)
+                                : Theme::alpha(Theme::Surface2, 0.40));
+    painter.drawRoundedRect(rect, 7, 7);
+}
+
+void MyAvatarTile::enterEvent(QEnterEvent *event)
+{
+    m_hovered = true;
+    update();
+    QWidget::enterEvent(event);
+}
+
+void MyAvatarTile::leaveEvent(QEvent *event)
+{
+    m_hovered = false;
+    update();
+    QWidget::leaveEvent(event);
+}
+
+void MyAvatarTile::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::LeftButton && rect().contains(event->pos())) {
+        emit selectRequested();
+    }
+    QWidget::mouseReleaseEvent(event);
 }
 
 /* ------------------------------------------------------------------ */
@@ -708,7 +1001,7 @@ VoiceOptionTile::VoiceOptionTile(const DigitalData::DigitalVoice &voice,
     }
     textsLayout->addLayout(nameRow);
     const QString meta = voice.cloned
-        ? QStringLiteral("我的克隆 · 中文 · 自动识别")
+        ? QStringLiteral("我的声音 · 中文 · 自动识别")
         : QStringList{voice.language, voice.gender, voice.scene}
               .join(QStringLiteral(" · "));
     auto *metaLabel = new ElidedLabel(meta, texts);

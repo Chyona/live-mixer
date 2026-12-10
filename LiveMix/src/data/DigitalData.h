@@ -35,6 +35,8 @@ struct DigitalAvatar {
     QString gender;
     bool preset = false;
     AvatarLook look = AvatarLook::Luna;
+    // 形象标识色：我的形象与预置形象统一以彩色人形图标展示。
+    QColor accent = QColor(QStringLiteral("#FFB27A"));
     QString resolution;
     QString size;
     QString duration;
@@ -127,6 +129,8 @@ struct DigitalProject {
     bool hasAvatar = false;
     DigitalAvatar avatar;
     QString voiceId = defaultVoiceId();
+    // 配音语速：0.5×–2.0×，按 0.1 步进；随项目保存，新建项目沿用上次语速。
+    double voiceSpeed = 1.0;
     QVector<DigitalVoice> clonedVoices;
     QString prompt;
     QString templateId = QStringLiteral("knowledge");
@@ -147,6 +151,22 @@ QStringList scriptLines(const QString &script);
 QStringList keywords(const QString &script, const DigitalTemplate &tmpl);
 QString ratioDimensions(const QString &ratio);
 QString digitalFileSize(int seconds, const QString &ratio);
+
+/* ------------------------------------------------------------------ */
+/* 配音语速                                                             */
+/* ------------------------------------------------------------------ */
+
+constexpr int kVoiceSpeedMinTenths = 5;
+constexpr int kVoiceSpeedMaxTenths = 20;
+constexpr int kVoiceSpeedDefaultTenths = 10;
+
+// 语速按 0.5×–2.0×、0.1 步进收敛；界面与流水线共用同一套取值规则。
+double clampVoiceSpeed(double speed);
+QString voiceSpeedLabel(double speed);
+QString voiceSpeedHint(double speed);
+// 按语速换算口播时长估算；默认语速直接复用原文统计结果。
+StudioData::MixcutScriptStats scriptStats(const QString &script,
+                                         double speed = 1.0);
 
 /* ------------------------------------------------------------------ */
 /* 生成过程                                                             */
@@ -207,6 +227,7 @@ struct DigitalResult {
     QString avatarName;
     AvatarLook avatarLook = AvatarLook::Luna;
     bool avatarPreset = true;
+    QColor avatarAccent = QColor(QStringLiteral("#FFB27A"));
     QString avatarResolution;
     QString avatarDuration;
     QString avatarSize;
@@ -215,6 +236,8 @@ struct DigitalResult {
     QString voiceName;
     QString voiceLabel;
     bool voiceCloned = false;
+    // 本次成片使用的配音语速；重新编辑时恢复。
+    double voiceSpeed = 1.0;
     QString templateId;
     QString ratio;
     QString durationLabel;

@@ -51,7 +51,44 @@ private:
     bool m_selected = false;
 };
 
-// 工作台内联的快捷形象位：姓名 + 性别标识 + 选中勾，不再展示缩略图。
+// 彩色人形标识：预置形象、我的形象与形象库统一使用。
+QLabel *avatarMarkWidget(const DigitalData::DigitalAvatar &avatar, int size,
+                         QWidget *parent = nullptr);
+
+// 卡片内的页签：预置形象 / 我的形象、预置音色 / 我的声音共用。
+class TabBar : public QWidget
+{
+    Q_OBJECT
+
+public:
+    TabBar(const QStringList &labels, const QVector<int> &counts,
+           QWidget *parent = nullptr);
+
+    void setCurrentIndex(int index);
+    int currentIndex() const { return m_current; }
+    void setCounts(const QVector<int> &counts);
+    QSize sizeHint() const override;
+
+signals:
+    void currentChanged(int index);
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+
+private:
+    int indexAt(const QPoint &point) const;
+
+    QStringList m_labels;
+    QVector<int> m_counts;
+    int m_current = 0;
+    int m_hovered = -1;
+    QVector<QRect> m_hitAreas;
+};
+
+// 工作台内联的快捷形象位：彩色图标 + 姓名 + 性别标识 + 选中勾。
 class AvatarPresetTile : public QAbstractButton
 {
 public:
@@ -65,6 +102,34 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     void enterEvent(QEnterEvent *event) override;
     void leaveEvent(QEvent *event) override;
+
+private:
+    DigitalData::DigitalAvatar m_avatar;
+    bool m_selected = false;
+    bool m_hovered = false;
+};
+
+// 我的形象条目：选择 + 重命名 + 删除，与设计稿的资产库行一致。
+class MyAvatarTile : public QWidget
+{
+    Q_OBJECT
+
+public:
+    MyAvatarTile(const DigitalData::DigitalAvatar &avatar, bool selected,
+                 QWidget *parent = nullptr);
+
+    void setSelected(bool selected);
+
+signals:
+    void selectRequested();
+    void renameRequested();
+    void removeRequested();
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
 
 private:
     DigitalData::DigitalAvatar m_avatar;

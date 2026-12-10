@@ -81,6 +81,15 @@ private:
     void rememberHubScroll();
 
     QWidget *buildSetupHeader();
+    QWidget *buildSetupStagePanel();
+    QWidget *buildSetupMaterialsPanel();
+    QWidget *buildSetupTemplatesPanel();
+    QWidget *buildSetupSoundPanel();
+    QWidget *createCompactTemplateTile(const QString &templateId,
+                                       bool selected, QWidget *parent);
+    void quickAddMaterial(const StudioData::OralMaterial &material);
+    void clearSampleProject();
+    void setStageMode(int mode, const QString &previewMaterialId);
     QWidget *buildSetupStepOne();
     QWidget *buildSetupStepTwo();
     QWidget *buildSetupFooter();
@@ -164,6 +173,7 @@ private:
     QVector<StudioData::OralResult> m_persistedHistory;
     int m_hubScrollTop = 0;
     QWidget *m_setupScreen = nullptr;
+    QScrollArea *m_setupScroll = nullptr;
     QWidget *m_processingScreen = nullptr;
     QWidget *m_resultScreen = nullptr;
 
@@ -184,6 +194,13 @@ private:
     QHash<QString, QVector<Studio::MaterialVisualWidget *>> m_previewWidgets;
     // 按成片路径记录最近口播卡片的海报控件；每次重建首页时重新登记。
     QHash<QString, QVector<Studio::OralPosterWidget *>> m_recentPosterWidgets;
+    // 成片画布：0 口播原片 / 1 成片预览；素材预览由 m_previewMaterialId 叠加。
+    int m_stageMode = 0;
+    QString m_previewMaterialId;
+    bool m_safeAreaOverlay = false;
+    // 单页工作台的素材格：选中态与画布预览联动，不重建整页。
+    QHash<QString, QWidget *> m_setupMaterialTiles;
+    QWidget *m_setupStage = nullptr;
     // 口播视频卡片的缩略图/元数据控件；元数据异步探测完成后就地刷新。
     std::function<void(const StudioData::OralSource &)> m_sourcePreviewUpdater;
     QLabel *m_sourceMetaLabel = nullptr;

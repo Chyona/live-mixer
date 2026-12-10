@@ -46,6 +46,7 @@ DigitalPage::DigitalPage(ConfigStore *config, QWidget *parent)
     m_project = defaultProject();
     loadHistory();
     loadClonedVoices();
+    loadMyAvatars();
 
     m_scriptTimer = new QTimer(this);
     m_scriptTimer->setInterval(60);
@@ -128,8 +129,8 @@ void DigitalPage::buildUi()
     hubHeaderLayout->setSpacing(0);
     auto *hubHeader = new PageHeader(
         QStringLiteral("数字人口播"),
-        QStringLiteral("上传正脸视频生成数字人，选择或克隆声音；AI 写好口播稿，"
-                       "套用包装模板后一键生成口型同步的成片。"),
+        QStringLiteral("上传正脸视频生成并保存为「我的形象」，选择或克隆声音存为"
+                       "「我的声音」；AI 写好口播稿后一键生成口型同步的成片。"),
         hubHeaderHost);
     hubHeader->setTitleMeta(new Chip(QStringLiteral("新功能"), Chip::Ai,
                                      hubHeader));
@@ -305,6 +306,91 @@ QString DigitalPage::voicesFilePath() const
         dir = QDir::homePath() + QStringLiteral("/.livemix");
     }
     return QDir(dir).filePath(QStringLiteral("digital_voices.json"));
+}
+
+QString DigitalPage::avatarsFilePath() const
+{
+    QString dir =
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (dir.isEmpty()) {
+        dir = QDir::homePath() + QStringLiteral("/.livemix");
+    }
+    return QDir(dir).filePath(QStringLiteral("digital_avatars.json"));
+}
+
+void DigitalPage::loadMyAvatars()
+{
+    m_myAvatars.clear();
+    QFile file(avatarsFilePath());
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    QJsonArray array;
+    if (document.isArray()) {
+        array = document.array();
+    } else if (document.isObject()) {
+        array = document.object().value(QStringLiteral("avatars")).toArray();
+    }
+    for (const QJsonValue &value : array) {
+        const QJsonObject object = value.toObject();
+        DigitalAvatar avatar;
+        avatar.id = object.value(QStringLiteral("id")).toString();
+        avatar.name = object.value(QStringLiteral("name")).toString();
+        avatar.gender = object.value(QStringLiteral("gender")).toString();
+        avatar.preset = false;
+        avatar.look = avatarLookFromKey(
+            object.value(QStringLiteral("look")).toString());
+        const QString accent = object.value(QStringLiteral("accent")).toString();
+        if (!accent.isEmpty()) {
+            avatar.accent = QColor(accent);
+        }
+        avatar.resolution = object.value(QStringLiteral("resolution")).toString();
+        avatar.size = object.value(QStringLiteral("size")).toString();
+        avatar.duration = object.value(QStringLiteral("duration")).toString();
+        avatar.sample = false;
+        avatar.filePath = object.value(QStringLiteral("filePath")).toString();
+        avatar.thumbnailPath =
+            object.value(QStringLiteral("thumbnailPath")).toString();
+        if (avatar.id.isEmpty() || avatar.name.isEmpty()
+            || avatar.filePath.isEmpty()) {
+            continue;
+        }
+        m_myAvatars.append(avatar);
+    }
+}
+
+void DigitalPage::saveMyAvatars()
+{
+    const QString dir = QFileInfo(avatarsFilePath()).absolutePath();
+    if (!QDir().mkpath(dir)) {
+        return;
+    }
+    QJsonArray array;
+    for (const DigitalAvatar &avatar : m_myAvatars) {
+        QJsonObject object;
+        object.insert(QStringLiteral("id"), avatar.id);
+        object.insert(QStringLiteral("name"), avatar.name);
+        object.insert(QStringLiteral("gender"), avatar.gender);
+        object.insert(QStringLiteral("look"), avatarLookKey(avatar.look));
+        object.insert(QStringLiteral("accent"),
+                      avatar.accent.name(QColor::HexArgb));
+        object.insert(QStringLiteral("resolution"), avatar.resolution);
+        object.insert(QStringLiteral("size"), avatar.size);
+        object.insert(QStringLiteral("duration"), avatar.duration);
+        object.insert(QStringLiteral("filePath"), avatar.filePath);
+        object.insert(QStringLiteral("thumbnailPath"), avatar.thumbnailPath);
+        array.append(object);
+    }
+    QJsonObject root;
+    root.insert(QStringLiteral("version"), 1);
+    root.insert(QStringLiteral("avatars"), array);
+    QSaveFile file(avatarsFilePath());
+    if (!file.open(QIODevice::WriteOnly)) {
+        return;
+    }
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    file.commit();
 }
 
 void DigitalPage::loadClonedVoices()
