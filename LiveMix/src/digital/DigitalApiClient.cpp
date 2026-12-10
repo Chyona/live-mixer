@@ -327,7 +327,8 @@ bool ApiClient::pollAvatarVideo(const QString &baseUrl, const QString &apiKey,
 bool ApiClient::synthesizeSpeech(const QString &baseUrl, const QString &apiKey,
                                  const QString &text,
                                  const DigitalData::DigitalVoice &voice,
-                                 const QString &outputPath, QString *error,
+                                 double speed, const QString &outputPath,
+                                 QString *error,
                                  const StatusCallback &onStatus)
 {
     if (!m_http || outputPath.trimmed().isEmpty()) {
@@ -390,7 +391,8 @@ bool ApiClient::synthesizeSpeech(const QString &baseUrl, const QString &apiKey,
     payload.insert(QStringLiteral("input"), input);
     payload.insert(QStringLiteral("voice"), voice.id);
     payload.insert(QStringLiteral("response_format"), QStringLiteral("mp3"));
-    payload.insert(QStringLiteral("speed"), 1.0);
+    payload.insert(QStringLiteral("speed"),
+                   DigitalData::clampVoiceSpeed(speed));
 
     const HttpResponse response =
         m_http->postJson(url, payload, bearer(apiKey), 10 * 60 * 1000);

@@ -10,11 +10,15 @@
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
 #include "../ui/Icons.h"
+#include "../ui/Overlays.h"
 #include "../ui/StudioPosters.h"
 #include "../ui/StudioWidgets.h"
 #include "../ui/WindowChrome.h"
 
 #include <QDateTime>
+#include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -22,47 +26,27 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMediaPlayer>
 #include <QMessageBox>
+#include <QMimeData>
+#include <QPainter>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShortcut>
+#include <QSignalBlocker>
+#include <QSlider>
 #include <QStackedWidget>
 #include <QTextEdit>
 #include <QThread>
 #include <QTimer>
+#include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 
 using namespace DigitalData;
 
 namespace {
-
-// 工作台内联展示 3 个快捷位；完整形象库放在弹窗中。
-constexpr int kQuickPresetCount = 3;
-
-QVector<DigitalAvatar> quickPresetAvatars(const DigitalAvatar &current)
-{
-    const QVector<DigitalAvatar> &all = presetAvatars();
-    QVector<DigitalAvatar> quick = all.mid(0, kQuickPresetCount);
-    if (!current.preset) {
-        return quick;
-    }
-    for (const DigitalAvatar &preset : quick) {
-        if (preset.id == current.id) {
-            return quick;
-        }
-    }
-    for (const DigitalAvatar &preset : all) {
-        if (preset.id == current.id) {
-            // 当前形象在形象库深处时，占掉最后一个快捷位，保持可见。
-            if (quick.size() >= kQuickPresetCount) {
-                quick.removeLast();
-            }
-            quick.append(preset);
-            break;
-        }
-    }
-    return quick;
-}
 
 QScrollArea *makeStudioScroll(QWidget *content, QWidget *parent)
 {
@@ -79,65 +63,99 @@ QScrollArea *makeStudioScroll(QWidget *content, QWidget *parent)
     return area;
 }
 
-QWidget *overlayPill(const QString &text, const QColor &dot,
-                     Icons::Glyph glyph, const QColor &glyphColor,
-                     QWidget *parent, int pixelSize = 9)
+// 数字人预览区：支持把正脸视频直接拖进画布替换当前形象。
+class DigitalAvatarDropArea : public QWidget
 {
-    auto *host = new QWidget(parent);
-    host->setObjectName(QStringLiteral("digitalOverlayPill"));
-    host->setStyleSheet(
-        QStringLiteral("#digitalOverlayPill { background:rgba(0,0,0,115);"
-                       " border:1px solid rgba(255,255,255,45);"
-                       " border-radius:4px; }"));
-    auto *layout = new QHBoxLayout(host);
-    layout->setContentsMargins(6, 1, 6, 1);
-    layout->setSpacing(4);
-    if (dot.isValid()) {
-        auto *dotWidget = new QWidget(host);
-        dotWidget->setFixedSize(4, 4);
-        dotWidget->setStyleSheet(
-            QStringLiteral("background:%1;border-radius:2px;").arg(dot.name()));
-        layout->addWidget(dotWidget, 0, Qt::AlignVCenter);
-    } else if (glyph != Icons::Glyph::Close) {
-        layout->addWidget(Studio::iconLabel(glyph, 10, glyphColor, host), 0,
-                          Qt::AlignVCenter);
+public:
+    DigitalAvatarDropArea(std::function<void(const QStringList &)> onFiles,
+                          QWidget *parent = nullptr)
+        : QWidget(parent)
+        , m_onFiles(std::move(onFiles))
+    {
+        setAcceptDrops(true);
     }
-    layout->addWidget(Ui::label(text, pixelSize, QFont::Normal,
-                                QColor(255, 255, 255, 217), host));
-    host->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    return host;
-}
 
-QWidget *makeFilmBadgeIcon(QWidget *parent)
-{
-    auto *host = new QWidget(parent);
-    host->setFixedSize(48, 48);
-    host->setObjectName(QStringLiteral("digitalFilmBadge"));
-    host->setStyleSheet(
-        QStringLiteral("#digitalFilmBadge { background:%1; border:1px solid %2;"
-                       " border-radius:15px; }")
-            .arg(Theme::Surface2.name(), Theme::BorderStrong.name()));
-    auto *layout = new QHBoxLayout(host);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(Studio::iconLabel(Icons::Glyph::Film, 20, Theme::Text2,
-                                        host),
-                      0, Qt::AlignCenter);
-    auto *sparkle = new QWidget(host);
-    sparkle->setFixedSize(20, 20);
-    sparkle->move(32, 32);
-    sparkle->setObjectName(QStringLiteral("digitalFilmSparkle"));
-    sparkle->setStyleSheet(
-        QStringLiteral("#digitalFilmSparkle { background:#1B1509;"
-                       " border:1px solid %1; border-radius:10px; }")
-            .arg(Theme::alpha(Theme::Ai, 0.35).name(QColor::HexArgb)));
-    auto *sparkleLayout = new QHBoxLayout(sparkle);
-    sparkleLayout->setContentsMargins(0, 0, 0, 0);
-    sparkleLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 10,
-                                               Theme::Ai, sparkle),
-                             0, Qt::AlignCenter);
-    sparkle->raise();
-    return host;
-}
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override
+    {
+        if (hasLocalFiles(event->mimeData())) {
+            m_dragging = true;
+            update();
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+    }
+
+    void dragMoveEvent(QDragMoveEvent *event) override
+    {
+        if (hasLocalFiles(event->mimeData())) {
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+    }
+
+    void dragLeaveEvent(QDragLeaveEvent *event) override
+    {
+        m_dragging = false;
+        update();
+        QWidget::dragLeaveEvent(event);
+    }
+
+    void dropEvent(QDropEvent *event) override
+    {
+        m_dragging = false;
+        update();
+        QStringList paths;
+        if (event->mimeData()) {
+            for (const QUrl &url : event->mimeData()->urls()) {
+                if (url.isLocalFile()) {
+                    paths.append(url.toLocalFile());
+                }
+            }
+        }
+        if (!paths.isEmpty() && m_onFiles) {
+            m_onFiles(paths);
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+    }
+
+    void paintEvent(QPaintEvent *event) override
+    {
+        QWidget::paintEvent(event);
+        if (!m_dragging) {
+            return;
+        }
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF rect = QRectF(this->rect()).adjusted(1.5, 1.5, -1.5, -1.5);
+        QPen pen(Theme::alpha(Theme::Primary, 0.85), 1.5, Qt::DashLine);
+        pen.setDashPattern({5, 4});
+        painter.setPen(pen);
+        painter.setBrush(Theme::alpha(Theme::Primary, 0.07));
+        painter.drawRoundedRect(rect, 12, 12);
+    }
+
+private:
+    static bool hasLocalFiles(const QMimeData *mimeData)
+    {
+        if (!mimeData) {
+            return false;
+        }
+        for (const QUrl &url : mimeData->urls()) {
+            if (url.isLocalFile()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::function<void(const QStringList &)> m_onFiles;
+    bool m_dragging = false;
+};
 
 } // namespace
 
@@ -257,9 +275,14 @@ QString DigitalPage::headerDescription() const
 QString DigitalPage::footerSummary() const
 {
     const StudioData::MixcutScriptStats stats =
-        StudioData::mixcutScriptStats(m_project.script);
+        scriptStats(m_project.script, m_project.voiceSpeed);
     const DigitalVoice voice = getVoice(m_project.voiceId,
                                         m_project.clonedVoices);
+    const QString speedNote =
+        qFuzzyCompare(clampVoiceSpeed(m_project.voiceSpeed), 1.0)
+            ? QString()
+            : QStringLiteral(" · %1 语速")
+                  .arg(voiceSpeedLabel(m_project.voiceSpeed));
     if (!hasAvatar()) {
         return QStringLiteral("请先选择或上传数字人形象");
     }
@@ -293,9 +316,9 @@ QString DigitalPage::footerSummary() const
     if (stats.chars == 0) {
         return QStringLiteral("文案待生成 · 填写提示词后点击「生成文案」");
     }
-    return QStringLiteral("预计成片 %1 · %2 · %3 · %4")
+    return QStringLiteral("预计成片 %1 · %2 · %3%4 · %5")
         .arg(stats.durationLabel, m_project.avatar.name, voice.name,
-             getTemplate(m_project.templateId).name);
+             speedNote, getTemplate(m_project.templateId).name);
 }
 
 QString DigitalPage::footerHint() const
@@ -328,10 +351,16 @@ QString DigitalPage::footerHint() const
     if (m_project.script.trimmed().isEmpty()) {
         return QStringLiteral("口播稿由 AI 生成，不能手动撰写或修改");
     }
-    return QStringLiteral("将套用「%1」模板并生成「%2」配音 · "
+    const QString speedNote =
+        qFuzzyCompare(clampVoiceSpeed(m_project.voiceSpeed), 1.0)
+            ? QString()
+            : QStringLiteral(" · %1 语速")
+                  .arg(voiceSpeedLabel(m_project.voiceSpeed));
+    return QStringLiteral("将套用「%1」模板并生成「%2」配音%3 · "
                           "口型、字幕与 BGM 自动完成")
         .arg(getTemplate(m_project.templateId).name,
-             getVoice(m_project.voiceId, m_project.clonedVoices).name);
+             getVoice(m_project.voiceId, m_project.clonedVoices).name,
+             speedNote);
 }
 
 void DigitalPage::rebuildStudio()
@@ -375,6 +404,8 @@ void DigitalPage::rebuildStudio()
     m_startButton = nullptr;
     m_voiceSampleButton = nullptr;
     m_avatarDownloadMeta = nullptr;
+    m_studioPreviewPoster = nullptr;
+    m_studioPreviewVoice = nullptr;
     m_clonePlayButtons.clear();
 
     root->addWidget(buildStudioHeader());
@@ -382,55 +413,41 @@ void DigitalPage::rebuildStudio()
 
     auto *scrollContent = new QWidget;
     auto *outer = new QVBoxLayout(scrollContent);
-    outer->setContentsMargins(22, 14, 22, 16);
+    outer->setContentsMargins(22, 8, 22, 8);
     outer->setSpacing(0);
     auto *columns = new QWidget(scrollContent);
     auto *body = new QHBoxLayout(columns);
     body->setContentsMargins(0, 0, 0, 0);
-    body->setSpacing(14);
+    body->setSpacing(12);
     body->setAlignment(Qt::AlignTop);
+    body->addWidget(buildPreviewStage(), 0, Qt::AlignTop);
 
-    auto *left = new QWidget(columns);
+    auto *cards = new QWidget(columns);
+    auto *cardsLayout = new QHBoxLayout(cards);
+    cardsLayout->setContentsMargins(0, 0, 0, 0);
+    cardsLayout->setSpacing(10);
+    cardsLayout->setAlignment(Qt::AlignTop);
+
+    auto *left = new QWidget(cards);
     auto *leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(0, 0, 0, 0);
-    leftLayout->setSpacing(14);
+    leftLayout->setSpacing(10);
     leftLayout->addWidget(buildAvatarCard());
     leftLayout->addWidget(buildVoiceCard());
     leftLayout->addStretch(1);
 
-    auto *right = new QWidget(columns);
+    auto *right = new QWidget(cards);
     auto *rightLayout = new QVBoxLayout(right);
     rightLayout->setContentsMargins(0, 0, 0, 0);
-    rightLayout->setSpacing(14);
+    rightLayout->setSpacing(10);
     rightLayout->addWidget(buildScriptCard());
     rightLayout->addWidget(buildTemplateCard());
     rightLayout->addStretch(1);
 
-    body->addWidget(left, 104);
-    body->addWidget(right, 96);
+    cardsLayout->addWidget(left, 1);
+    cardsLayout->addWidget(right, 1);
+    body->addWidget(cards, 1);
     outer->addWidget(columns);
-    outer->addSpacing(12);
-
-    auto *tip = new QWidget(scrollContent);
-    tip->setObjectName(QStringLiteral("digitalStudioTip"));
-    tip->setStyleSheet(
-        QStringLiteral("#digitalStudioTip { background:%1; border:1px solid %2;"
-                       " border-radius:8px; }")
-            .arg(Theme::alpha(Theme::Surface1, 0.6).name(QColor::HexArgb),
-                 Theme::Border.name()));
-    auto *tipLayout = new QHBoxLayout(tip);
-    tipLayout->setContentsMargins(12, 9, 12, 9);
-    tipLayout->setSpacing(8);
-    tipLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 12,
-                                           Theme::Ai, tip), 0, Qt::AlignTop);
-    auto *tipLabel = Ui::label(
-        QStringLiteral("上传的视频形象会按 AI 文案逐句合成语音，由声音驱动口型，"
-                       "保留原视频的动作、机位与背景；文案只可由 AI 生成，"
-                       "可在生成前反复「换一版」，选好包装模板后再生成成片。"),
-        9, QFont::Normal, Theme::Text3, tip);
-    tipLabel->setWordWrap(true);
-    tipLayout->addWidget(tipLabel, 1);
-    outer->addWidget(tip);
     outer->addStretch(1);
 
     m_studioScroll = makeStudioScroll(scrollContent, m_studioScreen);
@@ -558,354 +575,478 @@ QWidget *DigitalPage::buildStudioHeader()
     return header;
 }
 
+QWidget *DigitalPage::buildPreviewStage()
+{
+    auto *card = new DigitalAvatarDropArea(
+        [this](const QStringList &paths) {
+            if (paths.isEmpty()) {
+                return;
+            }
+            if (!isDigitalVideoFile(paths.first())) {
+                emit toastRequested(QStringLiteral("请上传正脸视频（MP4 / MOV）"));
+                return;
+            }
+            const QFileInfo info(paths.first());
+            chooseAvatar(avatarFromFile(paths.first(), info.size(),
+                                        m_myAvatars.size()));
+        },
+        m_studioScreen);
+    card->setObjectName(QStringLiteral("digitalPreviewStage"));
+    card->setStyleSheet(
+        QStringLiteral("#digitalPreviewStage { background:%1; border:1px solid %2;"
+                       " border-radius:12px; }")
+            .arg(Theme::Surface1.name(), Theme::Border.name()));
+    card->setMinimumWidth(260);
+    card->setMaximumWidth(292);
+    card->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    auto *root = new QVBoxLayout(card);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    auto *header = new QWidget(card);
+    header->setFixedHeight(38);
+    auto *headerLayout = new QHBoxLayout(header);
+    headerLayout->setContentsMargins(12, 0, 12, 0);
+    headerLayout->setSpacing(7);
+    auto *iconHost = new QWidget(header);
+    iconHost->setFixedSize(20, 20);
+    iconHost->setObjectName(QStringLiteral("digitalPreviewIcon"));
+    iconHost->setStyleSheet(
+        QStringLiteral("#digitalPreviewIcon { background:%1;"
+                       " border:1px solid %2; border-radius:5px; }")
+            .arg(Studio::aiSoft().name(QColor::HexArgb),
+                 Theme::alpha(Theme::Ai, 0.30).name(QColor::HexArgb)));
+    auto *iconLayout = new QHBoxLayout(iconHost);
+    iconLayout->setContentsMargins(0, 0, 0, 0);
+    iconLayout->addWidget(Studio::iconLabel(Icons::Glyph::DigitalHuman, 12,
+                                             Theme::Ai, iconHost),
+                          0, Qt::AlignCenter);
+    auto *liveDot = new QWidget(iconHost);
+    liveDot->setFixedSize(6, 6);
+    liveDot->move(15, -1);
+    liveDot->setStyleSheet(QStringLiteral("background:%1;border-radius:3px;")
+                               .arg(Theme::Ai.name()));
+    liveDot->show();
+    liveDot->raise();
+    headerLayout->addWidget(iconHost, 0, Qt::AlignVCenter);
+    headerLayout->addWidget(Ui::label(QStringLiteral("数字人预览"), 11,
+                                       QFont::DemiBold, Theme::Text1, header),
+                            0, Qt::AlignVCenter);
+    headerLayout->addStretch(1);
+    auto *ratioPill = new QLabel(
+        QStringLiteral("%1 · %2")
+            .arg(m_project.ratio, ratioDimensions(m_project.ratio)),
+        header);
+    ratioPill->setFont(Theme::monoFont(8));
+    ratioPill->setStyleSheet(
+        QStringLiteral("color:%1; background:%2; border:1px solid %3;"
+                       " border-radius:4px; padding:1px 5px;")
+            .arg(Theme::Primary.name(),
+                 Theme::alpha(Theme::Primary, 0.14).name(QColor::HexArgb),
+                 Theme::alpha(Theme::Primary, 0.30).name(QColor::HexArgb)));
+    ratioPill->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    headerLayout->addWidget(ratioPill, 0, Qt::AlignVCenter);
+    root->addWidget(header);
+    root->addWidget(Ui::separator(false, card));
+
+    auto *bodyWidget = new QWidget(card);
+    auto *body = new QVBoxLayout(bodyWidget);
+    body->setContentsMargins(10, 10, 10, 8);
+    body->setSpacing(0);
+    root->addWidget(bodyWidget);
+
+    const int posterWidth = 272;
+    const int posterHeight = m_project.ratio == QLatin1String("9:16")
+        ? qRound(posterWidth * 16.0 / 9.0)
+        : qRound(posterWidth * 9.0 / 16.0);
+    m_studioPreviewPoster = nullptr;
+    m_studioPreviewVoice = nullptr;
+    const DigitalVoice currentVoice =
+        getVoice(m_project.voiceId, m_project.clonedVoices);
+
+    if (!hasAvatar()) {
+        auto *empty = new QWidget(card);
+        empty->setFixedSize(posterWidth, qMax(220, posterHeight));
+        empty->setObjectName(QStringLiteral("digitalPreviewEmpty"));
+        empty->setStyleSheet(
+            QStringLiteral("#digitalPreviewEmpty { background:%1;"
+                           " border:1px dashed %2; border-radius:16px; }")
+                .arg(QColor(QStringLiteral("#0B0C10")).name(),
+                     Theme::alpha(Theme::BorderStrong, 0.65)
+                         .name(QColor::HexArgb)));
+        auto *emptyLayout = new QVBoxLayout(empty);
+        emptyLayout->setContentsMargins(18, 18, 18, 18);
+        emptyLayout->setSpacing(0);
+        emptyLayout->setAlignment(Qt::AlignCenter);
+        auto *iconHost2 = new QWidget(empty);
+        iconHost2->setFixedSize(48, 48);
+        auto *iconCircle = DigitalUi::iconCircle(
+            Icons::Glyph::Film, 48, Theme::Text2, Theme::Surface2,
+            Theme::BorderStrong, iconHost2);
+        iconCircle->move(0, 0);
+        auto *sparkle = new QWidget(iconHost2);
+        sparkle->setFixedSize(19, 19);
+        sparkle->move(32, 32);
+        sparkle->setObjectName(QStringLiteral("digitalPreviewSparkle"));
+        sparkle->setStyleSheet(
+            QStringLiteral("#digitalPreviewSparkle { background:#1B1509;"
+                           " border:1px solid %1; border-radius:9px; }")
+                .arg(Theme::alpha(Theme::Ai, 0.35).name(QColor::HexArgb)));
+        auto *sparkleLayout = new QHBoxLayout(sparkle);
+        sparkleLayout->setContentsMargins(0, 0, 0, 0);
+        sparkleLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 9,
+                                                    Theme::Ai, sparkle),
+                                 0, Qt::AlignCenter);
+        sparkle->raise();
+        emptyLayout->addWidget(iconHost2, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(12);
+        emptyLayout->addWidget(Ui::label(QStringLiteral("上传正脸视频"), 12,
+                                          QFont::DemiBold, Theme::Text1,
+                                          empty),
+                               0, Qt::AlignHCenter);
+        auto *hint = Ui::label(
+            QStringLiteral("支持 MP4 / MOV · 建议 5–15 秒\n"
+                           "1080×1920 竖屏 · 正脸清晰、光线均匀"),
+            9, QFont::Normal, Theme::Text3, empty);
+        hint->setAlignment(Qt::AlignCenter);
+        emptyLayout->addSpacing(4);
+        emptyLayout->addWidget(hint, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(12);
+        auto *upload = new Button(QStringLiteral("上传视频"), Button::Primary,
+                                  empty);
+        upload->setCompact(true);
+        upload->setLeadingGlyph(Icons::Glyph::Upload);
+        upload->setFixedWidth(178);
+        connect(upload, &QAbstractButton::clicked, this,
+                &DigitalPage::uploadAvatar);
+        emptyLayout->addWidget(upload, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(6);
+        auto *sample = new Button(QStringLiteral("使用示例形象"),
+                                  Button::Default, empty);
+        sample->setCompact(true);
+        sample->setLeadingGlyph(Icons::Glyph::Play);
+        sample->setFixedWidth(178);
+        connect(sample, &QAbstractButton::clicked, this, [this] {
+            chooseAvatar(demoAvatar());
+        });
+        emptyLayout->addWidget(sample, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(12);
+        auto *features = new QWidget(empty);
+        auto *featuresLayout = new QHBoxLayout(features);
+        featuresLayout->setContentsMargins(0, 0, 0, 0);
+        featuresLayout->setSpacing(10);
+        featuresLayout->addStretch(1);
+        for (const QString &item :
+             {QStringLiteral("视频驱动"), QStringLiteral("口型自动同步"),
+              QStringLiteral("表情自然驱动")}) {
+            auto *feature = new QWidget(features);
+            auto *featureLayout = new QHBoxLayout(feature);
+            featureLayout->setContentsMargins(0, 0, 0, 0);
+            featureLayout->setSpacing(3);
+            featureLayout->addWidget(Studio::iconLabel(
+                                         Icons::Glyph::Check, 8,
+                                         Theme::Success, feature),
+                                     0, Qt::AlignVCenter);
+            featureLayout->addWidget(Ui::label(item, 8, QFont::Normal,
+                                                Theme::Text3, feature));
+            featuresLayout->addWidget(feature);
+        }
+        featuresLayout->addStretch(1);
+        emptyLayout->addWidget(features);
+        body->addWidget(empty, 0, Qt::AlignHCenter);
+    } else {
+        const DigitalAvatar avatar = m_project.avatar;
+        auto *posterHost = new QWidget(card);
+        posterHost->setFixedSize(posterWidth, posterHeight);
+        auto *posterGrid = new QGridLayout(posterHost);
+        posterGrid->setContentsMargins(0, 0, 0, 0);
+        auto *poster = new Studio::DigitalPosterWidget(posterHost);
+        poster->setFixedSize(posterWidth, posterHeight);
+        const DigitalTemplate tmpl = getTemplate(m_project.templateId);
+        const QStringList lines = scriptLines(m_project.script);
+        QString topic = lines.value(0);
+        topic = topic.split(QRegularExpression(QStringLiteral("[，,：:；;]"))).value(0).trimmed();
+        Studio::DigitalPosterSpec spec;
+        spec.templateId = tmpl.id;
+        spec.look = avatar.look;
+        spec.title = topic.isEmpty() ? tmpl.headline
+                                     : shortCaption(topic, 16);
+        spec.caption = lines.size() > 1
+            ? shortCaption(lines.at(1), 20)
+            : tmpl.caption;
+        const QStringList keywordPool = keywords(m_project.script, tmpl);
+        for (const QString &keyword : keywordPool) {
+            if (spec.caption.contains(keyword)) {
+                spec.highlight = keyword;
+                break;
+            }
+        }
+        spec.avatarName = avatar.name;
+        const QString speedNote =
+            qFuzzyCompare(clampVoiceSpeed(m_project.voiceSpeed), 1.0)
+                ? QString()
+                : QStringLiteral(" · %1 语速")
+                      .arg(voiceSpeedLabel(m_project.voiceSpeed));
+        spec.voiceName = currentVoice.name + speedNote;
+        spec.ratio = m_project.ratio;
+        spec.timecode = scriptStats(m_project.script, m_project.voiceSpeed).chars > 0
+            ? scriptStats(m_project.script, m_project.voiceSpeed).durationLabel
+            : QStringLiteral("00:00");
+        spec.size = m_project.ratio == QLatin1String("9:16") ? 1 : 0;
+        spec.progress = -1;
+        poster->setSpec(spec);
+        posterGrid->addWidget(poster, 0, 0);
+        auto *preview = new QToolButton(posterHost);
+        preview->setFixedSize(44, 44);
+        preview->setCursor(Qt::PointingHandCursor);
+        preview->setIconSize(QSize(16, 16));
+        preview->setStyleSheet(
+            QStringLiteral("QToolButton { background:rgba(0,0,0,130);"
+                           " border:1px solid rgba(255,255,255,80);"
+                           " border-radius:22px; }"
+                           "QToolButton:hover { background:rgba(0,0,0,180); }"));
+        preview->setIcon(Icons::glyphIcon(Icons::Glyph::Play, Qt::white, 16, 2.2));
+        preview->setToolTip(QStringLiteral("预览数字人形象"));
+        connect(preview, &QToolButton::clicked, this,
+                &DigitalPage::previewAvatar);
+        posterGrid->addWidget(preview, 0, 0, Qt::AlignCenter);
+        m_studioPreviewPoster = poster;
+        body->addWidget(posterHost, 0, Qt::AlignHCenter);
+    }
+
+    body->addSpacing(10);
+    auto *specGridHost = new QWidget(card);
+    auto *specGrid = new QGridLayout(specGridHost);
+    specGrid->setContentsMargins(0, 8, 0, 0);
+    specGrid->setHorizontalSpacing(10);
+    specGrid->setVerticalSpacing(4);
+    auto addSpec = [specGridHost](QGridLayout *grid, int row, int col,
+                                  const QString &label, QWidget *value) {
+        auto *cell = new QWidget(specGridHost);
+        auto *cellLayout = new QHBoxLayout(cell);
+        cellLayout->setContentsMargins(0, 0, 0, 0);
+        cellLayout->setSpacing(4);
+        cellLayout->addWidget(Ui::label(label, 8, QFont::Normal,
+                                         Theme::Text3, cell));
+        cellLayout->addStretch(1);
+        cellLayout->addWidget(value, 0, Qt::AlignVCenter);
+        grid->addWidget(cell, row, col);
+    };
+    addSpec(specGrid, 0, 0, QStringLiteral("画幅"),
+            DigitalUi::monoLabel(QStringLiteral("%1 · %2")
+                                     .arg(m_project.ratio,
+                                          ratioDimensions(m_project.ratio)),
+                                 8, Theme::Text2, specGridHost));
+    addSpec(specGrid, 0, 1, QStringLiteral("模板"),
+            Ui::label(getTemplate(m_project.templateId).name, 8,
+                      QFont::Normal, Theme::Text2, specGridHost));
+    auto *avatarValue = new QWidget(specGridHost);
+    auto *avatarValueLayout = new QHBoxLayout(avatarValue);
+    avatarValueLayout->setContentsMargins(0, 0, 0, 0);
+    avatarValueLayout->setSpacing(4);
+    if (hasAvatar()) {
+        auto *dot = new QWidget(avatarValue);
+        dot->setFixedSize(6, 6);
+        dot->setStyleSheet(QStringLiteral("background:%1;border-radius:3px;")
+                               .arg(m_project.avatar.accent.name()));
+        avatarValueLayout->addWidget(dot, 0, Qt::AlignVCenter);
+        avatarValueLayout->addWidget(Ui::label(
+            QStringLiteral("%1 · %2")
+                .arg(m_project.avatar.name,
+                     m_project.avatar.preset ? QStringLiteral("视频驱动")
+                                             : QStringLiteral("我的形象")),
+            8, QFont::Normal, Theme::Text2, avatarValue));
+    } else {
+        avatarValueLayout->addWidget(Ui::label(QStringLiteral("未选择"), 8,
+                                                QFont::Normal, Theme::Text3,
+                                                avatarValue));
+    }
+    addSpec(specGrid, 1, 0, QStringLiteral("形象"), avatarValue);
+    m_studioPreviewVoice = new ElidedLabel(
+        currentVoice.name
+            + (qFuzzyCompare(clampVoiceSpeed(m_project.voiceSpeed), 1.0)
+                   ? QString()
+                   : QStringLiteral(" · %1× 语速")
+                         .arg(clampVoiceSpeed(m_project.voiceSpeed), 0, 'f',
+                              1)),
+        specGridHost);
+    m_studioPreviewVoice->setPixelSize(8);
+    m_studioPreviewVoice->setTextColor(Theme::Text2);
+    m_studioPreviewVoice->setToolTip(m_studioPreviewVoice->text());
+    addSpec(specGrid, 1, 1, QStringLiteral("配音"), m_studioPreviewVoice);
+    body->addWidget(specGridHost);
+
+    auto *footerRow = new QWidget(card);
+    auto *footerLayout = new QHBoxLayout(footerRow);
+    footerLayout->setContentsMargins(0, 8, 0, 0);
+    footerLayout->setSpacing(5);
+    footerLayout->addWidget(new StatusDot(4, Theme::Success, footerRow), 0,
+                            Qt::AlignVCenter);
+    auto *status = new ElidedLabel(
+        QStringLiteral("%1 成片按 %2 输出 · %3")
+            .arg(m_project.ratio, ratioDimensions(m_project.ratio),
+                 m_project.ratio == QLatin1String("9:16")
+                     ? QStringLiteral("适合抖音 / 视频号")
+                     : QStringLiteral("适合 B 站 / 横屏")),
+        footerRow);
+    status->setPixelSize(8);
+    status->setTextColor(Theme::Text3);
+    footerLayout->addWidget(status, 1);
+    if (hasAvatar()) {
+        auto *previewLink = new LinkLabel(QStringLiteral("预览形象"), footerRow);
+        previewLink->setPixelSize(8);
+        previewLink->setLeadingGlyph(Icons::Glyph::Play, 8);
+        previewLink->setTextColor(Theme::Text3);
+        previewLink->setHoverColor(Theme::Primary);
+        previewLink->setUnderlineOnHover(false);
+        connect(previewLink, &QAbstractButton::clicked, this,
+                &DigitalPage::previewAvatar);
+        footerLayout->addWidget(previewLink, 0, Qt::AlignVCenter);
+    }
+    body->addWidget(footerRow);
+    return card;
+}
+
 QWidget *DigitalPage::buildAvatarCard()
 {
     auto *card = new Studio::SectionCard(Icons::Glyph::DigitalHuman,
                                           QStringLiteral("数字人形象"),
                                           m_studioScreen);
-    QString avatarMeta = QStringLiteral("必填 · 预置数字人或上传视频");
+    QString avatarMeta = QStringLiteral("必填 · 上传正脸视频");
     if (hasAvatar()) {
-        if (m_project.avatar.sample) {
-            avatarMeta = QStringLiteral("%1 · 示例形象")
-                             .arg(m_project.avatar.name);
-        } else {
-            avatarMeta = QStringLiteral("%1 · %2")
-                             .arg(m_project.avatar.name,
-                                  m_project.avatar.preset
-                                      ? (avatarReady()
-                                             ? QStringLiteral("预置数字人")
-                                             : QStringLiteral("预置数字人 · 待下载"))
-                                      : QStringLiteral("视频形象"));
-        }
+        avatarMeta = QStringLiteral("%1 · %2")
+                         .arg(m_project.avatar.name,
+                              m_project.avatar.preset ? QStringLiteral("视频驱动")
+                                                      : QStringLiteral("我的形象"));
     }
     card->setMeta(avatarMeta);
-    auto *upload = new Button(hasAvatar() ? QStringLiteral("替换视频")
-                                          : QStringLiteral("上传视频"),
-                              Button::Ghost, card);
+    auto *upload = new Button(QStringLiteral("上传视频"), Button::Ghost, card);
     upload->setCompact(true);
     upload->setLeadingGlyph(Icons::Glyph::Upload);
+    upload->setToolTip(QStringLiteral("上传正脸视频，自动保存到我的形象"));
     connect(upload, &QAbstractButton::clicked, this,
             &DigitalPage::uploadAvatar);
     card->headerLayout()->addWidget(upload);
     card->setBodyMargins(QMargins(12, 12, 12, 12));
     auto *body = card->bodyLayout();
 
-    if (hasAvatar()) {
-        auto *hint = new QWidget(card);
-        auto *hintLayout = new QHBoxLayout(hint);
-        hintLayout->setContentsMargins(0, 0, 0, 8);
-        hintLayout->setSpacing(4);
-        hintLayout->addWidget(Studio::iconLabel(
-            Icons::Glyph::Film, 10, Theme::alpha(Theme::Ai, 0.8), hint));
-        auto *hintLabel = Ui::label(
-            QStringLiteral("视频驱动形象 · 只换口型，保留原片动作与镜头"), 8,
-            QFont::Normal, Theme::Text3, hint);
-        hintLayout->addWidget(hintLabel, 1);
-        body->addWidget(hint);
+    // 形象库页签：预置形象 / 我的形象，两页共用同一套滚动与选中规则。
+    auto makeAssetTabs = [this, card]() -> QWidget * {
+        auto *host = new QWidget(card);
+        auto *layout = new QVBoxLayout(host);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        auto *tabs = new DigitalUi::TabBar(
+            {QStringLiteral("预置形象"), QStringLiteral("我的形象")},
+            {int(presetAvatars().size()), int(m_myAvatars.size())}, host);
+        tabs->setCurrentIndex(m_avatarTab == 1 ? 1 : 0);
+        connect(tabs, &DigitalUi::TabBar::currentChanged, this,
+                [this](int index) {
+                    if (m_avatarTab == index) {
+                        return;
+                    }
+                    m_avatarTab = index;
+                    rebuildStudio();
+                });
+        layout->addWidget(tabs);
+        layout->addSpacing(8);
 
-        auto *scene = new QWidget(card);
-        scene->setFixedHeight(182);
-        auto *grid = new QGridLayout(scene);
-        grid->setContentsMargins(0, 0, 0, 0);
-        auto *sceneView = new Studio::DigitalStudioSceneView(scene);
-        sceneView->setLook(m_project.avatar.look);
-        if (!m_project.avatar.thumbnailPath.isEmpty()) {
-            sceneView->setFrameImage(QImage(m_project.avatar.thumbnailPath));
-        }
-        grid->addWidget(sceneView, 0, 0);
-        auto *sceneOverlay = new QWidget(scene);
-        sceneOverlay->setStyleSheet(QStringLiteral("background:transparent;"));
-        auto *sceneLayout = new QVBoxLayout(sceneOverlay);
-        sceneLayout->setContentsMargins(8, 8, 8, 8);
-        sceneLayout->setSpacing(0);
-        auto *topRow = new QWidget(sceneOverlay);
-        auto *topLayout = new QHBoxLayout(topRow);
-        topLayout->setContentsMargins(0, 0, 0, 0);
-        topLayout->setSpacing(5);
-        topLayout->addWidget(overlayPill(QStringLiteral("数字人形象"),
-                                         QColor(QStringLiteral("#FFB224")),
-                                         Icons::Glyph::Close, Theme::Ai, topRow,
-                                         8),
-                             0, Qt::AlignVCenter);
-        if (m_project.avatar.preset) {
-            topLayout->addWidget(
-                overlayPill(m_project.avatar.sample
-                                ? QStringLiteral("示例形象")
-                                : QStringLiteral("预置数字人"),
-                            QColor(), Icons::Glyph::Close, Theme::Text3, topRow,
-                            8),
-                0, Qt::AlignVCenter);
-        }
-        topLayout->addStretch(1);
-        auto *resolution = new QWidget(topRow);
-        resolution->setObjectName(QStringLiteral("digitalResolutionPill"));
-        resolution->setStyleSheet(
-            QStringLiteral("#digitalResolutionPill { background:rgba(0,0,0,140);"
-                           " border-radius:4px; }"));
-        auto *resolutionLayout = new QHBoxLayout(resolution);
-        resolutionLayout->setContentsMargins(6, 1, 6, 1);
-        resolutionLayout->addWidget(DigitalUi::monoLabel(
-            m_project.avatar.resolution.isEmpty()
-                ? (m_project.avatar.preset ? QStringLiteral("预置")
-                                           : QStringLiteral("本地"))
-                : m_project.avatar.resolution,
-            9, QColor(255, 255, 255, 217), resolution));
-        topLayout->addWidget(resolution, 0, Qt::AlignVCenter);
-        sceneLayout->addWidget(topRow);
-        sceneLayout->addStretch(1);
-        auto *bottomRow = new QWidget(sceneOverlay);
-        auto *bottomLayout = new QHBoxLayout(bottomRow);
-        bottomLayout->setContentsMargins(0, 0, 0, 0);
-        bottomLayout->setSpacing(6);
-        QString previewText = QStringLiteral("预览形象");
-        Icons::Glyph previewGlyph = Icons::Glyph::Play;
-        bool previewEnabled = true;
-        const bool downloadingThis =
-            avatarDownloading() && m_avatarDownloadingId == m_project.avatar.id;
-        if (m_project.avatar.sample) {
-            previewText = QStringLiteral("示例形象");
-            previewEnabled = false;
-        } else if (m_project.avatar.preset && !avatarReady()) {
-            previewEnabled = !downloadingThis;
-            if (downloadingThis) {
-                previewText = QStringLiteral("下载中…");
-                previewGlyph = Icons::Glyph::Film;
-            } else if (!m_avatarDownloadError.isEmpty()) {
-                previewText = QStringLiteral("重试下载");
-                previewGlyph = Icons::Glyph::Download;
-            } else {
-                previewText = QStringLiteral("下载形象");
-                previewGlyph = Icons::Glyph::Download;
+        auto makeScroll = [host](QWidget *content, int rows) {
+            auto *scroll = new QScrollArea(host);
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setWidgetResizable(true);
+            scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+            scroll->setStyleSheet(QStringLiteral(
+                "QScrollArea { background: transparent; border: none; }"
+                "QScrollArea > QWidget > QWidget { background: transparent; }"));
+            scroll->viewport()->setAutoFillBackground(false);
+            const int rowHeight = 34;
+            const int gap = 6;
+            const int height =
+                qMin(120, qMax(1, rows) * rowHeight
+                              + qMax(0, rows - 1) * gap);
+            scroll->setFixedHeight(height);
+            scroll->setWidget(content);
+            return scroll;
+        };
+
+        if (m_avatarTab == 0) {
+            auto *content = new QWidget;
+            auto *grid = new QGridLayout(content);
+            grid->setContentsMargins(0, 0, 0, 0);
+            grid->setHorizontalSpacing(6);
+            grid->setVerticalSpacing(6);
+            grid->setAlignment(Qt::AlignTop);
+            const QVector<DigitalAvatar> &presets = presetAvatars();
+            for (int index = 0; index < presets.size(); ++index) {
+                const DigitalAvatar avatar = presets.at(index);
+                auto *tile = new DigitalUi::AvatarPresetTile(
+                    avatar, avatar.id == m_project.avatar.id, content);
+                connect(tile, &QAbstractButton::clicked, this,
+                        [this, avatar] { chooseAvatar(avatar); });
+                grid->addWidget(tile, index / 3, index % 3);
             }
+            for (int column = 0; column < 3; ++column) {
+                grid->setColumnStretch(column, 1);
+            }
+            layout->addWidget(
+                makeScroll(content, (presets.size() + 2) / 3));
+        } else if (m_myAvatars.isEmpty()) {
+            auto *empty = new QWidget(host);
+            empty->setObjectName(QStringLiteral("digitalMyAvatarEmpty"));
+            empty->setStyleSheet(
+                QStringLiteral("#digitalMyAvatarEmpty { background:%1;"
+                               " border:1px dashed %2; border-radius:7px; }")
+                    .arg(Theme::alpha(Theme::Surface2, 0.20)
+                             .name(QColor::HexArgb),
+                         Theme::alpha(Theme::BorderStrong, 0.6)
+                             .name(QColor::HexArgb)));
+            auto *emptyLayout = new QHBoxLayout(empty);
+            emptyLayout->setContentsMargins(10, 8, 10, 8);
+            emptyLayout->setSpacing(8);
+            auto *iconHost = new QWidget(empty);
+            iconHost->setFixedSize(24, 24);
+            auto *icon = DigitalUi::iconCircle(
+                Icons::Glyph::DigitalHuman, 24, Theme::Text3, Theme::Surface1,
+                Theme::Border, iconHost);
+            icon->move(0, 0);
+            emptyLayout->addWidget(iconHost, 0, Qt::AlignVCenter);
+            auto *text = Ui::label(
+                QStringLiteral("还没有我的形象 · 上传后会自动保存，可直接选择"),
+                9, QFont::Normal, Theme::Text3, empty);
+            text->setWordWrap(true);
+            emptyLayout->addWidget(text, 1);
+            layout->addWidget(empty);
+        } else {
+            auto *content = new QWidget;
+            auto *grid = new QGridLayout(content);
+            grid->setContentsMargins(0, 0, 0, 0);
+            grid->setHorizontalSpacing(6);
+            grid->setVerticalSpacing(6);
+            grid->setAlignment(Qt::AlignTop);
+            for (int index = 0; index < m_myAvatars.size(); ++index) {
+                const DigitalAvatar avatar = m_myAvatars.at(index);
+                auto *tile = new DigitalUi::MyAvatarTile(
+                    avatar, avatar.id == m_project.avatar.id, content);
+                connect(tile, &DigitalUi::MyAvatarTile::selectRequested, this,
+                        [this, avatar] { chooseAvatar(avatar); });
+                connect(tile, &DigitalUi::MyAvatarTile::renameRequested, this,
+                        [this, avatar] { promptRenameMyAvatar(avatar); });
+                connect(tile, &DigitalUi::MyAvatarTile::removeRequested, this,
+                        [this, avatar] { removeMyAvatar(avatar); });
+                grid->addWidget(tile, index / 2, index % 2);
+            }
+            for (int column = 0; column < 2; ++column) {
+                grid->setColumnStretch(column, 1);
+            }
+            layout->addWidget(
+                makeScroll(content, (m_myAvatars.size() + 1) / 2));
         }
-        auto *preview = new Button(previewText, Button::Default, bottomRow);
-        preview->setCompact(true);
-        preview->setLeadingGlyph(previewGlyph);
-        preview->setFixedHeight(24);
-        preview->setEnabled(previewEnabled);
-        connect(preview, &QAbstractButton::clicked, this,
-                &DigitalPage::previewAvatar);
-        bottomLayout->addWidget(preview, 0, Qt::AlignVCenter);
-        bottomLayout->addStretch(1);
-        auto *status = new QWidget(bottomRow);
-        status->setObjectName(QStringLiteral("digitalFaceStatus"));
-        status->setStyleSheet(
-            QStringLiteral("#digitalFaceStatus { background:rgba(0,0,0,115);"
-                           " border:1px solid rgba(255,255,255,38);"
-                           " border-radius:4px; }"));
-        auto *statusLayout = new QHBoxLayout(status);
-        statusLayout->setContentsMargins(6, 1, 6, 1);
-        statusLayout->setSpacing(4);
-        statusLayout->addWidget(Studio::iconLabel(Icons::Glyph::FaceScan, 10,
-                                                  QColor(QStringLiteral("#FFB224")),
-                                                  status));
-        statusLayout->addWidget(Ui::label(QStringLiteral("口型 · 待生成"), 8,
-                                          QFont::Normal,
-                                          QColor(255, 255, 255, 179), status));
-        bottomLayout->addWidget(status, 0, Qt::AlignVCenter);
-        sceneLayout->addWidget(bottomRow);
-        grid->addWidget(sceneOverlay, 0, 0);
-        body->addWidget(scene);
-        body->addSpacing(8);
+        return host;
+    };
 
-        auto *infoRow = new QWidget(card);
-        auto *infoLayout = new QHBoxLayout(infoRow);
-        infoLayout->setContentsMargins(0, 0, 0, 0);
-        infoLayout->setSpacing(8);
-        auto *infoTexts = new QVBoxLayout;
-        infoTexts->setContentsMargins(0, 0, 0, 0);
-        infoTexts->setSpacing(1);
-        auto *nameRow = new QHBoxLayout;
-        nameRow->setContentsMargins(0, 0, 0, 0);
-        nameRow->setSpacing(5);
-        auto *name = new ElidedLabel(m_project.avatar.name, infoRow);
-        name->setPixelSize(11);
-        name->setFontWeight(QFont::Medium);
-        name->setTextColor(Theme::Text1);
-        nameRow->addWidget(name);
-        if (!m_project.avatar.gender.isEmpty()) {
-            nameRow->addWidget(
-                Studio::tagLabel(m_project.avatar.gender, Theme::Text2,
-                                 Theme::Surface3, 8, infoRow));
-        }
-        nameRow->addWidget(Studio::tagLabel(QStringLiteral("视频驱动"),
-                                             Theme::Text2, Theme::Surface3, 8,
-                                             infoRow));
-        nameRow->addStretch(1);
-        infoTexts->addLayout(nameRow);
-        m_avatarDownloadMeta = Ui::label(avatarMetaText(), 9, QFont::Normal,
-                                         Theme::Text3, infoRow);
-        infoTexts->addWidget(m_avatarDownloadMeta);
-        infoLayout->addLayout(infoTexts, 1);
-        auto *remove = new LinkLabel(QStringLiteral("移除"), infoRow);
-        remove->setPixelSize(9);
-        remove->setLeadingGlyph(Icons::Glyph::Trash, 10);
-        remove->setTextColor(Theme::Text3);
-        remove->setHoverColor(Theme::Danger);
-        remove->setUnderlineOnHover(false);
-        connect(remove, &QAbstractButton::clicked, this,
-                &DigitalPage::removeAvatar);
-        infoLayout->addWidget(remove, 0, Qt::AlignVCenter);
-        body->addWidget(infoRow);
-        body->addSpacing(10);
-        body->addWidget(Ui::separator(false, card));
-        body->addSpacing(10);
-
-        auto *presetHead = new QWidget(card);
-        auto *presetHeadLayout = new QHBoxLayout(presetHead);
-        presetHeadLayout->setContentsMargins(0, 0, 0, 6);
-        presetHeadLayout->setSpacing(8);
-        presetHeadLayout->addWidget(Ui::label(QStringLiteral("预置数字人"), 9,
-                                               QFont::Normal, Theme::Text3,
-                                               presetHead));
-        auto *presetHint = new ElidedLabel(
-            QStringLiteral("点击切换，所选形象在上方实时预览"), presetHead);
-        presetHint->setPixelSize(9);
-        presetHint->setTextColor(Theme::alpha(Theme::Text3, 0.7));
-        presetHeadLayout->addWidget(presetHint, 1);
-        const int presetCount = presetAvatars().size();
-        if (presetCount > kQuickPresetCount) {
-            auto *libraryButton = new DigitalUi::PresetLibraryButton(
-                presetCount, presetHead);
-            connect(libraryButton, &QAbstractButton::clicked, this,
-                    &DigitalPage::openAvatarPicker);
-            presetHeadLayout->addWidget(libraryButton, 0, Qt::AlignVCenter);
-        }
-        body->addWidget(presetHead);
-        auto *presetGridHost = new QWidget(card);
-        auto *presetGrid = new QGridLayout(presetGridHost);
-        presetGrid->setContentsMargins(0, 0, 0, 0);
-        presetGrid->setHorizontalSpacing(6);
-        presetGrid->setVerticalSpacing(6);
-        const QVector<DigitalAvatar> presets =
-            quickPresetAvatars(m_project.avatar);
-        for (int index = 0; index < presets.size(); ++index) {
-            const DigitalAvatar avatar = presets.at(index);
-            auto *tile = new DigitalUi::AvatarPresetTile(
-                avatar, avatar.id == m_project.avatar.id, presetGridHost);
-            connect(tile, &QAbstractButton::clicked, this,
-                    [this, avatar] { chooseAvatar(avatar); });
-            presetGrid->addWidget(tile, 0, index);
-            presetGrid->setColumnStretch(index, 1);
-        }
-        body->addWidget(presetGridHost);
-        return card;
-    }
-
-    auto *drop = new DigitalUi::DashedDropArea(card);
-    drop->setMinimumHeight(196);
-    auto *dropLayout = drop->contentLayout();
-    dropLayout->setSpacing(0);
-    dropLayout->addWidget(makeFilmBadgeIcon(drop), 0, Qt::AlignHCenter);
-    dropLayout->addSpacing(10);
-    auto *dropTitle = Ui::label(
-        QStringLiteral("上传一段正脸视频，生成数字人"), 13, QFont::DemiBold,
-        Theme::Text1, drop);
-    dropTitle->setAlignment(Qt::AlignCenter);
-    dropLayout->addWidget(dropTitle);
-    dropLayout->addSpacing(3);
-    auto *dropDescription = Ui::label(
-        QStringLiteral("支持 MP4 / MOV，建议 5–15 秒、正脸清晰、光线均匀。"
-                       "AI 会按你选择的声音逐帧替换口型，保留原视频的动作、机位与背景。"),
-        10, QFont::Normal, Theme::Text3, drop);
-    dropDescription->setWordWrap(true);
-    dropDescription->setAlignment(Qt::AlignCenter);
-    dropDescription->setMaximumWidth(370);
-    dropLayout->addWidget(dropDescription);
-    dropLayout->addSpacing(10);
-    auto *dropButtons = new QWidget(drop);
-    auto *dropButtonLayout = new QHBoxLayout(dropButtons);
-    dropButtonLayout->setContentsMargins(0, 0, 0, 0);
-    dropButtonLayout->setSpacing(8);
-    dropButtonLayout->addStretch(1);
-    auto *uploadButton = new Button(QStringLiteral("上传视频"), Button::Primary,
-                                    dropButtons);
-    uploadButton->setCompact(true);
-    uploadButton->setLeadingGlyph(Icons::Glyph::Upload);
-    connect(uploadButton, &QAbstractButton::clicked, this,
-            &DigitalPage::uploadAvatar);
-    dropButtonLayout->addWidget(uploadButton);
-    dropButtonLayout->addStretch(1);
-    dropLayout->addWidget(dropButtons);
-    dropLayout->addSpacing(10);
-    auto *checks = new QWidget(drop);
-    auto *checksLayout = new QHBoxLayout(checks);
-    checksLayout->setContentsMargins(0, 0, 0, 0);
-    checksLayout->setSpacing(14);
-    checksLayout->addStretch(1);
-    for (const QString &item :
-         {QStringLiteral("视频驱动"), QStringLiteral("口型自动同步"),
-          QStringLiteral("口型逐帧对齐")}) {
-        auto *check = new QWidget(checks);
-        auto *checkLayout = new QHBoxLayout(check);
-        checkLayout->setContentsMargins(0, 0, 0, 0);
-        checkLayout->setSpacing(4);
-        checkLayout->addWidget(Studio::iconLabel(Icons::Glyph::Check, 10,
-                                                  Theme::Success, check));
-        checkLayout->addWidget(Ui::label(item, 9, QFont::Normal, Theme::Text3,
-                                          check));
-        checksLayout->addWidget(check);
-    }
-    checksLayout->addStretch(1);
-    dropLayout->addWidget(checks);
-    connect(drop, &DigitalUi::DashedDropArea::filesDropped, this,
-            [this](const QStringList &paths) {
-                if (paths.isEmpty()) {
-                    return;
-                }
-                if (!isDigitalVideoFile(paths.first())) {
-                    emit toastRequested(
-                        QStringLiteral("请上传正脸视频（MP4 / MOV）"));
-                    return;
-                }
-                const QFileInfo info(paths.first());
-                const DigitalAvatar avatar =
-                    avatarFromFile(paths.first(), info.size(), 0);
-                chooseAvatar(avatar);
-            });
-    body->addWidget(drop);
-    body->addSpacing(10);
-
-    auto *presetHead = new QWidget(card);
-    auto *presetHeadLayout = new QHBoxLayout(presetHead);
-    presetHeadLayout->setContentsMargins(0, 0, 0, 6);
-    presetHeadLayout->setSpacing(8);
-    presetHeadLayout->addWidget(Studio::iconLabel(Icons::Glyph::Plus, 10,
-                                                   Theme::Text3, presetHead),
-                                0, Qt::AlignVCenter);
-    presetHeadLayout->addWidget(Ui::label(
-        QStringLiteral("或选择预置数字人"), 9, QFont::Normal, Theme::Text3,
-        presetHead));
-    auto *presetHint = new ElidedLabel(
-        QStringLiteral("无需上传 · 选择后在形象区域预览"), presetHead);
-    presetHint->setPixelSize(9);
-    presetHint->setTextColor(Theme::alpha(Theme::Text3, 0.7));
-    presetHeadLayout->addWidget(presetHint, 1);
-    const int presetCount = presetAvatars().size();
-    if (presetCount > kQuickPresetCount) {
-        auto *libraryButton =
-            new DigitalUi::PresetLibraryButton(presetCount, presetHead);
-        connect(libraryButton, &QAbstractButton::clicked, this,
-                &DigitalPage::openAvatarPicker);
-        presetHeadLayout->addWidget(libraryButton, 0, Qt::AlignVCenter);
-    }
-    body->addWidget(presetHead);
-    auto *presetGridHost = new QWidget(card);
-    auto *presetGrid = new QGridLayout(presetGridHost);
-    presetGrid->setContentsMargins(0, 0, 0, 0);
-    presetGrid->setHorizontalSpacing(6);
-    presetGrid->setVerticalSpacing(6);
-    const QVector<DigitalAvatar> presets = quickPresetAvatars(DigitalAvatar());
-    for (int index = 0; index < presets.size(); ++index) {
-        const DigitalAvatar avatar = presets.at(index);
-        auto *tile = new DigitalUi::AvatarPresetTile(avatar, false,
-                                                      presetGridHost);
-        connect(tile, &QAbstractButton::clicked, this,
-                [this, avatar] { chooseAvatar(avatar); });
-        presetGrid->addWidget(tile, 0, index);
-        presetGrid->setColumnStretch(index, 1);
-    }
-    body->addWidget(presetGridHost);
+    body->addWidget(makeAssetTabs());
     return card;
 }
 
@@ -917,234 +1058,400 @@ QWidget *DigitalPage::buildVoiceCard()
     const DigitalVoice voice = getVoice(m_project.voiceId,
                                         m_project.clonedVoices);
     card->setMeta(voice.cloned
-                      ? QStringLiteral("%1 · 我的克隆").arg(voice.name)
+                      ? QStringLiteral("%1 · 我的声音").arg(voice.name)
                       : QStringLiteral("%1 · %2").arg(voice.name, voice.label));
     card->setBodyMargins(QMargins(12, 12, 12, 12));
     auto *body = card->bodyLayout();
+    m_clonePlayButtons.clear();
+    m_voiceOptionTiles.clear();
 
-    auto *row = new QWidget(card);
-    row->setObjectName(QStringLiteral("digitalVoiceRow"));
-    row->setStyleSheet(
-        QStringLiteral("#digitalVoiceRow { background:%1; border:1px solid %2;"
-                       " border-radius:8px; }")
-            .arg(Theme::alpha(Theme::Surface2, 0.45).name(QColor::HexArgb),
-                 Theme::Border.name()));
-    auto *rowLayout = new QHBoxLayout(row);
-    rowLayout->setContentsMargins(8, 8, 8, 8);
-    rowLayout->setSpacing(8);
-    auto *orbHost = new QWidget(row);
-    orbHost->setFixedSize(32, 32);
-    auto *orb = DigitalUi::voiceOrb(voice, 30, orbHost);
-    orb->move(0, 0);
-    auto *badge = DigitalUi::checkBadge(14, Theme::Primary, orbHost);
-    badge->move(18, 18);
-    badge->raise();
-    rowLayout->addWidget(orbHost, 0, Qt::AlignVCenter);
+    auto *tabs = new DigitalUi::TabBar(
+        {QStringLiteral("预置音色"), QStringLiteral("我的声音")},
+        {int(presetVoices().size()), int(m_project.clonedVoices.size())},
+        card);
+    tabs->setCurrentIndex(m_voiceTab == 1 ? 1 : 0);
+    connect(tabs, &DigitalUi::TabBar::currentChanged, this,
+            [this](int index) {
+                if (m_voiceTab == index) {
+                    return;
+                }
+                m_voiceTab = index;
+                rebuildStudio();
+            });
+    body->addWidget(tabs);
+    body->addSpacing(8);
 
-    auto *texts = new QVBoxLayout;
-    texts->setContentsMargins(0, 0, 0, 0);
-    texts->setSpacing(1);
-    auto *nameRow = new QHBoxLayout;
-    nameRow->setContentsMargins(0, 0, 0, 0);
-    nameRow->setSpacing(5);
-    auto *name = new ElidedLabel(voice.name, row);
-    name->setPixelSize(11);
-    name->setFontWeight(QFont::Medium);
-    name->setTextColor(Theme::Text1);
-    nameRow->addWidget(name);
-    if (voice.cloned) {
-        nameRow->addWidget(Studio::tagLabel(QStringLiteral("克隆"), Theme::Ai,
-                                             Studio::aiSoft(), 7, row));
-    } else if (voice.recommended) {
-        nameRow->addWidget(Studio::tagLabel(QStringLiteral("荐"), Theme::Ai,
-                                             Studio::aiSoft(), 7, row));
-    }
-    nameRow->addWidget(Ui::label(
-        voice.cloned ? QStringLiteral("我的克隆音色") : voice.scene, 9,
-        QFont::Normal, Theme::Text3, row));
-    nameRow->addStretch(1);
-    texts->addLayout(nameRow);
-    QStringList metaParts = {voice.language};
-    if (!voice.gender.isEmpty()) {
-        metaParts.append(voice.gender);
-    }
-    if (voice.cloned) {
-        metaParts.append(QStringLiteral("自动识别音色"));
-    }
-    if (!voice.cloneSource.isEmpty()) {
-        metaParts.append(QStringLiteral("样本：%1").arg(voice.cloneSource));
-    }
-    texts->addWidget(Ui::label(metaParts.join(QStringLiteral(" · ")), 9,
-                                QFont::Normal, Theme::Text3, row));
-    rowLayout->addLayout(texts, 1);
+    if (m_voiceTab == 0) {
+        // 搜索 + 性别筛选 + 命中数量：预设页默认展示全部可试听音色。
+        auto *filterRow = new QWidget(card);
+        auto *filterLayout = new QHBoxLayout(filterRow);
+        filterLayout->setContentsMargins(0, 0, 0, 0);
+        filterLayout->setSpacing(6);
+        auto *searchHost = new QWidget(filterRow);
+        searchHost->setFixedHeight(28);
+        searchHost->setObjectName(QStringLiteral("digitalVoiceSearchInline"));
+        searchHost->setStyleSheet(
+            QStringLiteral("#digitalVoiceSearchInline { background:%1;"
+                           " border:1px solid %2; border-radius:6px; }")
+                .arg(Theme::alpha(Theme::Surface2, 0.60)
+                         .name(QColor::HexArgb),
+                     Theme::Border.name()));
+        auto *searchLayout = new QHBoxLayout(searchHost);
+        searchLayout->setContentsMargins(8, 0, 4, 0);
+        searchLayout->setSpacing(5);
+        searchLayout->addWidget(Studio::iconLabel(Icons::Glyph::Search, 10,
+                                                   Theme::Text3, searchHost));
+        auto *searchEdit = new QLineEdit(searchHost);
+        searchEdit->setPlaceholderText(QStringLiteral("搜索音色名称或场景"));
+        searchEdit->setText(m_voiceQuery);
+        searchEdit->setStyleSheet(
+            QStringLiteral("QLineEdit { background:transparent; border:none;"
+                           " color:%1; selection-background-color:#4A63BC; }")
+                .arg(Theme::Text1.name()));
+        searchEdit->setFont(Theme::font(9));
+        searchLayout->addWidget(searchEdit, 1);
+        auto *clearSearch = new GlyphButton(Icons::Glyph::Close, 16, searchHost);
+        clearSearch->setGlyphSize(9);
+        clearSearch->setColors(Theme::Text3, Theme::Text1);
+        clearSearch->setBackgroundColors(Qt::transparent, Theme::Surface3);
+        clearSearch->setToolTipText(QStringLiteral("清空搜索"));
+        clearSearch->setVisible(!m_voiceQuery.isEmpty());
+        searchLayout->addWidget(clearSearch);
+        filterLayout->addWidget(searchHost, 1);
 
-    m_voiceSampleButton = new Button(QStringLiteral("试听"), Button::Default,
-                                     row);
-    m_voiceSampleButton->setCompact(true);
-    m_voiceSampleButton->setFixedHeight(28);
-    m_voiceSampleButton->setLeadingGlyph(Icons::Glyph::Play);
-    connect(m_voiceSampleButton, &QAbstractButton::clicked, this,
-            [this] { toggleVoiceSample(m_project.voiceId); });
-    rowLayout->addWidget(m_voiceSampleButton, 0, Qt::AlignVCenter);
-    auto *change = new Button(QStringLiteral("更换音色"), Button::Default, row);
-    change->setCompact(true);
-    connect(change, &QAbstractButton::clicked, this,
-            &DigitalPage::openVoicePicker);
-    rowLayout->addWidget(change, 0, Qt::AlignVCenter);
-    body->addWidget(row);
-    refreshVoiceSampleButton();
+        auto *genderControl = new Studio::SegmentedControl(filterRow);
+        genderControl->setOptions({QStringLiteral("全部"),
+                                   QStringLiteral("女声"),
+                                   QStringLiteral("男声")});
+        genderControl->setCompact(true);
+        genderControl->setPixelSize(9);
+        genderControl->setFixedWidth(126);
+        genderControl->setCurrentIndex(qBound(0, m_voiceGender, 2));
+        filterLayout->addWidget(genderControl, 0, Qt::AlignVCenter);
+        auto *countLabel = DigitalUi::monoLabel(QString(), 8, Theme::Text3,
+                                                 filterRow);
+        filterLayout->addWidget(countLabel, 0, Qt::AlignVCenter);
+        body->addWidget(filterRow);
+        body->addSpacing(8);
 
-    if (!m_project.clonedVoices.isEmpty()) {
-        body->addSpacing(10);
-        auto *clonedHead = new QWidget(card);
-        auto *clonedHeadLayout = new QHBoxLayout(clonedHead);
-        clonedHeadLayout->setContentsMargins(0, 0, 0, 6);
-        clonedHeadLayout->setSpacing(6);
-        clonedHeadLayout->addWidget(Ui::label(QStringLiteral("我的克隆"), 9,
-                                                QFont::Normal, Theme::Text3,
-                                                clonedHead));
-        clonedHeadLayout->addWidget(Ui::label(
-            QStringLiteral("%1 个 · 点击切换")
-                .arg(m_project.clonedVoices.size()),
-            8, QFont::Normal, Theme::alpha(Theme::Text3, 0.7), clonedHead));
-        clonedHeadLayout->addStretch(1);
-        body->addWidget(clonedHead);
-        auto *clonedHost = new QWidget(card);
-        auto *clonedGrid = new QGridLayout(clonedHost);
-        clonedGrid->setContentsMargins(0, 0, 0, 0);
-        clonedGrid->setHorizontalSpacing(6);
-        clonedGrid->setVerticalSpacing(6);
-        for (int index = 0; index < m_project.clonedVoices.size(); ++index) {
-            const DigitalVoice cloned = m_project.clonedVoices.at(index);
-            const bool selected = cloned.id == m_project.voiceId;
-            auto *cloneCard = new Card(
-                selected ? Theme::alpha(Theme::Primary, 0.12)
-                         : Theme::alpha(Theme::Surface2, 0.45),
-                selected ? Theme::alpha(Theme::Primary, 0.5) : Theme::Border, 7,
-                clonedHost);
-            cloneCard->setHoverEnabled(true);
-            cloneCard->setClickable(true);
-            cloneCard->setHoverColors(
-                selected ? Theme::alpha(Theme::Primary, 0.12)
-                         : Theme::alpha(Theme::Surface2, 0.45),
-                Theme::BorderStrong);
-            cloneCard->contentLayout()->setContentsMargins(8, 6, 6, 6);
-            auto *cloneRow = new QWidget(cloneCard);
-            auto *cloneLayout = new QHBoxLayout(cloneRow);
-            cloneLayout->setContentsMargins(0, 0, 0, 0);
-            cloneLayout->setSpacing(6);
-            cloneLayout->addWidget(DigitalUi::voiceOrb(cloned, 22, cloneRow),
-                                   0, Qt::AlignVCenter);
-            auto *cloneTexts = new QVBoxLayout;
-            cloneTexts->setContentsMargins(0, 0, 0, 0);
-            cloneTexts->setSpacing(0);
-            auto *cloneName = new ElidedLabel(cloned.name, cloneRow);
-            cloneName->setPixelSize(10);
-            cloneName->setFontWeight(QFont::Medium);
-            cloneName->setTextColor(Theme::Text1);
-            cloneTexts->addWidget(cloneName);
-            cloneTexts->addWidget(Ui::label(
-                cloned.gender.isEmpty()
-                    ? QStringLiteral("我的克隆音色")
-                    : QStringLiteral("%1 · 克隆音色").arg(cloned.gender),
-                8, QFont::Normal, Theme::Text3, cloneRow));
-            cloneLayout->addLayout(cloneTexts, 1);
-            if (selected) {
-                cloneLayout->addWidget(Studio::tagLabel(
-                    QStringLiteral("当前"), Theme::Primary,
-                    Theme::alpha(Theme::Primary, 0.14), 7, cloneRow));
+        auto *gridHost = new QWidget(card);
+        auto *grid = new QGridLayout(gridHost);
+        grid->setContentsMargins(0, 0, 0, 0);
+        grid->setHorizontalSpacing(6);
+        grid->setVerticalSpacing(6);
+        grid->setAlignment(Qt::AlignTop);
+
+        auto *scroll = new QScrollArea(card);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll->setStyleSheet(QStringLiteral(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }"));
+        scroll->viewport()->setAutoFillBackground(false);
+        scroll->setFixedHeight(160);
+        scroll->setWidget(gridHost);
+        body->addWidget(scroll);
+
+        auto rebuildList = [this, grid, gridHost, countLabel]() {
+            while (QLayoutItem *item = grid->takeAt(0)) {
+                if (QWidget *widget = item->widget()) {
+                    widget->deleteLater();
+                }
+                delete item;
             }
-            auto *play = new GlyphButton(
-                m_sampleVoiceId == cloned.id ? Icons::Glyph::Pause
-                                             : Icons::Glyph::Play,
-                20, cloneRow);
-            m_clonePlayButtons.insert(cloned.id, play);
-            play->setGlyphSize(9);
-            play->setColors(Theme::Text3, Theme::Primary);
-            play->setBackgroundColors(Theme::Surface1, Theme::Surface3);
-            play->setToolTipText(QStringLiteral("试听「%1」").arg(cloned.name));
-            connect(play, &QAbstractButton::clicked, this,
-                    [this, id = cloned.id] { toggleVoiceSample(id); });
-            cloneLayout->addWidget(play, 0, Qt::AlignVCenter);
-            cloneCard->contentLayout()->addWidget(cloneRow);
-            connect(cloneCard, &Card::clicked, this,
-                    [this, id = cloned.id] { chooseVoice(id); });
-            clonedGrid->addWidget(cloneCard, index / 2, index % 2);
+            m_voiceOptionTiles.clear();
+            const QString keyword = m_voiceQuery.trimmed().toLower();
+            QVector<DigitalVoice> filtered;
+            for (const DigitalVoice &item : presetVoices()) {
+                if (m_voiceGender == 1
+                    && item.gender != QStringLiteral("女")) {
+                    continue;
+                }
+                if (m_voiceGender == 2
+                    && item.gender != QStringLiteral("男")) {
+                    continue;
+                }
+                if (!keyword.isEmpty()) {
+                    const QString haystack =
+                        QStringLiteral("%1 %2 %3 %4 %5 %6")
+                            .arg(item.name, item.id, item.label,
+                                 item.language, item.scene, item.gender)
+                            .toLower();
+                    if (!haystack.contains(keyword)) {
+                        continue;
+                    }
+                }
+                filtered.append(item);
+            }
+            countLabel->setText(QStringLiteral("%1/%2")
+                                    .arg(filtered.size())
+                                    .arg(presetVoices().size()));
+            if (filtered.isEmpty()) {
+                auto *empty = Ui::label(
+                    QStringLiteral("没有找到匹配的预置音色，试试其他关键词或筛选条件"),
+                    9, QFont::Normal, Theme::Text3, gridHost);
+                empty->setAlignment(Qt::AlignCenter);
+                empty->setMinimumHeight(112);
+                grid->addWidget(empty, 0, 0, 1, 2);
+                return;
+            }
+            for (int index = 0; index < filtered.size(); ++index) {
+                const DigitalVoice item = filtered.at(index);
+                auto *option = new DigitalUi::VoiceOptionTile(
+                    item, item.id == m_project.voiceId,
+                    item.id == m_project.voiceId, gridHost);
+                option->setPlaying(item.id == m_sampleVoiceId);
+                m_voiceOptionTiles.insert(item.id, option);
+                connect(option, &QAbstractButton::clicked, this,
+                        [this, id = item.id] {
+                            chooseVoice(id);
+                            toggleVoiceSample(id);
+                        });
+                grid->addWidget(option, index / 2, index % 2);
+            }
+        };
+        connect(searchEdit, &QLineEdit::textChanged, this,
+                [this, clearSearch, rebuildList](const QString &text) {
+                    m_voiceQuery = text;
+                    clearSearch->setVisible(!text.isEmpty());
+                    rebuildList();
+                });
+        connect(clearSearch, &QAbstractButton::clicked, searchEdit,
+                &QLineEdit::clear);
+        connect(genderControl, &Studio::SegmentedControl::currentChanged, this,
+                [this, rebuildList](int index) {
+                    m_voiceGender = index;
+                    rebuildList();
+                });
+        rebuildList();
+    } else {
+        auto *head = new QWidget(card);
+        auto *headLayout = new QHBoxLayout(head);
+        headLayout->setContentsMargins(0, 0, 0, 0);
+        headLayout->setSpacing(6);
+        headLayout->addWidget(Studio::iconLabel(
+                                   Icons::Glyph::Sparkle, 10,
+                                   Theme::alpha(Theme::Ai, 0.8), head),
+                               0, Qt::AlignVCenter);
+        auto *hint = new ElidedLabel(
+            QStringLiteral("克隆后保存在这里，可直接选择"), head);
+        hint->setPixelSize(9);
+        hint->setTextColor(Theme::Text3);
+        headLayout->addWidget(hint, 1);
+        auto *cloneButton = new Button(QStringLiteral("克隆声音"),
+                                       Button::Ghost, head);
+        cloneButton->setCompact(true);
+        cloneButton->setFixedHeight(24);
+        cloneButton->setLeadingGlyph(Icons::Glyph::Mic);
+        connect(cloneButton, &QAbstractButton::clicked, this,
+                &DigitalPage::openCloneVoiceDialog);
+        headLayout->addWidget(cloneButton, 0, Qt::AlignVCenter);
+        body->addWidget(head);
+        body->addSpacing(8);
+
+        if (m_project.clonedVoices.isEmpty()) {
+            auto *empty = new QWidget(card);
+            empty->setObjectName(QStringLiteral("digitalMyVoiceEmpty"));
+            empty->setStyleSheet(
+                QStringLiteral("#digitalMyVoiceEmpty { background:%1;"
+                               " border:1px dashed %2; border-radius:7px; }")
+                    .arg(Theme::alpha(Theme::Surface2, 0.20)
+                             .name(QColor::HexArgb),
+                         Theme::alpha(Theme::BorderStrong, 0.6)
+                             .name(QColor::HexArgb)));
+            auto *emptyLayout = new QHBoxLayout(empty);
+            emptyLayout->setContentsMargins(10, 8, 10, 8);
+            emptyLayout->setSpacing(8);
+            auto *iconHost = new QWidget(empty);
+            iconHost->setFixedSize(24, 24);
+            auto *icon = DigitalUi::iconCircle(
+                Icons::Glyph::Mic, 24, Theme::Text3, Theme::Surface1,
+                Theme::Border, iconHost);
+            icon->move(0, 0);
+            emptyLayout->addWidget(iconHost, 0, Qt::AlignVCenter);
+            auto *text = Ui::label(
+                QStringLiteral("还没有我的声音 · 点击「克隆声音」上传样本，创建后可直接选择"),
+                9, QFont::Normal, Theme::Text3, empty);
+            text->setWordWrap(true);
+            emptyLayout->addWidget(text, 1);
+            body->addWidget(empty);
+        } else {
+            auto *gridHost = new QWidget(card);
+            auto *grid = new QGridLayout(gridHost);
+            grid->setContentsMargins(0, 0, 0, 0);
+            grid->setHorizontalSpacing(6);
+            grid->setVerticalSpacing(6);
+            for (int index = 0; index < m_project.clonedVoices.size();
+                 ++index) {
+                const DigitalVoice cloned = m_project.clonedVoices.at(index);
+                const bool selected = cloned.id == m_project.voiceId;
+                auto *cloneCard = new Card(
+                    selected ? Theme::alpha(Theme::Primary, 0.12)
+                             : Theme::alpha(Theme::Surface2, 0.45),
+                    selected ? Theme::alpha(Theme::Primary, 0.5)
+                             : Theme::Border,
+                    7, gridHost);
+                cloneCard->setHoverEnabled(true);
+                cloneCard->setClickable(true);
+                cloneCard->setHoverColors(
+                    selected ? Theme::alpha(Theme::Primary, 0.12)
+                             : Theme::alpha(Theme::Surface2, 0.45),
+                    Theme::BorderStrong);
+                cloneCard->contentLayout()->setContentsMargins(8, 6, 6, 6);
+                auto *cloneRow = new QWidget(cloneCard);
+                auto *cloneLayout = new QHBoxLayout(cloneRow);
+                cloneLayout->setContentsMargins(0, 0, 0, 0);
+                cloneLayout->setSpacing(6);
+                cloneLayout->addWidget(
+                    DigitalUi::voiceOrb(cloned, 22, cloneRow), 0,
+                    Qt::AlignVCenter);
+                auto *cloneTexts = new QVBoxLayout;
+                cloneTexts->setContentsMargins(0, 0, 0, 0);
+                cloneTexts->setSpacing(0);
+                auto *cloneName = new ElidedLabel(cloned.name, cloneRow);
+                cloneName->setPixelSize(10);
+                cloneName->setFontWeight(QFont::Medium);
+                cloneName->setTextColor(Theme::Text1);
+                cloneTexts->addWidget(cloneName);
+                cloneTexts->addWidget(Ui::label(
+                    (cloned.gender.isEmpty()
+                         ? QStringLiteral("我的声音")
+                         : QStringLiteral("%1 · 我的声音").arg(cloned.gender))
+                        + (cloned.sampleSrc.isEmpty()
+                               ? QStringLiteral(" · 试听仅当次会话")
+                               : QString()),
+                    8, QFont::Normal, Theme::Text3, cloneRow));
+                cloneLayout->addLayout(cloneTexts, 1);
+                if (selected) {
+                    cloneLayout->addWidget(Studio::tagLabel(
+                        QStringLiteral("当前"), Theme::Primary,
+                        Theme::alpha(Theme::Primary, 0.14), 7, cloneRow));
+                }
+                auto *play = new GlyphButton(
+                    m_sampleVoiceId == cloned.id ? Icons::Glyph::Pause
+                                                 : Icons::Glyph::Play,
+                    20, cloneRow);
+                m_clonePlayButtons.insert(cloned.id, play);
+                play->setGlyphSize(9);
+                play->setColors(Theme::Text3, Theme::Primary);
+                play->setBackgroundColors(Theme::Surface1, Theme::Surface3);
+                play->setToolTipText(
+                    QStringLiteral("试听「%1」").arg(cloned.name));
+                connect(play, &QAbstractButton::clicked, this,
+                        [this, id = cloned.id] { toggleVoiceSample(id); });
+                cloneLayout->addWidget(play, 0, Qt::AlignVCenter);
+                auto *remove = new GlyphButton(Icons::Glyph::Trash, 20,
+                                               cloneRow);
+                remove->setGlyphSize(9);
+                remove->setColors(Theme::Text3, Theme::Danger);
+                remove->setBackgroundColors(Qt::transparent, Theme::Surface3);
+                remove->setToolTipText(QStringLiteral("从我的声音删除"));
+                connect(remove, &QAbstractButton::clicked, this,
+                        [this, cloned] { removeClonedVoice(cloned); });
+                cloneLayout->addWidget(remove, 0, Qt::AlignVCenter);
+                cloneCard->contentLayout()->addWidget(cloneRow);
+                connect(cloneCard, &Card::clicked, this,
+                        [this, id = cloned.id] { chooseVoice(id); });
+                grid->addWidget(cloneCard, index / 2, index % 2);
+            }
+            for (int column = 0; column < 2; ++column) {
+                grid->setColumnStretch(column, 1);
+            }
+            body->addWidget(gridHost);
         }
-        for (int column = 0; column < 2; ++column) {
-            clonedGrid->setColumnStretch(column, 1);
-        }
-        body->addWidget(clonedHost);
     }
 
     body->addSpacing(10);
-    auto *cloneCta = new QWidget(card);
-    cloneCta->setObjectName(QStringLiteral("digitalCloneCta"));
-    cloneCta->setStyleSheet(
-        QStringLiteral("#digitalCloneCta { background:%1; border:1px dashed %2;"
-                       " border-radius:8px; }")
-            .arg(Theme::alpha(Theme::Surface2, 0.25).name(QColor::HexArgb),
-                 Theme::alpha(Theme::BorderStrong, 0.7).name(QColor::HexArgb)));
-    auto *cloneCtaLayout = new QHBoxLayout(cloneCta);
-    cloneCtaLayout->setContentsMargins(8, 8, 8, 8);
-    cloneCtaLayout->setSpacing(8);
-    auto *cloneIconHost = new QWidget(cloneCta);
-    cloneIconHost->setFixedSize(32, 32);
-    auto *cloneIcon = DigitalUi::iconCircle(Icons::Glyph::Mic, 32, Theme::Ai,
-                                             Studio::aiSoft(),
-                                             Theme::alpha(Theme::Ai, 0.30),
-                                             cloneIconHost);
-    cloneIcon->move(0, 0);
-    auto *cloneSparkle = new QWidget(cloneIconHost);
-    cloneSparkle->setFixedSize(14, 14);
-    cloneSparkle->move(18, 18);
-    cloneSparkle->setObjectName(QStringLiteral("digitalCloneSparkle"));
-    cloneSparkle->setStyleSheet(
-        QStringLiteral("#digitalCloneSparkle { background:%1; border:1px solid %2;"
+    auto *speedBox = new QWidget(card);
+    speedBox->setObjectName(QStringLiteral("digitalVoiceSpeed"));
+    speedBox->setStyleSheet(
+        QStringLiteral("#digitalVoiceSpeed { background:%1; border:1px solid %2;"
                        " border-radius:7px; }")
-            .arg(Theme::Surface1.name(), Theme::Border.name()));
-    auto *cloneSparkleLayout = new QHBoxLayout(cloneSparkle);
-    cloneSparkleLayout->setContentsMargins(0, 0, 0, 0);
-    cloneSparkleLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 8,
-                                                     Theme::Ai, cloneSparkle),
-                                  0, Qt::AlignCenter);
-    cloneSparkle->raise();
-    cloneCtaLayout->addWidget(cloneIconHost, 0, Qt::AlignVCenter);
-    auto *cloneTexts = new QVBoxLayout;
-    cloneTexts->setContentsMargins(0, 0, 0, 0);
-    cloneTexts->setSpacing(1);
-    cloneTexts->addWidget(Ui::label(QStringLiteral("克隆专属声音"), 10,
-                                     QFont::Medium, Theme::Text1, cloneCta));
-    cloneTexts->addWidget(Ui::label(
-        QStringLiteral("上传 10–60 秒人声样本，生成专属音色"), 8,
-        QFont::Normal, Theme::Text3, cloneCta));
-    cloneCtaLayout->addLayout(cloneTexts, 1);
-    auto *cloneButton = new Button(QStringLiteral("克隆声音"), Button::Ghost,
-                                   cloneCta);
-    cloneButton->setCompact(true);
-    connect(cloneButton, &QAbstractButton::clicked, this,
-            &DigitalPage::openCloneVoiceDialog);
-    cloneCtaLayout->addWidget(cloneButton);
-    body->addWidget(cloneCta);
+            .arg(Theme::alpha(Theme::Surface2, 0.45).name(QColor::HexArgb),
+                 Theme::Border.name()));
+    auto *speedLayout = new QVBoxLayout(speedBox);
+    speedLayout->setContentsMargins(10, 8, 10, 8);
+    speedLayout->setSpacing(0);
+    auto *speedHead = new QWidget(speedBox);
+    auto *speedHeadLayout = new QHBoxLayout(speedHead);
+    speedHeadLayout->setContentsMargins(0, 0, 0, 0);
+    speedHeadLayout->setSpacing(6);
+    speedHeadLayout->addWidget(Studio::iconLabel(Icons::Glyph::Bolt, 10,
+                                                  Theme::Primary, speedHead));
+    speedHeadLayout->addWidget(Ui::label(QStringLiteral("配音语速"), 10,
+                                          QFont::Medium, Theme::Text2,
+                                          speedHead));
+    m_voiceSpeedValue = new QLabel(speedBox);
+    m_voiceSpeedValue->setFont(Theme::monoFont(9, QFont::Medium));
+    m_voiceSpeedValue->setStyleSheet(
+        QStringLiteral("color:%1; background:%2; border-radius:3px;"
+                       " padding:1px 4px;")
+            .arg(Theme::Primary.name(),
+                 Theme::alpha(Theme::Primary, 0.14).name(QColor::HexArgb)));
+    m_voiceSpeedValue->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    speedHeadLayout->addWidget(m_voiceSpeedValue, 0, Qt::AlignVCenter);
+    m_voiceSpeedHint = new ElidedLabel(QString(), speedHead);
+    m_voiceSpeedHint->setPixelSize(8);
+    m_voiceSpeedHint->setTextColor(Theme::Text3);
+    speedHeadLayout->addWidget(m_voiceSpeedHint, 1);
+    auto *reset = new Button(QStringLiteral("默认"), Button::Ghost, speedHead);
+    reset->setCompact(true);
+    reset->setFixedHeight(22);
+    reset->setLeadingGlyph(Icons::Glyph::Reset);
+    reset->setToolTip(QStringLiteral("恢复默认语速 1.0×"));
+    connect(reset, &QAbstractButton::clicked, this, [this] {
+        setVoiceSpeed(1.0);
+    });
+    m_voiceSpeedReset = reset;
+    speedHeadLayout->addWidget(reset, 0, Qt::AlignVCenter);
+    speedLayout->addWidget(speedHead);
+    speedLayout->addSpacing(6);
 
-    body->addSpacing(6);
-    auto *hintRow = new QWidget(card);
-    auto *hintLayout = new QHBoxLayout(hintRow);
-    hintLayout->setContentsMargins(2, 0, 2, 0);
-    hintLayout->setSpacing(4);
-    hintLayout->addWidget(Studio::iconLabel(
-        Icons::Glyph::Sparkle, 10, Theme::alpha(Theme::Ai, 0.8), hintRow));
-    auto *hint = new ElidedLabel(
-        QStringLiteral("生成时按 AI 文案自动配音，口型同步驱动%1")
-            .arg(voice.cloned
-                     ? QStringLiteral(" · 克隆音色已保存，可重复使用")
-                     : QStringLiteral(" · 预置 %1 种可试听")
-                           .arg(presetVoices().size())),
-        hintRow);
-    hint->setPixelSize(8);
-    hint->setTextColor(Theme::Text3);
-    hintLayout->addWidget(hint, 1);
-    body->addWidget(hintRow);
+    m_voiceSpeedSlider = new QSlider(Qt::Horizontal, speedBox);
+    m_voiceSpeedSlider->setRange(kVoiceSpeedMinTenths,
+                                 kVoiceSpeedMaxTenths);
+    m_voiceSpeedSlider->setSingleStep(1);
+    m_voiceSpeedSlider->setPageStep(1);
+    m_voiceSpeedSlider->setValue(
+        qRound(clampVoiceSpeed(m_project.voiceSpeed) * 10.0));
+    m_voiceSpeedSlider->setCursor(Qt::PointingHandCursor);
+    m_voiceSpeedSlider->setStyleSheet(QStringLiteral(
+        "QSlider { background:transparent; }"
+        "QSlider::groove:horizontal { height:4px; background:%1;"
+        " border-radius:2px; }"
+        "QSlider::sub-page:horizontal { background:%2; border-radius:2px; }"
+        "QSlider::add-page:horizontal { background:%1; border-radius:2px; }"
+        "QSlider::handle:horizontal { width:12px; height:12px;"
+        " margin:-4px 0; border-radius:6px; background:%3;"
+        " border:2px solid %2; }")
+                                   .arg(Theme::Surface3.name(),
+                                        Theme::Primary.name(),
+                                        Theme::Text1.name()));
+    connect(m_voiceSpeedSlider, &QSlider::valueChanged, this,
+            [this](int value) { setVoiceSpeed(value / 10.0); });
+    speedLayout->addWidget(m_voiceSpeedSlider);
+
+    auto *ticks = new QWidget(speedBox);
+    auto *tickLayout = new QHBoxLayout(ticks);
+    tickLayout->setContentsMargins(0, 2, 0, 0);
+    tickLayout->setSpacing(0);
+    tickLayout->addWidget(DigitalUi::monoLabel(QStringLiteral("0.5×"), 8,
+                                                Theme::Text3, ticks));
+    tickLayout->addStretch(1);
+    tickLayout->addWidget(DigitalUi::monoLabel(QStringLiteral("1.0×"), 8,
+                                                Theme::Text3, ticks));
+    tickLayout->addStretch(1);
+    tickLayout->addWidget(DigitalUi::monoLabel(QStringLiteral("1.5×"), 8,
+                                                Theme::Text3, ticks));
+    tickLayout->addStretch(1);
+    tickLayout->addWidget(DigitalUi::monoLabel(QStringLiteral("2.0×"), 8,
+                                                Theme::Text3, ticks));
+    speedLayout->addWidget(ticks);
+    body->addWidget(speedBox);
+
+    updateVoiceSpeedUi();
     return card;
 }
 
@@ -1629,7 +1936,7 @@ void DigitalPage::refreshScriptState()
         return;
     }
     const StudioData::MixcutScriptStats stats =
-        StudioData::mixcutScriptStats(m_project.script);
+        scriptStats(m_project.script, m_project.voiceSpeed);
     const bool analyzing = m_project.analysis == Analysis::Generating;
     const bool hasScript = stats.chars > 0;
     const bool stale = m_project.scriptStale && hasScript;
@@ -1740,12 +2047,18 @@ void DigitalPage::refreshFooter()
                                    : QStringLiteral("一键生成"));
         QString tooltip;
         if (canStart()) {
+            const QString speedNote =
+                qFuzzyCompare(clampVoiceSpeed(m_project.voiceSpeed), 1.0)
+                    ? QString()
+                    : QStringLiteral("（%1 语速）")
+                          .arg(voiceSpeedLabel(m_project.voiceSpeed));
             tooltip =
-                QStringLiteral("套用「%1」模板，生成「%2」配音并合成数字人成片"
+                QStringLiteral("套用「%1」模板，生成「%2」配音%3并合成数字人成片"
                                "（语音、口型与云渲染按量计费）")
                     .arg(getTemplate(m_project.templateId).name,
                          getVoice(m_project.voiceId,
-                                  m_project.clonedVoices).name);
+                                  m_project.clonedVoices).name,
+                         speedNote);
         } else if (m_project.analysis == Analysis::Generating) {
             tooltip = QStringLiteral("AI 正在撰写文案");
         } else if (!hasAvatar()) {
@@ -1790,6 +2103,12 @@ void DigitalPage::refreshVoiceSampleButton()
                                      : Icons::Glyph::Play);
         }
     }
+    for (auto it = m_voiceOptionTiles.constBegin();
+         it != m_voiceOptionTiles.constEnd(); ++it) {
+        if (it.value()) {
+            it.value()->setPlaying(it.key() == m_sampleVoiceId);
+        }
+    }
 }
 
 bool DigitalPage::startProject()
@@ -1830,14 +2149,20 @@ bool DigitalPage::beginProject(bool sample)
     m_playProgress = 0.0;
 
     const QString voiceId = m_project.voiceId;
+    const double voiceSpeed = m_project.voiceSpeed;
     const QVector<DigitalVoice> cloned = m_project.clonedVoices;
     const QString templateId = m_project.templateId;
     const QString ratio = m_project.ratio;
     m_project = defaultProject();
     m_project.voiceId = voiceId;
+    m_project.voiceSpeed = voiceSpeed;
     m_project.clonedVoices = cloned;
     m_project.templateId = templateId;
     m_project.ratio = ratio;
+    m_avatarTab = 0;
+    m_voiceTab = 0;
+    m_voiceQuery.clear();
+    m_voiceGender = 0;
     if (sample) {
         m_project.hasAvatar = true;
         m_project.avatar = demoAvatar();
@@ -1858,6 +2183,24 @@ void DigitalPage::chooseAvatar(const DigitalAvatar &avatar)
 {
     stopAvatarDownload();
     m_avatarDownloadError.clear();
+    bool newlySaved = false;
+    if (!avatar.preset) {
+        // 上传的正脸视频自动保存为「我的形象」，跨项目与重启复用。
+        bool replaced = false;
+        for (int index = 0; index < m_myAvatars.size(); ++index) {
+            if (m_myAvatars.at(index).id == avatar.id) {
+                m_myAvatars[index] = avatar;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            m_myAvatars.prepend(avatar);
+            newlySaved = true;
+        }
+        saveMyAvatars();
+        m_avatarTab = 1;
+    }
     m_project.hasAvatar = true;
     m_project.avatar = avatar;
     // 预置数字人优先复用本地缓存；首次选择时才下载。
@@ -1867,10 +2210,16 @@ void DigitalPage::chooseAvatar(const DigitalAvatar &avatar)
         emit toastRequested(
             QStringLiteral("已选择预置数字人「%1」，正在下载视频…")
                 .arg(avatar.name));
-    } else {
+    } else if (m_project.avatar.preset) {
         emit toastRequested(
             QStringLiteral("已选择数字人形象「%1」，生成时按配音自动驱动口型")
                 .arg(avatar.name));
+    } else {
+        emit toastRequested(
+            newlySaved
+                ? QStringLiteral("已上传「%1」并保存到我的形象，后续项目可直接选择")
+                      .arg(avatar.name)
+                : QStringLiteral("已切换为我的形象「%1」").arg(avatar.name));
     }
     rebuildStudio();
 }
@@ -1879,8 +2228,164 @@ void DigitalPage::removeAvatar()
 {
     stopAvatarDownload();
     m_avatarDownloadError.clear();
+    const DigitalAvatar current = m_project.avatar;
     m_project.hasAvatar = false;
     m_project.avatar = DigitalAvatar();
+    if (!current.preset && !current.id.isEmpty()) {
+        emit toastRequested(
+            QStringLiteral("已取消使用「%1」，仍可在我的形象中重新选择")
+                .arg(current.name));
+    }
+    rebuildStudio();
+}
+
+void DigitalPage::removeMyAvatar(const DigitalAvatar &avatar)
+{
+    if (avatar.id.isEmpty()) {
+        return;
+    }
+    const bool inUse = m_project.avatar.id == avatar.id;
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("删除我的形象"),
+        inUse ? QStringLiteral("「%1」正在使用，删除后将取消使用，是否继续？")
+                    .arg(avatar.name)
+              : QStringLiteral("从我的形象中删除「%1」？").arg(avatar.name),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+    QVector<DigitalAvatar> remaining;
+    for (const DigitalAvatar &item : m_myAvatars) {
+        if (item.id != avatar.id) {
+            remaining.append(item);
+        }
+    }
+    m_myAvatars = remaining;
+    if (inUse) {
+        m_project.hasAvatar = false;
+        m_project.avatar = DigitalAvatar();
+    }
+    saveMyAvatars();
+    emit toastRequested(
+        inUse ? QStringLiteral("已从我的形象删除「%1」，并取消使用")
+                    .arg(avatar.name)
+              : QStringLiteral("已从我的形象删除「%1」").arg(avatar.name));
+    rebuildStudio();
+}
+
+void DigitalPage::promptRenameMyAvatar(const DigitalAvatar &avatar)
+{
+    auto *host = window();
+    if (!host || avatar.id.isEmpty()) {
+        return;
+    }
+    auto *overlay = new ModalOverlay(host);
+    auto *card = new ModalCard(QStringLiteral("重命名我的形象"), 440);
+    card->titleLayout()->insertWidget(
+        0, Studio::iconLabel(Icons::Glyph::Pencil, 14, Theme::Ai, card));
+
+    auto *info = new QWidget(card);
+    info->setObjectName(QStringLiteral("digitalRenameInfo"));
+    info->setStyleSheet(
+        QStringLiteral("#digitalRenameInfo { background:%1; border:1px solid %2;"
+                       " border-radius:8px; }")
+            .arg(Theme::alpha(Theme::Surface2, 0.45)
+                     .name(QColor::HexArgb),
+                 Theme::Border.name()));
+    auto *infoLayout = new QHBoxLayout(info);
+    infoLayout->setContentsMargins(10, 10, 10, 10);
+    infoLayout->setSpacing(10);
+    infoLayout->addWidget(DigitalUi::avatarMarkWidget(avatar, 32, info), 0,
+                          Qt::AlignVCenter);
+    auto *infoTexts = new QVBoxLayout;
+    infoTexts->setContentsMargins(0, 0, 0, 0);
+    infoTexts->setSpacing(2);
+    infoTexts->addWidget(Ui::label(QStringLiteral("形象名称"), 10,
+                                    QFont::Medium, Theme::Text1, info));
+    auto *infoHint = Ui::label(
+        QStringLiteral("用于在我的形象中识别，也会同步显示在预览与成片信息中。"),
+        9, QFont::Normal, Theme::Text3, info);
+    infoHint->setWordWrap(true);
+    infoTexts->addWidget(infoHint);
+    infoLayout->addLayout(infoTexts, 1);
+    card->contentLayout()->addWidget(info);
+    card->contentLayout()->addSpacing(10);
+
+    auto *edit = new QLineEdit(card);
+    edit->setText(avatar.name);
+    edit->setMaxLength(20);
+    edit->setPlaceholderText(QStringLiteral("例如：我的主播形象"));
+    edit->setFont(Theme::font(11));
+    edit->setFixedHeight(32);
+    edit->setStyleSheet(
+        QStringLiteral("QLineEdit { background:%1; border:1px solid %2;"
+                       " border-radius:7px; padding:0 10px; color:%3;"
+                       " selection-background-color:#4A63BC; }"
+                       "QLineEdit:focus { border:1px solid %4; }")
+            .arg(Theme::alpha(Theme::Surface2, 0.60).name(QColor::HexArgb),
+                 Theme::Border.name(), Theme::Text1.name(),
+                 Theme::Primary.name()));
+    card->contentLayout()->addWidget(edit);
+    card->contentLayout()->addSpacing(6);
+
+    auto *hintRow = new QWidget(card);
+    auto *hintLayout = new QHBoxLayout(hintRow);
+    hintLayout->setContentsMargins(0, 0, 0, 0);
+    hintLayout->setSpacing(6);
+    hintLayout->addWidget(Ui::label(QStringLiteral("Enter 保存 · Esc 取消"), 9,
+                                     QFont::Normal, Theme::Text3, hintRow));
+    hintLayout->addStretch(1);
+    auto *count = DigitalUi::monoLabel(
+        QStringLiteral("%1 字").arg(edit->text().trimmed().size()), 9,
+        Theme::Text3, hintRow);
+    hintLayout->addWidget(count);
+    card->contentLayout()->addWidget(hintRow);
+
+    auto *save = new Button(QStringLiteral("保存"), Button::Primary, card);
+    auto *cancel = new Button(QStringLiteral("取消"), Button::Default, card);
+    save->setEnabled(!edit->text().trimmed().isEmpty());
+    connect(edit, &QLineEdit::textChanged, this,
+            [edit, count, save] {
+                const int length = edit->text().trimmed().size();
+                count->setText(QStringLiteral("%1 字").arg(length));
+                save->setEnabled(length > 0);
+            });
+    connect(cancel, &QAbstractButton::clicked, overlay,
+            &ModalOverlay::closeModal);
+    connect(edit, &QLineEdit::returnPressed, save, &QAbstractButton::click);
+    connect(save, &QAbstractButton::clicked, this,
+            [this, overlay, edit, avatar] {
+                const QString name = edit->text().trimmed();
+                if (name.isEmpty()) {
+                    return;
+                }
+                renameMyAvatar(avatar, name);
+                overlay->closeModal();
+            });
+    card->addFooterButton(cancel);
+    card->addFooterButton(save);
+    overlay->showModal(card);
+    edit->setFocus();
+    edit->selectAll();
+}
+
+void DigitalPage::renameMyAvatar(const DigitalAvatar &avatar,
+                                 const QString &name)
+{
+    const QString nextName = name.trimmed().left(20);
+    if (avatar.id.isEmpty() || nextName.isEmpty()) {
+        return;
+    }
+    for (DigitalAvatar &item : m_myAvatars) {
+        if (item.id == avatar.id) {
+            item.name = nextName;
+        }
+    }
+    if (m_project.avatar.id == avatar.id) {
+        m_project.avatar.name = nextName;
+    }
+    saveMyAvatars();
+    emit toastRequested(QStringLiteral("已重命名为「%1」").arg(nextName));
     rebuildStudio();
 }
 
@@ -2033,7 +2538,7 @@ void DigitalPage::uploadAvatar()
         return;
     }
     const QFileInfo info(path);
-    chooseAvatar(avatarFromFile(path, info.size(), 0));
+    chooseAvatar(avatarFromFile(path, info.size(), m_myAvatars.size()));
 }
 
 void DigitalPage::chooseVoice(const QString &voiceId)
@@ -2062,10 +2567,111 @@ void DigitalPage::addClonedVoice(const DigitalVoice &voice)
     others.prepend(voice);
     m_project.clonedVoices = others;
     m_project.voiceId = voice.id;
+    m_voiceTab = 1;
     saveClonedVoices();
     emit toastRequested(
-        QStringLiteral("「%1」克隆完成，已设为当前音色").arg(voice.name));
+        QStringLiteral("「%1」已保存到我的声音，并设为当前音色")
+            .arg(voice.name));
     rebuildStudio();
+}
+
+void DigitalPage::removeClonedVoice(const DigitalVoice &voice)
+{
+    if (voice.id.isEmpty()) {
+        return;
+    }
+    const bool inUse = voice.id == m_project.voiceId;
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("从我的声音删除"),
+        inUse ? QStringLiteral("「%1」正在使用，删除后将切换为默认音色，"
+                               "是否继续？")
+                    .arg(voice.name)
+              : QStringLiteral("从我的声音中删除「%1」？").arg(voice.name),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes) {
+        return;
+    }
+    if (m_sampleVoiceId == voice.id) {
+        stopVoiceSample();
+    }
+    QVector<DigitalVoice> remaining;
+    for (const DigitalVoice &item : m_project.clonedVoices) {
+        if (item.id != voice.id) {
+            remaining.append(item);
+        }
+    }
+    m_project.clonedVoices = remaining;
+    if (inUse) {
+        m_project.voiceId = defaultVoiceId();
+    }
+    saveClonedVoices();
+    emit toastRequested(
+        inUse ? QStringLiteral("已从我的声音删除「%1」，并切换为默认音色")
+                    .arg(voice.name)
+              : QStringLiteral("已从我的声音删除「%1」").arg(voice.name));
+    rebuildStudio();
+}
+
+void DigitalPage::setVoiceSpeed(double speed)
+{
+    const double next = clampVoiceSpeed(speed);
+    if (qFuzzyCompare(m_project.voiceSpeed, next)) {
+        return;
+    }
+    m_project.voiceSpeed = next;
+    updateVoiceSpeedUi();
+    refreshStudioState();
+}
+
+void DigitalPage::updateVoiceSpeedUi()
+{
+    if (!m_voiceSpeedSlider) {
+        return;
+    }
+    const double speed = clampVoiceSpeed(m_project.voiceSpeed);
+    if (m_voiceSpeedValue) {
+        m_voiceSpeedValue->setText(voiceSpeedLabel(speed));
+    }
+    if (m_voiceSpeedHint) {
+        QString hint = voiceSpeedHint(speed);
+        const StudioData::MixcutScriptStats stats =
+            scriptStats(m_project.script, speed);
+        if (stats.chars > 0) {
+            hint += QStringLiteral(" · 口播约 %1").arg(stats.durationLabel);
+        }
+        m_voiceSpeedHint->setText(hint);
+        m_voiceSpeedHint->setToolTip(hint);
+    }
+    if (m_voiceSpeedReset) {
+        m_voiceSpeedReset->setEnabled(!qFuzzyCompare(speed, 1.0));
+    }
+    const int tenths = qRound(speed * 10.0);
+    if (m_voiceSpeedSlider->value() != tenths) {
+        const QSignalBlocker blocker(m_voiceSpeedSlider);
+        m_voiceSpeedSlider->setValue(tenths);
+    }
+    if (m_samplePlayer && !m_sampleVoiceId.isEmpty()) {
+        m_samplePlayer->setPlaybackRate(speed);
+    }
+    const DigitalVoice voice = getVoice(m_project.voiceId,
+                                        m_project.clonedVoices);
+    const QString speedNote =
+        qFuzzyCompare(speed, 1.0)
+            ? QString()
+            : QStringLiteral(" · %1× 语速").arg(speed, 0, 'f', 1);
+    if (m_studioPreviewVoice) {
+        m_studioPreviewVoice->setText(voice.name + speedNote);
+        m_studioPreviewVoice->setToolTip(voice.name + speedNote);
+    }
+    if (m_studioPreviewPoster) {
+        Studio::DigitalPosterSpec &spec = m_studioPreviewPoster->spec();
+        spec.voiceName = voice.name + speedNote;
+        const StudioData::MixcutScriptStats stats =
+            scriptStats(m_project.script, speed);
+        spec.timecode = stats.chars > 0 ? stats.durationLabel
+                                        : QStringLiteral("00:00");
+        m_studioPreviewPoster->update();
+    }
 }
 
 void DigitalPage::chooseTemplate(const QString &templateId)

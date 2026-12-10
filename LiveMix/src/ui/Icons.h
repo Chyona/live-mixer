@@ -23,6 +23,7 @@ enum class Glyph {
     Eye,
     Copy,
     Trash,
+    Pencil,
     Check,
     Play,
     Pause,

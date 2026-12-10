@@ -602,17 +602,20 @@ bool PipelineService::prepareVoice(ApiClient *api, CapCutClient *capcut,
         }
         return false;
     }
+    const double speed = DigitalData::clampVoiceSpeed(project.voiceSpeed);
     addLog(Stage::Voice,
-           QStringLiteral("使用%1「%2」按句合成配音")
-               .arg(voice.cloned ? QStringLiteral("克隆音色")
+           QStringLiteral("使用%1「%2」按 %3 语速逐句合成配音")
+               .arg(voice.cloned ? QStringLiteral("我的声音")
                                  : QStringLiteral("音色"),
-                    voice.name),
+                    voice.name,
+                    DigitalData::voiceSpeedLabel(speed)),
            StudioData::Tone::Info);
 
     const QString key = QString::fromLatin1(
         QCryptographicHash::hash(
-            QStringLiteral("%1|%2|%3")
-                .arg(model, voice.id, project.script)
+            QStringLiteral("%1|%2|%3|%4")
+                .arg(model, voice.id,
+                     QString::number(speed, 'f', 1), project.script)
                 .toUtf8(),
             QCryptographicHash::Sha1)
             .toHex());
@@ -675,7 +678,8 @@ bool PipelineService::prepareVoice(ApiClient *api, CapCutClient *capcut,
             };
             if (!api->synthesizeSpeech(m_request.gatewayBaseUrl,
                                        m_request.apiKey, chunks.at(index),
-                                       voice, partPath, &synthError, status)) {
+                                       voice, speed, partPath, &synthError,
+                                       status)) {
                 if (error) {
                     *error = QStringLiteral("配音合成失败：%1").arg(synthError);
                 }
@@ -1429,10 +1433,15 @@ DigitalResult PipelineService::buildResult() const
         {QStringLiteral("数字人形象"),
          QStringLiteral("%1 · 视频对口型").arg(project.avatar.name)},
         {QStringLiteral("配音音色"),
-         QStringLiteral("%1 · %2")
+         QStringLiteral("%1 · %2%3")
              .arg(voice.name,
-                  voice.cloned ? QStringLiteral("克隆音色")
-                               : voice.label)},
+                  voice.cloned ? QStringLiteral("我的声音") : voice.label,
+                  qFuzzyCompare(DigitalData::clampVoiceSpeed(
+                                    project.voiceSpeed), 1.0)
+                      ? QString()
+                      : QStringLiteral(" · 语速 %1")
+                            .arg(DigitalData::voiceSpeedLabel(
+                                project.voiceSpeed)))},
         {QStringLiteral("包装模板"), tmpl.name},
         {QStringLiteral("口型同步"), QStringLiteral("已对齐")},
         {QStringLiteral("智能字幕"),

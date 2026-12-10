@@ -41,6 +41,8 @@
 #include <QMediaPlayer>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QMouseEvent>
+#include <QRadialGradient>
 #include <QPainter>
 #include <QPainterPath>
 #include <QProcess>
@@ -389,7 +391,7 @@ QWidget *makeSectionHeading(const QString &title, const QString &hint,
     auto *layout = new QHBoxLayout(row);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(8);
-    layout->addWidget(Ui::label(title, 13, QFont::DemiBold, Theme::Text1, row), 0,
+    layout->addWidget(Ui::label(title, 14, QFont::DemiBold, Theme::Text1, row), 0,
                       Qt::AlignVCenter);
     if (!hint.isEmpty()) {
         layout->addWidget(Ui::label(hint, 10, QFont::Normal, Theme::Text3, row), 0,
@@ -855,118 +857,183 @@ private:
     bool m_selected;
 };
 
+class MaterialShade : public QWidget
+{
+public:
+    explicit MaterialShade(QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        QLinearGradient shade(0, 0, 0, height());
+        shade.setColorAt(0, QColor(4, 5, 9, 56));
+        shade.setColorAt(0.42, QColor(4, 5, 9, 0));
+        shade.setColorAt(0.55, QColor(4, 5, 9, 0));
+        shade.setColorAt(1, QColor(4, 5, 9, 209));
+        painter.fillRect(rect(), shade);
+    }
+};
+
+// 相关素材格子：1.9:1 画面，悬停显示预览与移除，选中后高亮并同步到画布。
 class MaterialTile : public Card
 {
 public:
-    // 名称行固定高度：2px 上下内边距 + 8px 文字行高，与设计稿的紧凑卡片一致。
-    static constexpr int kBottomHeight = 16;
-
     MaterialTile(const StudioData::OralMaterial &material,
                  std::function<void()> onRemove,
                  std::function<void()> onPreview, QWidget *parent = nullptr)
-        : Card(Theme::alpha(Theme::Surface2, 0.6), Theme::Border, 6, parent)
+        : Card(Theme::alpha(Theme::Surface2, 0.6), Theme::Border, 8, parent)
+        , m_material(material)
         , m_onRemove(std::move(onRemove))
         , m_onPreview(std::move(onPreview))
     {
         setHoverEnabled(true);
         setHoverColors(Theme::alpha(Theme::Surface2, 0.6), Theme::BorderStrong);
-        // 六列网格下缩略图保持 4:3，名称行固定 16px；宽度变化时在
-        // resizeEvent 中同步高度，避免素材卡被同行更高的卡片拉伸。
-        setFixedHeight(51 + kBottomHeight);
+        setClickable(true);
+        setFixedHeight(92);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setToolTip(QStringLiteral("在画布预览素材「%1」").arg(material.name));
         contentLayout()->setContentsMargins(0, 0, 0, 0);
         contentLayout()->setSpacing(0);
 
-        if (!material.filePath.isEmpty()) {
-            setClickable(true);
-            setToolTip(QStringLiteral("点击预览「%1」").arg(material.name));
-            connect(this, &Card::clicked, this, [this] {
-                if (m_onPreview) {
-                    m_onPreview();
-                }
-            });
-        }
-
         auto *art = new Studio::MaterialVisualWidget(this);
         art->setMaterial(material);
-        art->setRoundedFrame(6, Theme::Border);
+        art->setRoundedFrame(8, Theme::Border);
         m_art = art;
-        contentLayout()->addWidget(art, 1);
+        contentLayout()->addWidget(art);
 
-        auto *bottom = new QWidget(this);
-        bottom->setFixedHeight(kBottomHeight);
-        auto *bottomLayout = new QHBoxLayout(bottom);
-        bottomLayout->setContentsMargins(4, 2, 4, 2);
-        bottomLayout->setSpacing(2);
-        auto *name = new ElidedLabel(material.name, bottom);
-        name->setPixelSize(8);
-        name->setTextColor(Theme::Text2);
-        bottomLayout->addWidget(name, 1);
-        bottomLayout->addWidget(Ui::label(material.kind, 7, QFont::Normal,
-                                          Theme::Text3, bottom));
-        contentLayout()->addWidget(bottom);
-        bottom->show();
+        auto *shade = new MaterialShade(this);
+        m_shade = shade;
 
-        // 六列网格的角标更紧凑：7px 文字、2px 圆角与内边距。
-        auto makeMiniTag = [this](const QString &text, const QColor &color,
-                                  const QColor &background, bool mono) {
-            QLabel *label = Studio::tagLabel(text, color, background, 7, this);
-            label->setStyleSheet(
-                QStringLiteral("color:%1;background:%2;border-radius:2px;padding:1px 2px;")
-                    .arg(color.name(QColor::HexArgb),
-                         background.name(QColor::HexArgb)));
-            if (mono) {
-                label->setFont(Theme::monoFont(7));
-            }
-            label->adjustSize();
-            label->show();
-            return label;
-        };
+        m_duration = new QLabel(this);
+        m_duration->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        m_duration->setFont(Theme::monoFont(8));
+        m_duration->setStyleSheet(
+            QStringLiteral("color:rgba(255,255,255,217);"
+                           "background:rgba(0,0,0,140); border-radius:3px;"
+                           "padding:1px 4px;"));
+        m_duration->setVisible(!material.duration.isEmpty());
 
-        m_tag = makeMiniTag(material.tag, QColor(255, 255, 255, 230),
-                            QColor(0, 0, 0, 166), false);
-        if (!material.duration.isEmpty()) {
-            m_duration = makeMiniTag(material.duration, QColor(255, 255, 255, 217),
-                                     QColor(0, 0, 0, 140), true);
-        }
+        m_name = new ElidedLabel(material.name, this);
+        m_name->setPixelSize(10);
+        m_name->setFontWeight(QFont::Medium);
+        m_name->setTextColor(QColor(255, 255, 255, 240));
+        m_name->setAttribute(Qt::WA_TransparentForMouseEvents, true);
 
-        m_remove = new GlyphButton(Icons::Glyph::Trash, 16, this);
-        m_remove->setGlyphSize(8);
-        m_remove->setCornerRadius(3);
+        m_kind = new QLabel(material.kind, this);
+        m_kind->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        m_kind->setFont(Theme::font(8));
+        m_kind->setStyleSheet(
+            QStringLiteral("color:rgba(255,255,255,179);"
+                           "background:rgba(0,0,0,102); border-radius:3px;"
+                           "padding:1px 4px;"));
+        m_kind->adjustSize();
+
+        m_preview = new QLabel(this);
+        m_preview->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        m_preview->setFont(Theme::font(9, QFont::Medium));
+        m_preview->setStyleSheet(
+            QStringLiteral("color:rgba(255,255,255,235);"
+                           "background:rgba(0,0,0,158); border-radius:4px;"
+                           "padding:2px 7px;"));
+        m_preview->setText(QStringLiteral("预览"));
+        m_preview->adjustSize();
+        m_preview->hide();
+
+        m_remove = new GlyphButton(Icons::Glyph::Trash, 20, this);
+        m_remove->setGlyphSize(9);
+        m_remove->setCornerRadius(4);
         m_remove->setColors(Qt::white, Qt::white);
         m_remove->setBackgroundColors(QColor(0, 0, 0, 153), Theme::Danger);
         m_remove->setToolTipText(QStringLiteral("移除「%1」").arg(material.name));
-        // 与设计稿一致：移除按钮只在悬停素材卡时出现。
         m_remove->hide();
         connect(m_remove, &QAbstractButton::clicked, this, [this] {
             if (m_onRemove) {
                 m_onRemove();
             }
         });
+
+        connect(this, &Card::clicked, this, [this] {
+            if (m_onPreview) {
+                m_onPreview();
+            }
+        });
     }
 
     Studio::MaterialVisualWidget *visualWidget() const { return m_art; }
+    QString materialId() const { return m_material.id; }
+
+    void setSelected(bool selected)
+    {
+        m_selected = selected;
+        setCardColors(selected ? Theme::alpha(Theme::Primary, 0.10)
+                               : Theme::alpha(Theme::Surface2, 0.60),
+                      selected ? Theme::alpha(Theme::Primary, 0.70)
+                               : Theme::Border);
+        if (m_art) {
+            m_art->setRoundedFrame(8, selected
+                                              ? Theme::alpha(Theme::Primary, 0.70)
+                                              : Theme::Border);
+        }
+        if (m_preview) {
+            m_preview->setText(selected ? QStringLiteral("预览中")
+                                        : QStringLiteral("预览"));
+            m_preview->adjustSize();
+            positionOverlays();
+            m_preview->setVisible(selected || m_hovered);
+            m_preview->raise();
+        }
+        update();
+    }
+
+    bool isSelected() const { return m_selected; }
+
+    // 素材缩略图在后台补齐后就地刷新，不重建整页。
+    void refreshVisual()
+    {
+        if (m_art) {
+            m_art->setMaterial(m_material);
+        }
+    }
 
 protected:
     void enterEvent(QEnterEvent *event) override
     {
-        Card::enterEvent(event);
+        m_hovered = true;
         if (m_art) {
-            m_art->setRoundedFrame(6, Theme::BorderStrong);
+            m_art->setRoundedFrame(8, m_selected
+                                          ? Theme::alpha(Theme::Primary, 0.70)
+                                          : Theme::BorderStrong);
         }
         if (m_remove) {
             m_remove->show();
             m_remove->raise();
         }
+        if (m_preview) {
+            m_preview->show();
+            m_preview->raise();
+        }
+        Card::enterEvent(event);
     }
 
     void leaveEvent(QEvent *event) override
     {
+        m_hovered = false;
         if (m_art) {
-            m_art->setRoundedFrame(6, Theme::Border);
+            m_art->setRoundedFrame(8, m_selected
+                                          ? Theme::alpha(Theme::Primary, 0.70)
+                                          : Theme::Border);
         }
         if (m_remove) {
             m_remove->hide();
+        }
+        if (m_preview && !m_selected) {
+            m_preview->hide();
         }
         Card::leaveEvent(event);
     }
@@ -974,39 +1041,63 @@ protected:
     void resizeEvent(QResizeEvent *event) override
     {
         Card::resizeEvent(event);
-        const int target = qRound(width() * 3.0 / 4.0) + kBottomHeight;
+        const int target = qMax(56, qRound(width() / 1.9));
         if (height() != target) {
             setFixedHeight(target);
         }
-        const int tileHeight = qMax(height(), target);
-        // 类型角标贴卡片左下角（与设计稿一致，覆盖在名称行左侧）。
-        if (m_tag) {
-            m_tag->move(2, qMax(0, tileHeight - m_tag->height() - 2));
-        }
-        if (m_duration) {
-            m_duration->move(2, 2);
-        }
-        if (m_remove) {
-            m_remove->move(width() - m_remove->width() - 2, 2);
-        }
-        if (m_remove) {
-            m_remove->raise();
-        }
-        if (m_tag) {
-            m_tag->raise();
-        }
-        if (m_duration) {
-            m_duration->raise();
-        }
+        positionOverlays();
     }
 
 private:
+    void positionOverlays()
+    {
+        if (!m_shade) {
+            return;
+        }
+        m_shade->setGeometry(rect());
+        m_shade->raise();
+        const int pad = 6;
+        if (m_duration && m_duration->isVisible()) {
+            m_duration->adjustSize();
+            m_duration->move(pad, pad);
+            m_duration->raise();
+        }
+        if (m_kind) {
+            m_kind->adjustSize();
+            m_kind->move(width() - m_kind->width() - pad,
+                         height() - m_kind->height() - pad);
+            m_kind->raise();
+        }
+        if (m_name) {
+            const int right = m_kind ? width() - m_kind->width() - pad - 6
+                                     : width() - pad;
+            m_name->setGeometry(pad, height() - 20, qMax(10, right - pad), 14);
+            m_name->raise();
+        }
+        if (m_preview) {
+            m_preview->adjustSize();
+            m_preview->move((width() - m_preview->width()) / 2,
+                            (height() - m_preview->height()) / 2);
+            m_preview->raise();
+        }
+        if (m_remove) {
+            m_remove->move(width() - m_remove->width() - pad, pad);
+            m_remove->raise();
+        }
+    }
+
+    StudioData::OralMaterial m_material;
     std::function<void()> m_onRemove;
     std::function<void()> m_onPreview;
     Studio::MaterialVisualWidget *m_art = nullptr;
-    QLabel *m_tag = nullptr;
+    MaterialShade *m_shade = nullptr;
     QLabel *m_duration = nullptr;
+    ElidedLabel *m_name = nullptr;
+    QLabel *m_kind = nullptr;
+    QLabel *m_preview = nullptr;
     GlyphButton *m_remove = nullptr;
+    bool m_hovered = false;
+    bool m_selected = false;
 };
 
 class AddMaterialTile : public QAbstractButton
@@ -1016,10 +1107,9 @@ public:
         : QAbstractButton(parent)
     {
         setCursor(Qt::PointingHandCursor);
-        // 六列网格下上传入口随行高自适应；空状态保持与素材卡一致的最小高度。
         setMinimumHeight(56);
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-        setToolTip(QStringLiteral("添加相关素材（可选）"));
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setToolTip(QStringLiteral("继续添加相关素材"));
     }
 
 protected:
@@ -1029,20 +1119,20 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing, true);
         const QRectF rect = QRectF(this->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
         QPen pen(m_hovered ? Theme::alpha(Theme::Primary, 0.5)
-                           : Theme::alpha(Theme::BorderStrong, 0.7),
+                           : Theme::alpha(Theme::BorderStrong, 0.65),
                  1.0, Qt::DashLine);
         pen.setDashPattern({4, 4});
         painter.setPen(pen);
         painter.setBrush(Theme::alpha(Theme::Surface2, 0.2));
-        painter.drawRoundedRect(rect, 6, 6);
-        // 图标 14px + 间距 2px + 8px 文字，整体垂直居中。
-        Icons::paint(&painter, QRectF(width() / 2.0 - 7, height() / 2.0 - 14, 14, 14),
+        painter.drawRoundedRect(rect, 8, 8);
+        Icons::paint(&painter,
+                     QRectF(width() / 2.0 - 7, height() / 2.0 - 14, 14, 14),
                      Icons::Glyph::Plus,
                      m_hovered ? Theme::Primary : Theme::Text3, 2.0);
-        painter.setFont(Theme::font(8));
+        painter.setFont(Theme::font(9));
         painter.setPen(m_hovered ? Theme::Primary : Theme::Text3);
-        painter.drawText(QRectF(0, height() / 2.0 + 2, width(), 12),
-                         Qt::AlignCenter, QStringLiteral("上传素材"));
+        painter.drawText(QRectF(0, height() / 2.0 + 2, width(), 14),
+                         Qt::AlignCenter, QStringLiteral("继续添加"));
     }
 
     void enterEvent(QEnterEvent *event) override
@@ -1059,8 +1149,59 @@ protected:
         QAbstractButton::leaveEvent(event);
     }
 
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QAbstractButton::resizeEvent(event);
+        const int target = qMax(56, qRound(width() / 1.9));
+        if (height() != target) {
+            setFixedHeight(target);
+        }
+    }
+
 private:
     bool m_hovered = false;
+};
+
+// 相关素材空状态里的示例快捷添加：缩略图 + 名称 + 加号。
+class QuickAddTile : public Card
+{
+public:
+    QuickAddTile(const StudioData::OralMaterial &material,
+                 std::function<void()> onAdd, QWidget *parent = nullptr)
+        : Card(Theme::alpha(Theme::Surface2, 0.45), Theme::Border, 7, parent)
+    {
+        setHoverEnabled(true);
+        setClickable(true);
+        setHoverColors(Theme::alpha(Theme::Primary, 0.16),
+                       Theme::alpha(Theme::Primary, 0.45));
+        setCursor(Qt::PointingHandCursor);
+        setFixedHeight(38);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        contentLayout()->setContentsMargins(6, 5, 6, 5);
+
+        auto *row = new QWidget(this);
+        auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(6);
+        auto *thumb = new QWidget(row);
+        thumb->setFixedSize(44, 28);
+        auto *thumbLayout = new QGridLayout(thumb);
+        thumbLayout->setContentsMargins(0, 0, 0, 0);
+        auto *visual = new Studio::MaterialVisualWidget(thumb);
+        visual->setMaterial(material);
+        visual->setRoundedFrame(4, Theme::Border);
+        thumbLayout->addWidget(visual, 0, 0);
+        layout->addWidget(thumb, 0, Qt::AlignVCenter);
+        auto *name = new ElidedLabel(material.name, row);
+        name->setPixelSize(9);
+        name->setTextColor(Theme::Text2);
+        layout->addWidget(name, 1);
+        layout->addWidget(Studio::iconLabel(Icons::Glyph::Plus, 12,
+                                             Theme::Text3, row),
+                          0, Qt::AlignVCenter);
+        contentLayout()->addWidget(row);
+        connect(this, &Card::clicked, this, std::move(onAdd));
+    }
 };
 
 // 可接收文件拖放的区块卡片：口播视频与相关素材共用。
@@ -1304,6 +1445,994 @@ QWidget *makeCopyButton(const QString &text, const QString &label,
     return button;
 }
 
+bool canvasHasLocalFiles(const QMimeData *mimeData)
+{
+    if (!mimeData) {
+        return false;
+    }
+    for (const QUrl &url : mimeData->urls()) {
+        if (url.isLocalFile()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString oralRatioDimensions(const QString &ratio)
+{
+    return ratio == QLatin1String("16:9") ? QStringLiteral("1920×1080")
+                                          : QStringLiteral("1080×1920");
+}
+
+QString oralRatioHint(const QString &ratio)
+{
+    return ratio == QLatin1String("16:9") ? QStringLiteral("适合 B 站 / 横屏")
+                                          : QStringLiteral("适合抖音 / 视频号");
+}
+
+/* ------------------------------------------------------------------ */
+/* 单页工作台面板                                                       */
+/* ------------------------------------------------------------------ */
+
+// 46px 面板标题栏：图标 + 标题 + meta + 右侧动作，与设计稿 Panel 一致。
+class OralSetupPanel : public QWidget
+{
+public:
+    OralSetupPanel(Icons::Glyph glyph, const QString &title,
+                   const QString &meta, QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("oralSetupPanel"));
+        setStyleSheet(
+            QStringLiteral("#oralSetupPanel { background:%1; border:1px solid %2;"
+                           " border-radius:12px; }")
+                .arg(Theme::Surface1.name(), Theme::Border.name()));
+        auto *root = new QVBoxLayout(this);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(0);
+
+        auto *header = new QWidget(this);
+        header->setFixedHeight(46);
+        m_header = new QHBoxLayout(header);
+        m_header->setContentsMargins(14, 0, 12, 0);
+        m_header->setSpacing(8);
+
+        auto *iconBox = new QWidget(header);
+        iconBox->setFixedSize(24, 24);
+        iconBox->setObjectName(QStringLiteral("oralSetupPanelIcon"));
+        iconBox->setStyleSheet(
+            QStringLiteral("#oralSetupPanelIcon { background:%1;"
+                           " border:1px solid %2; border-radius:7px; }")
+                .arg(Theme::Surface2.name(), Theme::BorderStrong.name()));
+        auto *iconLayout = new QHBoxLayout(iconBox);
+        iconLayout->setContentsMargins(0, 0, 0, 0);
+        iconLayout->addWidget(Studio::iconLabel(glyph, 12, Theme::Text2,
+                                                iconBox),
+                              0, Qt::AlignCenter);
+        m_header->addWidget(iconBox, 0, Qt::AlignVCenter);
+        m_header->addWidget(Ui::label(title, 13, QFont::DemiBold, Theme::Text1,
+                                      header),
+                            0, Qt::AlignVCenter);
+        m_meta = Ui::label(meta, 10, QFont::Normal, Theme::Text3, header);
+        m_header->addWidget(m_meta, 0, Qt::AlignVCenter);
+        m_header->addStretch(1);
+        root->addWidget(header);
+        root->addWidget(Ui::separator(false, this));
+
+        auto *body = new QWidget(this);
+        m_body = new QVBoxLayout(body);
+        m_body->setContentsMargins(12, 12, 12, 12);
+        m_body->setSpacing(0);
+        root->addWidget(body, 1);
+    }
+
+    QHBoxLayout *headerLayout() const { return m_header; }
+    QVBoxLayout *bodyLayout() const { return m_body; }
+    void setMeta(const QString &meta) { m_meta->setText(meta); }
+
+private:
+    QHBoxLayout *m_header = nullptr;
+    QVBoxLayout *m_body = nullptr;
+    QLabel *m_meta = nullptr;
+};
+
+/* ------------------------------------------------------------------ */
+/* 成片画布                                                             */
+/* ------------------------------------------------------------------ */
+
+struct OralStageCallbacks
+{
+    std::function<void(const QString &)> ratioChanged;
+    std::function<void(int, const QString &)> stateChanged;
+    std::function<void(bool)> safeAreaChanged;
+    std::function<void()> uploadRequested;
+    std::function<void()> sampleRequested;
+    std::function<void()> replaceRequested;
+    std::function<void()> removeRequested;
+    std::function<void()> clearMaterialRequested;
+    std::function<void(const QStringList &)> filesDropped;
+};
+
+void drawCanvasChip(QPainter &painter, const QRectF &rect, const QString &text,
+                    const QColor &color, const QColor &background,
+                    const QColor &border, int pixelSize = 9)
+{
+    painter.setPen(border.isValid() ? QPen(border, 1.0) : Qt::NoPen);
+    painter.setBrush(background);
+    painter.drawRoundedRect(rect, 4, 4);
+    painter.setFont(Theme::font(pixelSize, QFont::Medium));
+    painter.setPen(color);
+    painter.drawText(rect, Qt::AlignCenter, text);
+}
+
+QSizeF chipSize(const QString &text, int pixelSize = 9)
+{
+    const QFontMetrics metrics(Theme::font(pixelSize, QFont::Medium));
+    return QSizeF(metrics.horizontalAdvance(text) + 12,
+                  metrics.height() + 3);
+}
+
+class OralStageCanvas : public QWidget
+{
+public:
+    OralStageCanvas(const StudioData::OralProject &project,
+                    const QString &previewMaterialId, int mode, bool safeArea,
+                    const OralStageCallbacks &callbacks,
+                    QWidget *parent = nullptr)
+        : QWidget(parent)
+        , m_project(project)
+        , m_previewMaterialId(previewMaterialId)
+        , m_mode(mode)
+        , m_safeArea(safeArea)
+        , m_callbacks(callbacks)
+    {
+        setMouseTracking(true);
+        setAcceptDrops(true);
+        setAttribute(Qt::WA_Hover, true);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        m_timer = new QTimer(this);
+        m_timer->setInterval(120);
+        connect(m_timer, &QTimer::timeout, this, [this] {
+            if (!m_playing) {
+                return;
+            }
+            m_progress += 1;
+            if (m_progress >= 100) {
+                m_progress = 100;
+                m_playing = false;
+                m_timer->stop();
+            }
+            update();
+        });
+
+        // 空画布的上传入口使用真实按钮：可键盘聚焦，也便于开发预览点击。
+        m_uploadButton = new Button(QStringLiteral("上传口播视频"),
+                                    Button::Primary, this);
+        m_uploadButton->setCompact(true);
+        m_uploadButton->setFixedSize(172, 28);
+        m_uploadButton->setLeadingGlyph(Icons::Glyph::Upload);
+        connect(m_uploadButton, &QAbstractButton::clicked, this, [this] {
+            if (m_callbacks.uploadRequested) {
+                m_callbacks.uploadRequested();
+            }
+        });
+        m_sampleButton = new Button(QStringLiteral("使用示例口播"),
+                                    Button::Default, this);
+        m_sampleButton->setCompact(true);
+        m_sampleButton->setFixedSize(172, 26);
+        m_sampleButton->setLeadingGlyph(Icons::Glyph::Play);
+        connect(m_sampleButton, &QAbstractButton::clicked, this, [this] {
+            if (m_callbacks.sampleRequested) {
+                m_callbacks.sampleRequested();
+            }
+        });
+        const bool empty = !previewMaterial() && !m_project.hasSource;
+        m_uploadButton->setVisible(empty);
+        m_sampleButton->setVisible(empty);
+        if (empty) {
+            m_uploadButton->raise();
+            m_sampleButton->raise();
+        }
+    }
+
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QWidget::resizeEvent(event);
+        if (!m_uploadButton || !m_sampleButton) {
+            return;
+        }
+        const qreal iconTop = height() * 0.24;
+        const qreal top = iconTop + 48 + 82;
+        m_uploadButton->move(qRound((width() - m_uploadButton->width()) / 2.0),
+                             qRound(top));
+        m_sampleButton->move(
+            qRound((width() - m_sampleButton->width()) / 2.0),
+            qRound(top + m_uploadButton->height() + 6));
+        m_uploadButton->raise();
+        m_sampleButton->raise();
+    }
+
+    void setSafeArea(bool active)
+    {
+        m_safeArea = active;
+        update();
+    }
+
+    int progress() const { return m_progress; }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath clip;
+        clip.addRoundedRect(QRectF(rect()), 13, 13);
+        painter.setClipPath(clip);
+        painter.fillRect(rect(), QColor(QStringLiteral("#0B0C10")));
+
+        const StudioData::OralMaterial *material = previewMaterial();
+        if (material) {
+            paintMaterial(painter, *material);
+        } else if (!m_project.hasSource) {
+            paintEmpty(painter);
+        } else if (m_mode == 1) {
+            paintOutput(painter);
+        } else {
+            paintSource(painter);
+        }
+
+        if (m_safeArea) {
+            paintSafeArea(painter);
+        }
+        if (m_dragging) {
+            painter.fillRect(rect(), QColor(5, 6, 10, 178));
+            const QPointF center(width() / 2.0, height() / 2.0);
+            Icons::paint(&painter, QRectF(center.x() - 12,
+                                          center.y() - 42, 24, 24),
+                         Icons::Glyph::Upload, Theme::Primary, 2.0);
+            painter.setFont(Theme::font(11, QFont::Medium));
+            painter.setPen(Theme::Primary);
+            painter.drawText(QRectF(0, center.y() - 10, width(), 20),
+                             Qt::AlignCenter,
+                             m_project.hasSource
+                                 ? QStringLiteral("松开鼠标，替换口播视频")
+                                 : QStringLiteral("松开鼠标，上传口播视频"));
+        }
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        const QPointF point = event->position();
+        if (previewMaterial()) {
+            if (m_returnRect.contains(point) && m_callbacks.clearMaterialRequested) {
+                m_callbacks.clearMaterialRequested();
+            }
+            return;
+        }
+        if (!m_project.hasSource) {
+            return;
+        }
+        togglePlayback();
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        m_hovered = true;
+        const QPointF point = event->position();
+        bool clickable = false;
+        if (previewMaterial()) {
+            clickable = m_returnRect.contains(point);
+        } else if (!m_project.hasSource) {
+            clickable = false;
+        } else {
+            clickable = true;
+        }
+        setCursor(clickable ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        update();
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        m_hovered = false;
+        setCursor(Qt::ArrowCursor);
+        update();
+        QWidget::leaveEvent(event);
+    }
+
+    void dragEnterEvent(QDragEnterEvent *event) override
+    {
+        if (canvasHasLocalFiles(event->mimeData())) {
+            m_dragging = true;
+            update();
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+    }
+
+    void dragMoveEvent(QDragMoveEvent *event) override
+    {
+        if (canvasHasLocalFiles(event->mimeData())) {
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+    }
+
+    void dragLeaveEvent(QDragLeaveEvent *event) override
+    {
+        m_dragging = false;
+        update();
+        QWidget::dragLeaveEvent(event);
+    }
+
+    void dropEvent(QDropEvent *event) override
+    {
+        m_dragging = false;
+        update();
+        QStringList paths;
+        if (event->mimeData()) {
+            for (const QUrl &url : event->mimeData()->urls()) {
+                if (url.isLocalFile()) {
+                    paths.append(url.toLocalFile());
+                }
+            }
+        }
+        if (!paths.isEmpty() && m_callbacks.filesDropped) {
+            m_callbacks.filesDropped(paths);
+            event->acceptProposedAction();
+        } else {
+            event->ignore();
+        }
+    }
+
+private:
+    const StudioData::OralMaterial *previewMaterial() const
+    {
+        for (const StudioData::OralMaterial &material : m_project.materials) {
+            if (material.id == m_previewMaterialId) {
+                return &material;
+            }
+        }
+        return nullptr;
+    }
+
+    int totalSeconds() const
+    {
+        return StudioData::parseElapsed(m_project.source.duration);
+    }
+
+    QString showingTime() const
+    {
+        if (!m_playing && m_progress <= 0) {
+            return m_project.source.duration.isEmpty()
+                ? QStringLiteral("00:00")
+                : m_project.source.duration;
+        }
+        const int seconds =
+            qRound(totalSeconds() * qBound(0, m_progress, 100) / 100.0);
+        return StudioData::formatElapsed(qint64(seconds) * 1000);
+    }
+
+    void togglePlayback()
+    {
+        if (m_progress >= 100) {
+            m_progress = 0;
+        }
+        m_playing = !m_playing;
+        if (m_playing) {
+            m_timer->start();
+        } else {
+            m_timer->stop();
+        }
+        update();
+    }
+
+    void paintPlayCircle(QPainter &painter, const QPointF &center,
+                         qreal side, bool visible)
+    {
+        if (!visible) {
+            return;
+        }
+        const QRectF circle(center.x() - side / 2.0, center.y() - side / 2.0,
+                            side, side);
+        painter.setPen(QPen(QColor(255, 255, 255, 92), 1.0));
+        painter.setBrush(QColor(0, 0, 0, m_project.hasSource ? 140 : 150));
+        painter.drawEllipse(circle);
+        if (m_playing) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(255, 255, 255, 235));
+            painter.drawRoundedRect(
+                QRectF(center.x() - 5, center.y() - 6, 3.5, 12), 1, 1);
+            painter.drawRoundedRect(
+                QRectF(center.x() + 1.5, center.y() - 6, 3.5, 12), 1, 1);
+        } else {
+            Icons::paint(&painter,
+                         QRectF(center.x() - 5, center.y() - 7, 13, 14),
+                         Icons::Glyph::Play, QColor(255, 255, 255, 235), 1.8);
+        }
+    }
+
+    void paintEmpty(QPainter &painter)
+    {
+        QRadialGradient glow(width() / 2.0, height() * 0.24, width() * 0.9);
+        glow.setColorAt(0, QColor(110, 139, 255, 34));
+        glow.setColorAt(0.62, QColor(110, 139, 255, 6));
+        glow.setColorAt(1, QColor(0, 0, 0, 0));
+        painter.fillRect(rect(), glow);
+
+        QPen dashed(QColor(91, 100, 122, 150), 1.0, Qt::DashLine);
+        dashed.setDashPattern({4, 4});
+        painter.setPen(dashed);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRoundedRect(QRectF(rect()).adjusted(10, 10, -10, -10), 9, 9);
+
+        const qreal centerX = width() / 2.0;
+        const qreal iconTop = height() * 0.24;
+        const QRectF iconRect(centerX - 24, iconTop, 48, 48);
+        painter.setPen(QPen(Theme::alpha(Theme::BorderStrong, 0.8), 1.0));
+        painter.setBrush(Theme::alpha(Theme::Surface2, 0.9));
+        painter.drawRoundedRect(iconRect, 15, 15);
+        Icons::paint(&painter, iconRect.adjusted(14, 14, -14, -14),
+                     Icons::Glyph::Film, Theme::Text2, 2.0);
+        const QRectF sparkleRect(iconRect.right() - 13,
+                                 iconRect.bottom() - 13, 19, 19);
+        painter.setPen(QPen(Theme::alpha(Theme::Ai, 0.35), 1.0));
+        painter.setBrush(QColor(QStringLiteral("#1B1509")));
+        painter.drawEllipse(sparkleRect);
+        Icons::paint(&painter, sparkleRect.adjusted(5, 5, -5, -5),
+                     Icons::Glyph::Sparkle, Theme::Ai, 1.6);
+
+        QFont titleFont = Theme::font(13, QFont::DemiBold);
+        painter.setFont(titleFont);
+        painter.setPen(Theme::Text1);
+        painter.drawText(
+            QRectF(0, iconRect.bottom() + 14, width(), 22),
+            Qt::AlignCenter, QStringLiteral("拖入口播视频"));
+
+        painter.setFont(Theme::font(9));
+        painter.setPen(Theme::Text3);
+        painter.drawText(
+            QRectF((width() - 190) / 2.0, iconRect.bottom() + 38, 190, 32),
+            Qt::AlignHCenter | Qt::TextWordWrap,
+            QStringLiteral("直接在 9:16 画布预览成片构图，替换视频后沿用当前包装设置。"));
+
+        const qreal sampleBottom = iconRect.bottom() + 82 + 28 + 6 + 26;
+        painter.setFont(Theme::font(9));
+        painter.setPen(Theme::Text3);
+        painter.drawText(
+            QRectF(0, sampleBottom + 12, width(), 34),
+            Qt::AlignHCenter,
+            QStringLiteral("支持 MP4 / MOV · 1–10 分钟\n建议 1080p 以上 · 人声清晰"));
+        painter.setPen(Theme::alpha(Theme::Text3, 0.7));
+        painter.setFont(Theme::font(8));
+        painter.drawText(
+            QRectF(0, sampleBottom + 48, width(), 16),
+            Qt::AlignCenter, QStringLiteral("或直接把视频拖进画布"));
+    }
+
+    void paintSource(QPainter &painter)
+    {
+        if (!m_project.source.preview.isNull()) {
+            paintCoverImage(painter, QRectF(rect()), m_project.source.preview);
+        } else {
+            Studio::paintStudioScene(painter, QRectF(rect()));
+        }
+        QLinearGradient shade(0, 0, 0, height());
+        shade.setColorAt(0, QColor(4, 5, 9, 128));
+        shade.setColorAt(0.34, QColor(4, 5, 9, 0));
+        shade.setColorAt(0.54, QColor(4, 5, 9, 0));
+        shade.setColorAt(1, QColor(4, 5, 9, 224));
+        painter.fillRect(rect(), shade);
+
+        const QSizeF chip = chipSize(QStringLiteral("口播原片"));
+        const QRectF chipRect(10, 10, chip.width(), chip.height());
+        drawCanvasChip(painter, chipRect, QStringLiteral("口播原片"),
+                       Theme::Primary, Studio::primarySoft(),
+                       Theme::alpha(Theme::Primary, 0.35));
+        if (m_project.source.sample) {
+            const QSizeF sample = chipSize(QStringLiteral("示例"));
+            drawCanvasChip(painter,
+                           QRectF(chipRect.right() + 6, 10, sample.width(),
+                                  sample.height()),
+                           QStringLiteral("示例"),
+                           QColor(255, 255, 255, 191),
+                           QColor(0, 0, 0, 115), Theme::BorderStrong);
+        }
+        if (!m_project.source.resolution.isEmpty()) {
+            const QString resolution = m_project.source.resolution;
+            const QFont font = Theme::monoFont(9);
+            const QFontMetrics metrics(font);
+            const QRectF rect(width() - metrics.horizontalAdvance(resolution)
+                                       - 22,
+                              10, metrics.horizontalAdvance(resolution) + 12,
+                              19);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(0, 0, 0, 140));
+            painter.drawRoundedRect(rect, 4, 4);
+            painter.setFont(font);
+            painter.setPen(QColor(255, 255, 255, 217));
+            painter.drawText(rect, Qt::AlignCenter, resolution);
+        }
+
+        paintPlayCircle(painter, QPointF(width() / 2.0, height() / 2.0), 44,
+                        true);
+
+        const qreal waveHeight = 16;
+        const qreal waveCenterY = height() - 12 - waveHeight / 2.0;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(255, 255, 255, 140));
+        for (int index = 0; index < 28; ++index) {
+            const int barHeight = 22 + (index * 37) % 68;
+            const qreal barPixelHeight = waveHeight * barHeight / 100.0;
+            painter.drawRoundedRect(
+                QRectF(12 + index * 4, waveCenterY - barPixelHeight / 2.0, 2,
+                       barPixelHeight),
+                1, 1);
+        }
+        painter.setFont(Theme::monoFont(9));
+        painter.setPen(QColor(255, 255, 255, 191));
+        painter.drawText(QRectF(width() - 64, height() - 26, 52, 16),
+                         Qt::AlignRight | Qt::AlignVCenter, showingTime());
+
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0, 0, 0, 115));
+        painter.drawRect(QRectF(0, height() - 2, width(), 2));
+        painter.setBrush(Theme::Primary);
+        painter.drawRect(QRectF(0, height() - 2,
+                                width() * (m_playing || m_progress > 0
+                                               ? m_progress / 100.0
+                                               : 0.0),
+                                2));
+    }
+
+    void paintMaterial(QPainter &painter,
+                       const StudioData::OralMaterial &material)
+    {
+        Studio::paintOralMaterial(painter, QRectF(rect()), material);
+        QLinearGradient shade(0, 0, 0, height());
+        shade.setColorAt(0, QColor(4, 5, 9, 133));
+        shade.setColorAt(0.34, QColor(4, 5, 9, 0));
+        shade.setColorAt(0.55, QColor(4, 5, 9, 0));
+        shade.setColorAt(1, QColor(4, 5, 9, 224));
+        painter.fillRect(rect(), shade);
+
+        const QSizeF chip = chipSize(QStringLiteral("素材预览"));
+        const QRectF chipRect(10, 10, chip.width(), chip.height());
+        drawCanvasChip(painter, chipRect, QStringLiteral("素材预览"),
+                       Theme::Ai, Studio::aiSoft(),
+                       Theme::alpha(Theme::Ai, 0.3));
+        if (!material.kind.isEmpty()) {
+            const QSizeF kind = chipSize(material.kind);
+            drawCanvasChip(painter,
+                           QRectF(chipRect.right() + 6, 10, kind.width(),
+                                  kind.height()),
+                           material.kind, QColor(255, 255, 255, 204),
+                           QColor(0, 0, 0, 115),
+                           QColor(255, 255, 255, 51));
+        }
+        if (!material.tag.isEmpty()) {
+            const QFont font = Theme::monoFont(9);
+            const QFontMetrics metrics(font);
+            const QRectF rect(width() - metrics.horizontalAdvance(material.tag)
+                                       - 22,
+                              10, metrics.horizontalAdvance(material.tag) + 12,
+                              19);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(0, 0, 0, 140));
+            painter.drawRoundedRect(rect, 4, 4);
+            painter.setFont(font);
+            painter.setPen(QColor(255, 255, 255, 217));
+            painter.drawText(rect, Qt::AlignCenter, material.tag);
+        }
+
+        const qreal bottom = height() - 14;
+        painter.setFont(Theme::font(12, QFont::Medium));
+        painter.setPen(QColor(255, 255, 255, 240));
+        painter.drawText(QRectF(14, bottom - 40, width() - 28, 18),
+                         Qt::AlignLeft | Qt::AlignVCenter, material.name);
+        painter.setFont(Theme::font(9));
+        painter.setPen(QColor(255, 255, 255, 166));
+        painter.drawText(
+            QRectF(14, bottom - 22, width() - 28, 16),
+            Qt::AlignLeft | Qt::AlignVCenter,
+            QStringLiteral("%1按 %2 裁切后插入成片")
+                .arg(material.duration.isEmpty()
+                         ? QString()
+                         : material.duration + QStringLiteral(" · "),
+                     m_project.ratio));
+
+        const QString returnText = m_project.hasSource
+            ? (m_mode == 1 ? QStringLiteral("返回成片预览")
+                           : QStringLiteral("返回口播原片"))
+            : QStringLiteral("返回上传口播");
+        const QFont returnFont = Theme::font(9, QFont::Medium);
+        const QFontMetrics metrics(returnFont);
+        const QRectF returnRect(14, height() - 28,
+                                metrics.horizontalAdvance(returnText) + 16,
+                                20);
+        painter.setPen(QPen(QColor(255, 255, 255, 51), 1.0));
+        painter.setBrush(QColor(0, 0, 0, 102));
+        painter.drawRoundedRect(returnRect, 4, 4);
+        painter.setFont(returnFont);
+        painter.setPen(QColor(255, 255, 255, 217));
+        painter.drawText(returnRect, Qt::AlignCenter, returnText);
+        m_returnRect = returnRect;
+    }
+
+    void paintOutput(QPainter &painter)
+    {
+        const StudioData::OralTemplate tmpl =
+            StudioData::oralTemplate(m_project.templateId);
+        const QVector<StudioData::OralTranscriptLine> lines =
+            m_project.source.transcript;
+        const int lineIndex =
+            lines.isEmpty()
+                ? 0
+                : qBound(0, int(lines.size() * (m_progress / 100.0)),
+                         lines.size() - 1);
+        const StudioData::OralTranscriptLine active =
+            lines.isEmpty() ? StudioData::OralTranscriptLine()
+                            : lines.at(lineIndex);
+        Studio::OralPosterSpec spec;
+        spec.templateId = m_project.templateId;
+        spec.subtitleStyle = m_project.subtitleStyle;
+        spec.headline = m_project.source.topics.isEmpty()
+            ? tmpl.headline
+            : StudioData::shortOralCaption(
+                  m_project.source.topics.first(), 10);
+        spec.caption = active.text.trimmed().isEmpty()
+            ? tmpl.caption
+            : StudioData::shortOralCaption(active.text, 18);
+        if (!active.highlight.isEmpty()) {
+            spec.keywords = {active.highlight};
+        } else {
+            spec.keywords = m_project.source.topics.mid(0, 2);
+        }
+        spec.materials = m_project.materials.mid(
+            0, m_project.density == StudioData::OralDensity::Low ? 1 : 2);
+        spec.ratio = m_project.ratio;
+        spec.timecode = showingTime();
+        spec.progress =
+            m_playing || m_progress > 0 ? qBound(0, m_progress, 100) : -1;
+        Studio::paintOralPoster(painter, QRectF(rect()), spec);
+
+        const QSizeF chip = chipSize(QStringLiteral("成片预览"));
+        drawCanvasChip(painter,
+                       QRectF(width() - chip.width() - 10, 10, chip.width(),
+                              chip.height()),
+                       QStringLiteral("成片预览"),
+                       QColor(255, 255, 255, 217), QColor(0, 0, 0, 115),
+                       QColor(255, 255, 255, 51));
+
+        paintPlayCircle(painter, QPointF(width() / 2.0, height() / 2.0), 44,
+                        !m_playing || m_hovered);
+    }
+
+    void paintSafeArea(QPainter &painter)
+    {
+        const qreal top = height() * 0.12;
+        const qreal bottom = height() * 0.17;
+        painter.fillRect(QRectF(0, 0, width(), top), QColor(5, 6, 10, 107));
+        painter.fillRect(QRectF(0, height() - bottom, width(), bottom),
+                         QColor(5, 6, 10, 107));
+        QPen dashed(QColor(255, 255, 255, 115), 1.0, Qt::DashLine);
+        dashed.setDashPattern({4, 4});
+        painter.setPen(dashed);
+        painter.drawLine(QPointF(0, top), QPointF(width(), top));
+        painter.drawLine(QPointF(0, height() - bottom),
+                         QPointF(width(), height() - bottom));
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(QColor(255, 255, 255, 56), 1.0, Qt::DashLine));
+        painter.drawRoundedRect(
+            QRectF(width() * 0.06, height() * 0.12, width() * 0.88,
+                   height() * 0.71),
+            7, 7);
+        painter.setFont(Theme::font(7));
+        painter.setPen(QColor(255, 255, 255, 191));
+        painter.drawText(QRectF(width() - 70, top - 12, 60, 10),
+                         Qt::AlignRight, QStringLiteral("顶部信息区"));
+        painter.drawText(QRectF(8, height() - bottom + 2, 70, 10),
+                         Qt::AlignLeft, QStringLiteral("底部操作区"));
+    }
+
+    StudioData::OralProject m_project;
+    QString m_previewMaterialId;
+    int m_mode = 0;
+    bool m_safeArea = false;
+    bool m_playing = false;
+    bool m_hovered = false;
+    bool m_dragging = false;
+    int m_progress = 0;
+    QTimer *m_timer = nullptr;
+    OralStageCallbacks m_callbacks;
+    Button *m_uploadButton = nullptr;
+    Button *m_sampleButton = nullptr;
+    QRectF m_returnRect;
+};
+
+class OralSetupStage : public QWidget
+{
+public:
+    OralSetupStage(const StudioData::OralProject &project,
+                   const QString &previewMaterialId, int mode, bool safeArea,
+                   const OralStageCallbacks &callbacks,
+                   QWidget *parent = nullptr)
+        : QWidget(parent)
+        , m_project(project)
+        , m_previewMaterialId(previewMaterialId)
+        , m_mode(mode)
+        , m_safeArea(safeArea)
+        , m_callbacks(callbacks)
+    {
+        setObjectName(QStringLiteral("oralSetupStage"));
+        setStyleSheet(
+            QStringLiteral("#oralSetupStage { background:%1; border:1px solid %2;"
+                           " border-radius:12px; }")
+                .arg(Theme::Surface1.name(), Theme::Border.name()));
+        setFixedWidth(300);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+        m_root = new QVBoxLayout(this);
+        m_root->setContentsMargins(0, 0, 0, 0);
+        m_root->setSpacing(0);
+        buildHeader();
+        m_content = new QWidget(this);
+        m_contentLayout = new QVBoxLayout(m_content);
+        m_contentLayout->setContentsMargins(0, 0, 0, 0);
+        m_contentLayout->setSpacing(0);
+        m_root->addWidget(m_content);
+        buildContent();
+    }
+
+    void setPreviewMaterialId(const QString &id)
+    {
+        if (m_previewMaterialId == id) {
+            return;
+        }
+        m_previewMaterialId = id;
+        buildContent();
+    }
+
+    void setMode(int mode)
+    {
+        if (m_mode == mode) {
+            return;
+        }
+        m_mode = mode;
+        buildContent();
+    }
+
+    void setProject(const StudioData::OralProject &project)
+    {
+        m_project = project;
+        buildContent();
+    }
+
+    int mode() const { return m_mode; }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QWidget::resizeEvent(event);
+        if (!m_canvas) {
+            return;
+        }
+        const qreal available = qMax(120, width() - 24);
+        const qreal factor =
+            m_project.ratio == QLatin1String("16:9") ? 9.0 / 16.0 : 16.0 / 9.0;
+        const int target = qRound(available * factor);
+        if (m_canvas->height() != target) {
+            m_canvas->setFixedHeight(target);
+        }
+    }
+
+private:
+    void buildHeader()
+    {
+        auto *header = new QWidget(this);
+        header->setFixedHeight(42);
+        auto *layout = new QHBoxLayout(header);
+        layout->setContentsMargins(12, 0, 12, 0);
+        layout->setSpacing(7);
+
+        auto *iconBox = new QWidget(header);
+        iconBox->setFixedSize(24, 24);
+        iconBox->setObjectName(QStringLiteral("oralStageIcon"));
+        iconBox->setStyleSheet(
+            QStringLiteral("#oralStageIcon { background:%1;"
+                           " border:1px solid %2; border-radius:7px; }")
+                .arg(Theme::alpha(Theme::Primary, 0.14)
+                         .name(QColor::HexArgb),
+                     Theme::alpha(Theme::Primary, 0.25)
+                         .name(QColor::HexArgb)));
+        auto *iconLayout = new QHBoxLayout(iconBox);
+        iconLayout->setContentsMargins(0, 0, 0, 0);
+        iconLayout->addWidget(Studio::iconLabel(Icons::Glyph::Film, 14,
+                                                Theme::Primary, iconBox),
+                              0, Qt::AlignCenter);
+        layout->addWidget(iconBox, 0, Qt::AlignVCenter);
+        layout->addWidget(Ui::label(QStringLiteral("成片画布"), 12,
+                                    QFont::DemiBold, Theme::Text1, header),
+                          0, Qt::AlignVCenter);
+        layout->addSpacing(2);
+        layout->addWidget(new StatusDot(4, Theme::Success, header), 0,
+                          Qt::AlignVCenter);
+        layout->addWidget(Ui::label(QStringLiteral("实时"), 9, QFont::Normal,
+                                    Theme::Text3, header),
+                          0, Qt::AlignVCenter);
+        layout->addStretch(1);
+        auto *ratioSwitch = new Studio::SegmentedControl(header);
+        ratioSwitch->setOptions({QStringLiteral("9:16"),
+                                 QStringLiteral("16:9")});
+        ratioSwitch->setCompact(true);
+        ratioSwitch->setPixelSize(9);
+        ratioSwitch->setFixedWidth(86);
+        ratioSwitch->setCurrentIndex(m_project.ratio == QLatin1String("16:9")
+                                         ? 1
+                                         : 0);
+        connect(ratioSwitch, &Studio::SegmentedControl::currentChanged, this,
+                [this](int index) {
+                    if (m_callbacks.ratioChanged) {
+                        m_callbacks.ratioChanged(
+                            index == 1 ? QStringLiteral("16:9")
+                                       : QStringLiteral("9:16"));
+                    }
+                });
+        layout->addWidget(ratioSwitch, 0, Qt::AlignVCenter);
+        m_root->addWidget(header);
+        m_root->addWidget(Ui::separator(false, this));
+    }
+
+    void buildContent()
+    {
+        Studio::clearLayout(m_contentLayout);
+        m_canvas = nullptr;
+
+        if (m_project.hasSource) {
+            auto *tabsRow = new QWidget(m_content);
+            auto *tabsLayout = new QHBoxLayout(tabsRow);
+            tabsLayout->setContentsMargins(10, 6, 10, 4);
+            tabsLayout->setSpacing(0);
+            auto *tabs = new Studio::SegmentedControl(tabsRow);
+            QStringList options = {QStringLiteral("口播原片"),
+                                   QStringLiteral("成片预览")};
+            if (!m_previewMaterialId.isEmpty()) {
+                options.append(QStringLiteral("素材预览"));
+            }
+            tabs->setOptions(options);
+            tabs->setCompact(true);
+            tabs->setPixelSize(9);
+            const int current = !m_previewMaterialId.isEmpty()
+                ? 2
+                : (m_mode == 1 ? 1 : 0);
+            tabs->setCurrentIndex(current);
+            connect(tabs, &Studio::SegmentedControl::currentChanged, this,
+                    [this](int index) {
+                        if (index == 2) {
+                            return;
+                        }
+                        const bool hadMaterial =
+                            !m_previewMaterialId.isEmpty();
+                        m_previewMaterialId.clear();
+                        m_mode = index;
+                        buildContent();
+                        if (m_callbacks.stateChanged) {
+                            m_callbacks.stateChanged(m_mode, QString());
+                        }
+                        if (hadMaterial) {
+                            update();
+                        }
+                    });
+            tabsLayout->addWidget(tabs, 1);
+            m_contentLayout->addWidget(tabsRow);
+        }
+
+        auto *canvasRow = new QWidget(m_content);
+        auto *canvasLayout = new QVBoxLayout(canvasRow);
+        canvasLayout->setContentsMargins(12, 2, 12, 6);
+        canvasLayout->setSpacing(0);
+        m_canvas = new OralStageCanvas(m_project, m_previewMaterialId, m_mode,
+                                       m_safeArea, m_callbacks, canvasRow);
+        canvasLayout->addWidget(m_canvas);
+        m_contentLayout->addWidget(canvasRow);
+
+        auto *metaRow = new QWidget(m_content);
+        auto *metaLayout = new QHBoxLayout(metaRow);
+        metaLayout->setContentsMargins(12, 2, 12, 4);
+        metaLayout->setSpacing(6);
+        auto *ratioLabel = new ElidedLabel(
+            QStringLiteral("%1 · %2 · %3")
+                .arg(m_project.ratio, oralRatioDimensions(m_project.ratio),
+                     oralRatioHint(m_project.ratio)),
+            metaRow);
+        ratioLabel->setPixelSize(9);
+        ratioLabel->setTextColor(Theme::Text3);
+        metaLayout->addWidget(ratioLabel, 1);
+        auto *safe = new LinkLabel(QStringLiteral("安全区"), metaRow);
+        safe->setPixelSize(9);
+        safe->setTextColor(m_safeArea ? Theme::Primary : Theme::Text3);
+        safe->setHoverColor(Theme::Text1);
+        safe->setUnderlineOnHover(false);
+        safe->setCheckable(true);
+        safe->setChecked(m_safeArea);
+        safe->setToolTip(QStringLiteral(
+            "显示抖音 / 视频号等平台的界面遮挡区域，仅用于检查字幕与主体位置"));
+        connect(safe, &QAbstractButton::toggled, this, [this, safe](bool on) {
+            m_safeArea = on;
+            safe->setTextColor(on ? Theme::Primary : Theme::Text3);
+            if (m_canvas) {
+                m_canvas->setSafeArea(on);
+            }
+            if (m_callbacks.safeAreaChanged) {
+                m_callbacks.safeAreaChanged(on);
+            }
+        });
+        metaLayout->addWidget(safe, 0, Qt::AlignVCenter);
+        m_contentLayout->addWidget(metaRow);
+
+        auto *footRow = new QWidget(m_content);
+        auto *footLayout = new QHBoxLayout(footRow);
+        footLayout->setContentsMargins(12, 0, 12, 10);
+        footLayout->setSpacing(4);
+        if (m_project.hasSource) {
+            auto *name = new ElidedLabel(m_project.source.name, footRow);
+            name->setPixelSize(10);
+            name->setTextColor(Theme::Text2);
+            name->setToolTip(m_project.source.name);
+            footLayout->addWidget(name, 1);
+            auto *replace = new LinkLabel(QStringLiteral("替换"), footRow);
+            replace->setPixelSize(10);
+            replace->setTextColor(Theme::Text3);
+            replace->setHoverColor(Theme::Text1);
+            replace->setUnderlineOnHover(false);
+            connect(replace, &QAbstractButton::clicked, this, [this] {
+                if (m_callbacks.replaceRequested) {
+                    m_callbacks.replaceRequested();
+                }
+            });
+            footLayout->addWidget(replace, 0, Qt::AlignVCenter);
+            footLayout->addWidget(Ui::label(QStringLiteral("·"), 10,
+                                             QFont::Normal,
+                                             Theme::BorderStrong, footRow));
+            auto *remove = new LinkLabel(QStringLiteral("移除"), footRow);
+            remove->setPixelSize(10);
+            remove->setTextColor(Theme::Text3);
+            remove->setHoverColor(Theme::Danger);
+            remove->setUnderlineOnHover(false);
+            connect(remove, &QAbstractButton::clicked, this, [this] {
+                if (m_callbacks.removeRequested) {
+                    m_callbacks.removeRequested();
+                }
+            });
+            footLayout->addWidget(remove, 0, Qt::AlignVCenter);
+        } else {
+            footLayout->addWidget(Ui::label(
+                QStringLiteral("支持 MP4 / MOV · 1–10 分钟 · 建议 1080p 以上"),
+                9, QFont::Normal, Theme::Text3, footRow));
+        }
+        m_contentLayout->addWidget(footRow);
+
+        if (m_canvas) {
+            const qreal available = qMax(120, width() - 24);
+            const qreal factor = m_project.ratio == QLatin1String("16:9")
+                ? 9.0 / 16.0
+                : 16.0 / 9.0;
+            m_canvas->setFixedHeight(qRound(available * factor));
+        }
+    }
+
+    StudioData::OralProject m_project;
+    QString m_previewMaterialId;
+    int m_mode = 0;
+    bool m_safeArea = false;
+    OralStageCallbacks m_callbacks;
+    QVBoxLayout *m_root = nullptr;
+    QWidget *m_content = nullptr;
+    QVBoxLayout *m_contentLayout = nullptr;
+    OralStageCanvas *m_canvas = nullptr;
+};
+
 } // namespace
 
 /* ------------------------------------------------------------------ */
@@ -1479,7 +2608,7 @@ void OralPage::rebuildHub()
     statsLayout->setContentsMargins(0, 0, 0, 16);
     statsLayout->setSpacing(10);
     auto addStat = [&](const QString &html) {
-        statsLayout->addWidget(Ui::richLabel(html, 10, Theme::Text3, stats));
+        statsLayout->addWidget(Ui::richLabel(html, 11, Theme::Text3, stats));
     };
     addStat(QStringLiteral("本月已生成 <b style=\"color:%1\">24</b> 条口播")
                 .arg(Theme::Text1.name()));
@@ -1495,15 +2624,15 @@ void OralPage::rebuildHub()
     auto *readyDot = new StatusDot(6, Theme::Success, stats);
     statsLayout->addWidget(readyDot);
     statsLayout->addWidget(Ui::label(QStringLiteral("本地素材库已就绪 · 8 个相关素材"),
-                                     10, QFont::Normal, Theme::Text3, stats));
+                                     11, QFont::Normal, Theme::Text3, stats));
     m_hubLayout->addWidget(stats);
 
     auto *heroRow = new QWidget(m_hubContent);
-    heroRow->setMinimumHeight(244);
+    heroRow->setMinimumHeight(258);
     heroRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     auto *heroLayout = new QHBoxLayout(heroRow);
     heroLayout->setContentsMargins(0, 0, 0, 0);
-    heroLayout->setSpacing(14);
+    heroLayout->setSpacing(16);
     heroLayout->addWidget(buildHubHero(), 146);
     heroLayout->addWidget(buildHubProcessPanel(), 100);
     m_hubLayout->addWidget(heroRow);
@@ -1609,8 +2738,8 @@ QWidget *OralPage::buildHubHero()
 {
     auto *card = new OralHeroButton(m_hubContent);
     auto *layout = new QHBoxLayout(card);
-    layout->setContentsMargins(16, 16, 16, 16);
-    layout->setSpacing(12);
+    layout->setContentsMargins(20, 20, 20, 20);
+    layout->setSpacing(8);
 
     auto *left = new QWidget(card);
     auto *leftLayout = new QVBoxLayout(left);
@@ -1622,31 +2751,39 @@ QWidget *OralPage::buildHubHero()
                      Theme::alpha(Theme::Ai, 0.30), left),
         0, Qt::AlignLeft);
     leftLayout->addSpacing(9);
-    leftLayout->addWidget(Ui::label(QStringLiteral("真人口播 · 一键包装"), 17,
+    leftLayout->addWidget(Ui::label(QStringLiteral("真人口播 · 一键包装"), 18,
                                     QFont::DemiBold, Theme::Text1, left));
     leftLayout->addSpacing(4);
     auto *description = Ui::label(
         QStringLiteral("上传一段真人口播即可开始；产品、场景等相关素材可选，AI 理解内容后自动生成画面、字幕与节奏包装。"),
         11, QFont::Normal, Theme::Text2, left);
     description->setWordWrap(true);
-    description->setMaximumWidth(360);
+    description->setMaximumWidth(390);
     leftLayout->addWidget(description);
-    leftLayout->addSpacing(10);
-    leftLayout->addWidget(makeBullet(QStringLiteral("智能素材匹配，B-Roll 自动插入"),
-                                     Theme::Ai, left));
-    leftLayout->addWidget(makeBullet(QStringLiteral("模板、字幕、转场、BGM 一次到位"),
-                                     Theme::Ai, left));
-    leftLayout->addWidget(makeBullet(QStringLiteral("成片生成后自动下载"), Theme::Ai,
-                                     left));
-    leftLayout->addWidget(makeBullet(
-        QStringLiteral("可同时生成可编辑的剪映草稿"), Theme::Ai, left));
+    leftLayout->addSpacing(12);
+    auto *benefits = new QWidget(left);
+    auto *benefitsGrid = new QGridLayout(benefits);
+    benefitsGrid->setContentsMargins(0, 0, 0, 0);
+    benefitsGrid->setHorizontalSpacing(16);
+    benefitsGrid->setVerticalSpacing(6);
+    const QStringList benefitItems = {
+        QStringLiteral("智能素材匹配，B-Roll 自动插入"),
+        QStringLiteral("模板、字幕、转场、BGM 一次到位"),
+        QStringLiteral("成片生成后自动下载"),
+        QStringLiteral("可同时生成可编辑的剪映草稿")};
+    for (int index = 0; index < benefitItems.size(); ++index) {
+        benefitsGrid->addWidget(makeBullet(benefitItems.at(index), Theme::Ai,
+                                           benefits),
+                                index / 2, index % 2);
+    }
+    leftLayout->addWidget(benefits);
     leftLayout->addStretch(1);
 
     auto *action = new QWidget(left);
     auto *actionLayout = new QHBoxLayout(action);
     actionLayout->setContentsMargins(0, 0, 0, 0);
     actionLayout->setSpacing(4);
-    auto *actionLabel = Ui::label(QStringLiteral("开始口播包装"), 11,
+    auto *actionLabel = Ui::label(QStringLiteral("开始口播包装"), 12,
                                   QFont::Medium, Theme::Primary, action);
     actionLayout->addWidget(actionLabel);
     actionLayout->addWidget(Studio::iconLabel(Icons::Glyph::ChevronRight, 11,
@@ -1666,22 +2803,23 @@ QWidget *OralPage::buildHubProcessPanel()
 {
     auto *panel = new GradientPanel(m_hubContent);
     auto *layout = qobject_cast<QVBoxLayout *>(panel->layout());
+    layout->setContentsMargins(20, 20, 20, 20);
     layout->setSpacing(0);
 
     auto *header = new QWidget(panel);
     auto *headerLayout = new QHBoxLayout(header);
     headerLayout->setContentsMargins(0, 0, 0, 0);
     headerLayout->setSpacing(8);
-    headerLayout->addWidget(makeIconCircle(Icons::Glyph::Wand, 24, Theme::Ai,
+    headerLayout->addWidget(makeIconCircle(Icons::Glyph::Wand, 32, Theme::Ai,
                                            Studio::aiSoft(),
                                            Theme::alpha(Theme::Ai, 0.3), header),
                             0, Qt::AlignVCenter);
     auto *titles = new QVBoxLayout;
     titles->setContentsMargins(0, 0, 0, 0);
     titles->setSpacing(1);
-    titles->addWidget(Ui::label(QStringLiteral("上传素材，三步成片"), 12,
+    titles->addWidget(Ui::label(QStringLiteral("上传素材，三步成片"), 13,
                                 QFont::DemiBold, Theme::Text1, header));
-    titles->addWidget(Ui::label(QStringLiteral("全程无需手动剪辑，AI 自动完成"), 9,
+    titles->addWidget(Ui::label(QStringLiteral("全程无需手动剪辑，AI 自动完成"), 10,
                                 QFont::Normal, Theme::Text3, header));
     headerLayout->addLayout(titles, 1);
     layout->addWidget(header);
@@ -1707,14 +2845,14 @@ QWidget *OralPage::buildHubProcessPanel()
         auto *row = new QWidget(panel);
         auto *rowLayout = new QHBoxLayout(row);
         rowLayout->setContentsMargins(0, 0, 0, 0);
-        rowLayout->setSpacing(10);
+        rowLayout->setSpacing(12);
         auto *number = new QLabel(QString::number(index + 1), row);
-        number->setFixedSize(24, 24);
+        number->setFixedSize(28, 28);
         number->setAlignment(Qt::AlignCenter);
-        number->setFont(Theme::monoFont(9));
+        number->setFont(Theme::monoFont(10));
         number->setStyleSheet(
             QStringLiteral("color:%1;background:%2;border:1px solid %3;"
-                           "border-radius:12px;")
+                           "border-radius:14px;")
                 .arg(Theme::Text2.name(), Theme::Surface2.name(),
                      Theme::BorderStrong.name()));
         rowLayout->addWidget(number, 0, Qt::AlignTop);
@@ -1726,11 +2864,11 @@ QWidget *OralPage::buildHubProcessPanel()
         titleRow->setSpacing(5);
         titleRow->addWidget(Studio::iconLabel(steps.at(index).glyph, 10,
                                                Theme::Text3, row));
-        titleRow->addWidget(Ui::label(steps.at(index).title, 10, QFont::Medium,
+        titleRow->addWidget(Ui::label(steps.at(index).title, 11, QFont::Medium,
                                        Theme::Text1, row));
         titleRow->addStretch(1);
         texts->addLayout(titleRow);
-        auto *desc = Ui::label(steps.at(index).description, 9, QFont::Normal,
+        auto *desc = Ui::label(steps.at(index).description, 10, QFont::Normal,
                                Theme::Text3, row);
         desc->setWordWrap(true);
         texts->addWidget(desc);
@@ -1755,7 +2893,7 @@ QWidget *OralPage::buildHubProcessPanel()
     noteLayout->addWidget(Studio::iconLabel(Icons::Glyph::Clock, 9, Theme::Text3,
                                              note));
     auto *noteLabel = Ui::label(
-        QStringLiteral("可切到其他页面，任务在后台继续，完成后自动下载"), 9,
+        QStringLiteral("可切到其他页面，任务在后台继续，完成后自动下载"), 10,
         QFont::Normal, Theme::Text3, note);
     noteLabel->setWordWrap(true);
     noteLayout->addWidget(noteLabel, 1);
@@ -1864,12 +3002,12 @@ QWidget *OralPage::createTemplateCard(const QString &templateId, bool selected,
 QWidget *OralPage::createRecentCard(const StudioData::OralResult &result,
                                     QWidget *parent)
 {
-    auto *card = new Card(Theme::Surface1, Theme::Border, 10, parent);
-    card->setFixedHeight(142);
+    auto *card = new Card(Theme::Surface1, Theme::Border, 11, parent);
+    card->setFixedHeight(156);
     card->setHoverEnabled(true);
     card->setClickable(true);
     card->setHoverColors(Theme::Surface1, Theme::BorderStrong);
-    card->contentLayout()->setContentsMargins(10, 10, 10, 10);
+    card->contentLayout()->setContentsMargins(12, 12, 12, 12);
     card->contentLayout()->setSpacing(0);
 
     auto *row = new QWidget(card);
@@ -1878,7 +3016,7 @@ QWidget *OralPage::createRecentCard(const StudioData::OralResult &result,
     layout->setSpacing(12);
 
     auto *poster = new Studio::OralPosterWidget(row);
-    poster->setFixedSize(66, 118);
+    poster->setFixedSize(74, 132);
     const StudioData::OralTemplate tmpl = StudioData::oralTemplate(result.templateId);
     Studio::OralPosterSpec spec;
     spec.templateId = result.templateId;
@@ -1910,7 +3048,7 @@ QWidget *OralPage::createRecentCard(const StudioData::OralResult &result,
     top->setSpacing(6);
     top->addWidget(new Chip(QStringLiteral("已完成"), Chip::Ok, texts), 0);
     top->addStretch(1);
-    auto *time = Ui::label(StudioData::formatGenerationTime(result.generatedAt), 9,
+    auto *time = Ui::label(StudioData::formatGenerationTime(result.generatedAt), 10,
                            QFont::Normal, Theme::Text3, texts);
     time->setToolTip(QStringLiteral("生成时间：%1")
                          .arg(StudioData::formatGenerationFullTime(result.generatedAt)));
@@ -1918,21 +3056,21 @@ QWidget *OralPage::createRecentCard(const StudioData::OralResult &result,
     textsLayout->addLayout(top);
     textsLayout->addSpacing(6);
     auto *name = new ElidedLabel(result.projectName, texts);
-    name->setPixelSize(12);
+    name->setPixelSize(13);
     name->setFontWeight(QFont::Medium);
     name->setTextColor(Theme::Text1);
     textsLayout->addWidget(name);
     textsLayout->addSpacing(2);
     auto *meta = Ui::label(QStringLiteral("%1 · %2 · %3")
                                .arg(tmpl.name, result.durationLabel, result.ratio),
-                           9, QFont::Normal, Theme::Text3, texts);
+                           10, QFont::Normal, Theme::Text3, texts);
     textsLayout->addWidget(meta);
     textsLayout->addStretch(1);
     auto *bottom = new QHBoxLayout;
     bottom->setContentsMargins(0, 0, 0, 0);
     bottom->setSpacing(4);
     auto *title = new ElidedLabel(result.title, texts);
-    title->setPixelSize(10);
+    title->setPixelSize(11);
     title->setTextColor(Theme::Text2);
     bottom->addWidget(title, 1);
     bottom->addWidget(Studio::iconLabel(Icons::Glyph::ChevronRight, 11,
@@ -1987,10 +3125,15 @@ void OralPage::openNewProject(bool sample)
     const QString templateId = m_project.templateId;
     m_project = StudioData::defaultOralProject();
     m_project.templateId = templateId;
+    m_previewMaterialId.clear();
+    m_safeAreaOverlay = false;
     if (sample) {
         m_project.source = StudioData::demoOralSource();
         m_project.hasSource = true;
         m_project.materials = StudioData::demoMaterials();
+        m_stageMode = 1;
+    } else {
+        m_stageMode = 0;
     }
     showSetup();
 }
@@ -2004,33 +3147,50 @@ void OralPage::rebuildSetup()
         root->setSpacing(0);
     }
     int scrollValue = 0;
-    if (auto *oldScroll = m_setupScreen->findChild<QScrollArea *>()) {
-        if (oldScroll->verticalScrollBar()) {
-            scrollValue = oldScroll->verticalScrollBar()->value();
-        }
+    if (m_setupScroll && m_setupScroll->verticalScrollBar()) {
+        scrollValue = m_setupScroll->verticalScrollBar()->value();
     }
-    // 旧步骤里的缩略图控件即将重建，先取消登记避免异步回调更新悬空指针。
+    m_setupScroll = nullptr;
+    // 旧的素材缩略图与画布即将重建，先清空登记避免异步回调更新悬空指针。
     m_previewWidgets.clear();
     m_sourcePreviewUpdater = {};
     m_sourceMetaLabel = nullptr;
+    m_setupMaterialTiles.clear();
+    m_setupStage = nullptr;
     Studio::clearLayout(root);
 
-    // 进入素材步骤时补齐真实缩略图；视频缩略图在后台生成。
+    // 进入工作台时补齐真实缩略图；视频缩略图在后台生成。
     ensureMaterialPreviews();
 
     root->addWidget(buildSetupHeader());
     root->addWidget(Ui::separator(false, m_setupScreen));
 
     auto *scrollContent = new QWidget;
-    auto *body = new QVBoxLayout(scrollContent);
-    body->setContentsMargins(22, 14, 22, 16);
-    body->setSpacing(0);
+    auto *body = new QHBoxLayout(scrollContent);
+    body->setContentsMargins(24, 12, 24, 12);
+    body->setSpacing(16);
     body->setAlignment(Qt::AlignTop);
-    body->addWidget(m_project.step == 1 ? buildSetupStepOne()
-                                        : buildSetupStepTwo());
+    body->addWidget(buildSetupStagePanel(), 0, Qt::AlignTop);
+
+    auto *right = new QWidget(scrollContent);
+    auto *rightLayout = new QVBoxLayout(right);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(16);
+
+    auto *topRow = new QWidget(right);
+    auto *topLayout = new QHBoxLayout(topRow);
+    topLayout->setContentsMargins(0, 0, 0, 0);
+    topLayout->setSpacing(16);
+    topLayout->addWidget(buildSetupMaterialsPanel(), 1);
+    topLayout->addWidget(buildSetupTemplatesPanel(), 0, Qt::AlignTop);
+    rightLayout->addWidget(topRow, 1);
+    rightLayout->addWidget(buildSetupSoundPanel(), 0);
+    body->addWidget(right, 1);
+
     auto *scroll = makeScrollArea(scrollContent, m_setupScreen);
-    // 包装设置内容超出窗口时显示统一滚动条，内容不溢出时不显示。
+    // 三栏工作台尽量一屏放下；内容超出窗口时才出现统一滚动条。
     scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    m_setupScroll = scroll;
     root->addWidget(scroll, 1);
     root->addWidget(Ui::separator(false, m_setupScreen));
     root->addWidget(buildSetupFooter());
@@ -2046,7 +3206,7 @@ QWidget *OralPage::buildSetupHeader()
 {
     auto *header = new QWidget(m_setupScreen);
     auto *layout = new QVBoxLayout(header);
-    layout->setContentsMargins(22, 12, 22, 12);
+    layout->setContentsMargins(24, 12, 24, 12);
     layout->setSpacing(0);
 
     auto *breadcrumb = new QWidget(header);
@@ -2064,20 +3224,16 @@ QWidget *OralPage::buildSetupHeader()
     breadcrumbLayout->addWidget(Ui::label(QStringLiteral("/"), 10, QFont::Normal,
                                            Theme::BorderStrong, breadcrumb));
     breadcrumbLayout->addWidget(Ui::label(QStringLiteral("真人口播"), 10,
-                                           QFont::Normal, Theme::Text2, breadcrumb));
-    breadcrumbLayout->addWidget(Ui::label(QStringLiteral("/"), 10, QFont::Normal,
-                                           Theme::BorderStrong, breadcrumb));
-    breadcrumbLayout->addWidget(
-        Ui::label(m_project.step == 1 ? QStringLiteral("上传素材")
-                                      : QStringLiteral("包装设置"),
-                  10, QFont::Normal, Theme::Text2, breadcrumb));
-    auto *savedDot = new StatusDot(6, Theme::Success, breadcrumb);
-    breadcrumbLayout->addSpacing(4);
-    breadcrumbLayout->addWidget(savedDot);
+                                           QFont::Normal, Theme::Text2,
+                                           breadcrumb));
+    breadcrumbLayout->addSpacing(6);
+    breadcrumbLayout->addWidget(new StatusDot(6, Theme::Success, breadcrumb));
     breadcrumbLayout->addWidget(Ui::label(QStringLiteral("草稿已自动保存"), 9,
-                                           QFont::Normal, Theme::Text3, breadcrumb));
+                                           QFont::Normal, Theme::Text3,
+                                           breadcrumb));
     breadcrumbLayout->addStretch(1);
-    auto *exit = new Button(QStringLiteral("退出编辑"), Button::Ghost, breadcrumb);
+    auto *exit = new Button(QStringLiteral("退出编辑"), Button::Ghost,
+                            breadcrumb);
     exit->setCompact(true);
     connect(exit, &QAbstractButton::clicked, this, &OralPage::showHub);
     breadcrumbLayout->addWidget(exit);
@@ -2090,65 +3246,732 @@ QWidget *OralPage::buildSetupHeader()
     titleLayout->setSpacing(10);
     auto *titles = new QVBoxLayout;
     titles->setContentsMargins(0, 0, 0, 0);
-    titles->setSpacing(2);
+    titles->setSpacing(3);
     auto *titleLine = new QHBoxLayout;
     titleLine->setContentsMargins(0, 0, 0, 0);
     titleLine->setSpacing(8);
-    titleLine->addWidget(Ui::label(QStringLiteral("真人口播包装"), 16,
+    titleLine->addWidget(Ui::label(QStringLiteral("真人口播包装"), 18,
                                     QFont::DemiBold, Theme::Text1, header));
-    if (m_project.step == 1 && m_project.hasSource && m_project.source.sample) {
-        titleLine->addWidget(new Chip(QStringLiteral("示例项目"), Chip::Ai, header));
+    if (m_project.hasSource && m_project.source.sample) {
+        titleLine->addWidget(new Chip(QStringLiteral("示例项目"), Chip::Ai,
+                                      header));
     }
     titleLine->addStretch(1);
     titles->addLayout(titleLine);
     auto *description = Ui::label(
-        m_project.step == 1
-            ? QStringLiteral("添加一段真人口播（相关素材可选），AI 会先理解内容，再按模板完成包装。")
-            : QStringLiteral("选择包装模板和细节，AI 会按口播节奏清理气口、生成字幕、B-Roll 与音乐。"),
+        QStringLiteral("上传口播与相关素材，选择包装模板并调整声音，"
+                       "左侧画布实时预览成片效果。"),
         11, QFont::Normal, Theme::Text2, header);
     description->setWordWrap(true);
     titles->addWidget(description);
     titleLayout->addLayout(titles, 1);
 
-    auto *flow = new QWidget(header);
-    auto *flowLayout = new QHBoxLayout(flow);
-    flowLayout->setContentsMargins(0, 2, 0, 0);
-    flowLayout->setSpacing(5);
-    auto addFlow = [&](const QString &text) {
-        auto *chip = new QLabel(text, flow);
-        chip->setFont(Theme::font(9));
-        chip->setStyleSheet(
-            QStringLiteral("color:%1;background:%2;border:1px solid %3;"
-                           "border-radius:4px;padding:1px 6px;")
-                .arg(Theme::Text3.name(), Theme::Surface2.name(),
-                     Theme::Border.name()));
-        flowLayout->addWidget(chip);
-    };
-    addFlow(QStringLiteral("口播原片"));
-    flowLayout->addWidget(Ui::label(QStringLiteral("→"), 9, QFont::Normal,
-                                    Theme::BorderStrong, flow));
-    addFlow(QStringLiteral("AI 包装"));
-    flowLayout->addWidget(Ui::label(QStringLiteral("→"), 9, QFont::Normal,
-                                    Theme::BorderStrong, flow));
-    addFlow(QStringLiteral("成片"));
-    titleLayout->addWidget(flow, 0, Qt::AlignTop);
+    auto *ratioPill = new QWidget(header);
+    ratioPill->setObjectName(QStringLiteral("oralRatioPill"));
+    ratioPill->setStyleSheet(
+        QStringLiteral("#oralRatioPill { background:%1; border:1px solid %2;"
+                       " border-radius:9px; }")
+            .arg(Theme::alpha(Theme::Surface1, 0.8)
+                     .name(QColor::HexArgb),
+                 Theme::Border.name()));
+    auto *ratioLayout = new QHBoxLayout(ratioPill);
+    ratioLayout->setContentsMargins(12, 5, 12, 5);
+    ratioLayout->setSpacing(7);
+    ratioLayout->addWidget(Ui::label(QStringLiteral("成片画幅"), 10,
+                                      QFont::Normal, Theme::Text3,
+                                      ratioPill));
+    ratioLayout->addWidget(monoLabel(m_project.ratio, 11, Theme::Text1,
+                                      ratioPill));
+    ratioLayout->addWidget(monoLabel(oralRatioDimensions(m_project.ratio), 10,
+                                      Theme::Text3, ratioPill));
+    ratioLayout->addWidget(Studio::tagLabel(
+        m_project.ratio == QLatin1String("9:16") ? QStringLiteral("竖屏")
+                                                 : QStringLiteral("横屏"),
+        Theme::Primary, Theme::alpha(Theme::Primary, 0.14), 9, ratioPill));
+    titleLayout->addWidget(ratioPill, 0, Qt::AlignBottom);
     layout->addWidget(titleRow);
-    layout->addSpacing(10);
-
-    auto *rail = new Studio::StepRail(header);
-    rail->setSteps({QStringLiteral("上传素材"), QStringLiteral("包装设置"),
-                    QStringLiteral("生成成片")},
-                   {QStringLiteral("口播（素材可选）"), QStringLiteral("模板与输出"),
-                    QStringLiteral("AI 自动包装")});
-    rail->setActiveStep(m_project.step);
-    connect(rail, &Studio::StepRail::stepSelected, this, [this](int step) {
-        if (step == 1) {
-            m_project.step = 1;
-            rebuildSetup();
-        }
-    });
-    layout->addWidget(rail);
     return header;
+}
+
+QWidget *OralPage::buildSetupStagePanel()
+{
+    OralStageCallbacks callbacks;
+    callbacks.ratioChanged = [this](const QString &ratio) { applyRatio(ratio); };
+    callbacks.stateChanged = [this](int mode, const QString &previewId) {
+        setStageMode(mode, previewId);
+    };
+    callbacks.safeAreaChanged = [this](bool on) {
+        m_safeAreaOverlay = on;
+    };
+    callbacks.uploadRequested = [this] { openVideoFile(); };
+    callbacks.sampleRequested = [this] {
+        m_project.source = StudioData::demoOralSource();
+        m_project.hasSource = true;
+        m_previewMaterialId.clear();
+        m_stageMode = m_project.materials.isEmpty() ? 0 : 1;
+        rebuildSetup();
+        emit toastRequested(
+            QStringLiteral("已载入示例口播，可直接在 9:16 画布预览成片效果"));
+    };
+    callbacks.replaceRequested = [this] { openVideoFile(); };
+    callbacks.removeRequested = [this] { clearSource(); };
+    callbacks.clearMaterialRequested = [this] {
+        m_previewMaterialId.clear();
+        for (QWidget *widget : m_setupMaterialTiles) {
+            if (auto *tile = static_cast<MaterialTile *>(widget)) {
+                tile->setSelected(false);
+            }
+        }
+        if (m_setupStage) {
+            static_cast<OralSetupStage *>(m_setupStage)
+                ->setPreviewMaterialId(QString());
+        }
+    };
+    callbacks.filesDropped = [this](const QStringList &paths) {
+        importVideoFromPaths(paths);
+    };
+    auto *stage = new OralSetupStage(m_project, m_previewMaterialId,
+                                     m_stageMode, m_safeAreaOverlay,
+                                     callbacks, m_setupScreen);
+    m_setupStage = stage;
+    return stage;
+}
+
+void OralPage::setStageMode(int mode, const QString &previewMaterialId)
+{
+    m_stageMode = mode == 1 ? 1 : 0;
+    m_previewMaterialId = previewMaterialId;
+    for (auto it = m_setupMaterialTiles.constBegin();
+         it != m_setupMaterialTiles.constEnd(); ++it) {
+        if (auto *tile = static_cast<MaterialTile *>(it.value())) {
+            tile->setSelected(it.key() == m_previewMaterialId);
+        }
+    }
+}
+
+void OralPage::quickAddMaterial(const StudioData::OralMaterial &material)
+{
+    if (m_project.materials.size() >= 24) {
+        emit toastRequested(QStringLiteral("最多添加 24 个相关素材"));
+        return;
+    }
+    const bool wasReady = m_project.hasSource && !m_project.materials.isEmpty();
+    StudioData::OralMaterial copy = material;
+    copy.id = QStringLiteral("%1-quick-%2")
+                  .arg(material.id)
+                  .arg(QDateTime::currentMSecsSinceEpoch());
+    m_project.materials.append(copy);
+    m_previewMaterialId.clear();
+    if (m_project.hasSource && !wasReady) {
+        m_stageMode = 1;
+    }
+    rebuildSetup();
+}
+
+void OralPage::clearSampleProject()
+{
+    m_project.hasSource = false;
+    m_project.source = StudioData::OralSource();
+    m_project.materials.clear();
+    m_previewMaterialId.clear();
+    m_stageMode = 0;
+    rebuildSetup();
+    emit toastRequested(
+        QStringLiteral("已清空示例，请上传自己的口播与素材"));
+}
+
+QWidget *OralPage::buildSetupMaterialsPanel()
+{
+    auto *panel = new OralSetupPanel(
+        Icons::Glyph::Image, QStringLiteral("相关素材"),
+        m_project.materials.isEmpty()
+            ? QStringLiteral("至少 1 个")
+            : QStringLiteral("%1 / 24 个").arg(m_project.materials.size()),
+        m_setupScreen);
+    panel->setMinimumHeight(330);
+    auto *header = panel->headerLayout();
+    if (!m_project.materials.isEmpty()) {
+        auto *saved = new QWidget(panel);
+        auto *savedLayout = new QHBoxLayout(saved);
+        savedLayout->setContentsMargins(0, 0, 0, 0);
+        savedLayout->setSpacing(4);
+        savedLayout->addWidget(new StatusDot(4, Theme::Success, saved), 0,
+                               Qt::AlignVCenter);
+        savedLayout->addWidget(Ui::label(QStringLiteral("已自动保存"), 9,
+                                          QFont::Normal, Theme::Success,
+                                          saved));
+        header->addWidget(saved, 0, Qt::AlignVCenter);
+    }
+    auto *upload = new Button(QStringLiteral("上传素材"), Button::Default,
+                              panel);
+    upload->setCompact(true);
+    upload->setLeadingGlyph(Icons::Glyph::Plus);
+    connect(upload, &QAbstractButton::clicked, this,
+            &OralPage::openMaterialFiles);
+    header->addWidget(upload, 0, Qt::AlignVCenter);
+
+    auto *body = panel->bodyLayout();
+    if (m_project.hasSource && m_project.source.sample) {
+        auto *note = new QWidget(panel);
+        note->setObjectName(QStringLiteral("oralSampleBanner"));
+        note->setStyleSheet(
+            QStringLiteral("#oralSampleBanner { background:%1;"
+                           " border:1px solid %2; border-radius:7px; }")
+                .arg(Studio::aiSoft().name(QColor::HexArgb),
+                     Theme::alpha(Theme::Ai, 0.25).name(QColor::HexArgb)));
+        auto *noteLayout = new QHBoxLayout(note);
+        noteLayout->setContentsMargins(10, 4, 10, 4);
+        noteLayout->setSpacing(6);
+        noteLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 12,
+                                                Theme::Ai, note),
+                              0, Qt::AlignVCenter);
+        auto *noteText = new ElidedLabel(
+            m_project.materials.isEmpty()
+                ? QStringLiteral("示例口播已载入，添加素材后即可开始包装")
+                : QStringLiteral("示例项目已识别口播与素材标签，可直接调整包装"),
+            note);
+        noteText->setPixelSize(10);
+        noteText->setTextColor(Theme::Text2);
+        noteLayout->addWidget(noteText, 1);
+        auto *clear = new LinkLabel(QStringLiteral("清空示例"), note);
+        clear->setPixelSize(10);
+        clear->setTextColor(Theme::Ai);
+        clear->setHoverColor(Theme::Text1);
+        clear->setUnderlineOnHover(true);
+        connect(clear, &QAbstractButton::clicked, this,
+                &OralPage::clearSampleProject);
+        noteLayout->addWidget(clear, 0, Qt::AlignVCenter);
+        body->addWidget(note);
+        body->addSpacing(8);
+    } else if (!m_project.materials.isEmpty()) {
+        auto *hint = Ui::label(
+            QStringLiteral("点击素材可在画布预览裁切效果，AI 会按口播语义自动插入画面。"),
+            10, QFont::Normal, Theme::Text3, panel);
+        hint->setWordWrap(true);
+        body->addWidget(hint);
+        body->addSpacing(8);
+    }
+
+    if (m_project.materials.isEmpty()) {
+        body->addStretch(1);
+        auto *empty = new QWidget(panel);
+        empty->setObjectName(QStringLiteral("oralMaterialEmpty"));
+        empty->setStyleSheet(
+            QStringLiteral("#oralMaterialEmpty { background:%1;"
+                           " border:1px dashed %2; border-radius:9px; }")
+                .arg(Theme::alpha(Theme::Surface2, 0.20)
+                         .name(QColor::HexArgb),
+                     Theme::alpha(Theme::BorderStrong, 0.55)
+                         .name(QColor::HexArgb)));
+        auto *emptyLayout = new QVBoxLayout(empty);
+        emptyLayout->setContentsMargins(16, 18, 16, 18);
+        emptyLayout->setSpacing(0);
+        emptyLayout->setAlignment(Qt::AlignCenter);
+        auto *iconHost = new QWidget(empty);
+        iconHost->setFixedSize(44, 44);
+        auto *icon = makeIconCircle(Icons::Glyph::Image, 44, Theme::Text2,
+                                    Theme::Surface2, Theme::BorderStrong,
+                                    iconHost);
+        icon->move(0, 0);
+        emptyLayout->addWidget(iconHost, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(10);
+        emptyLayout->addWidget(Ui::label(QStringLiteral("添加相关素材"), 13,
+                                          QFont::Medium, Theme::Text1, empty),
+                               0, Qt::AlignHCenter);
+        auto *desc = Ui::label(
+            QStringLiteral("上传产品、场景或细节画面，AI 会按口播语义自动插入 B-Roll。"),
+            10, QFont::Normal, Theme::Text3, empty);
+        desc->setWordWrap(true);
+        desc->setAlignment(Qt::AlignCenter);
+        desc->setMaximumWidth(300);
+        desc->setMinimumHeight(desc->fontMetrics().lineSpacing() * 2);
+        emptyLayout->addSpacing(4);
+        emptyLayout->addWidget(desc, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(12);
+        auto *uploadButton = new Button(QStringLiteral("上传素材"),
+                                        Button::Primary, empty);
+        uploadButton->setCompact(true);
+        uploadButton->setLeadingGlyph(Icons::Glyph::Upload);
+        connect(uploadButton, &QAbstractButton::clicked, this,
+                &OralPage::openMaterialFiles);
+        emptyLayout->addWidget(uploadButton, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(16);
+
+        auto *dividerRow = new QWidget(empty);
+        auto *dividerLayout = new QHBoxLayout(dividerRow);
+        dividerLayout->setContentsMargins(0, 0, 0, 0);
+        dividerLayout->setSpacing(8);
+        dividerLayout->addWidget(Ui::separator(true, dividerRow), 1);
+        dividerLayout->addWidget(Ui::label(
+            QStringLiteral("或从示例素材快速添加"), 9, QFont::Normal,
+            Theme::Text3, dividerRow));
+        dividerLayout->addWidget(Ui::separator(true, dividerRow), 1);
+        dividerRow->setFixedWidth(360);
+        emptyLayout->addWidget(dividerRow, 0, Qt::AlignHCenter);
+        emptyLayout->addSpacing(8);
+
+        auto *quickHost = new QWidget(empty);
+        auto *quickGrid = new QGridLayout(quickHost);
+        quickGrid->setContentsMargins(0, 0, 0, 0);
+        quickGrid->setHorizontalSpacing(6);
+        quickGrid->setVerticalSpacing(6);
+        const QVector<StudioData::OralMaterial> &demos =
+            StudioData::demoMaterials();
+        for (int index = 0; index < qMin(4, demos.size()); ++index) {
+            auto *tile = new QuickAddTile(
+                demos.at(index),
+                [this, material = demos.at(index)] {
+                    quickAddMaterial(material);
+                },
+                quickHost);
+            quickGrid->addWidget(tile, index / 2, index % 2);
+        }
+        quickHost->setFixedWidth(360);
+        emptyLayout->addWidget(quickHost, 0, Qt::AlignHCenter);
+        body->addWidget(empty);
+        body->addStretch(1);
+        return panel;
+    }
+
+    auto *scroll = new QScrollArea(panel);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setStyleSheet(QStringLiteral(
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: transparent; }"));
+    scroll->viewport()->setAutoFillBackground(false);
+    auto *gridHost = new QWidget;
+    auto *grid = new QGridLayout(gridHost);
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(6);
+    grid->setVerticalSpacing(6);
+    grid->setAlignment(Qt::AlignTop);
+    int index = 0;
+    for (const StudioData::OralMaterial &material : m_project.materials) {
+        auto *tile = new MaterialTile(
+            material,
+            [this, id = material.id] { removeMaterial(id); },
+            [this, material] { previewMaterial(material); }, gridHost);
+        tile->setSelected(material.id == m_previewMaterialId);
+        if (!material.filePath.isEmpty() && tile->visualWidget()) {
+            m_previewWidgets[material.filePath].append(tile->visualWidget());
+        }
+        m_setupMaterialTiles.insert(material.id, tile);
+        grid->addWidget(tile, index / 3, index % 3);
+        ++index;
+    }
+    auto *addTile = new AddMaterialTile(gridHost);
+    connect(addTile, &QAbstractButton::clicked, this,
+            &OralPage::openMaterialFiles);
+    grid->addWidget(addTile, index / 3, index % 3);
+    for (int column = 0; column < 3; ++column) {
+        grid->setColumnStretch(column, 1);
+    }
+    scroll->setWidget(gridHost);
+    body->addWidget(scroll, 1);
+    return panel;
+}
+
+QWidget *OralPage::createCompactTemplateTile(const QString &templateId,
+                                             bool selected, QWidget *parent)
+{
+    const StudioData::OralTemplate tmpl =
+        StudioData::oralTemplate(templateId);
+    auto *card = new Card(
+        selected ? Theme::alpha(Theme::Primary, 0.08) : Theme::Surface1,
+        selected ? Theme::alpha(Theme::Primary, 0.55) : Theme::Border, 9,
+        parent);
+    card->setHoverEnabled(true);
+    card->setClickable(true);
+    card->setHoverColors(
+        selected ? Theme::alpha(Theme::Primary, 0.12)
+                 : Theme::alpha(Theme::Surface2, 0.45),
+        selected ? Theme::alpha(Theme::Primary, 0.65) : Theme::BorderStrong);
+    card->setFixedHeight(82);
+    card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    card->contentLayout()->setContentsMargins(8, 8, 8, 8);
+    card->setToolTip(QStringLiteral("%1 · %2").arg(tmpl.name, tmpl.tagline));
+
+    auto *row = new QWidget(card);
+    auto *layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(8);
+
+    auto *poster = new Studio::OralPosterWidget(row);
+    poster->setFixedSize(46, 66);
+    Studio::OralPosterSpec spec;
+    spec.templateId = templateId;
+    spec.headline = tmpl.headline;
+    spec.caption = tmpl.caption;
+    spec.materials = StudioData::demoMaterials().mid(0, 1);
+    spec.ratio = QStringLiteral("9:16");
+    spec.badge = tmpl.name;
+    spec.timecode.clear();
+    poster->setSpec(spec);
+    layout->addWidget(poster, 0, Qt::AlignVCenter);
+
+    auto *texts = new QVBoxLayout;
+    texts->setContentsMargins(0, 1, 0, 1);
+    texts->setSpacing(0);
+    auto *nameRow = new QHBoxLayout;
+    nameRow->setContentsMargins(0, 0, 0, 0);
+    nameRow->setSpacing(5);
+    auto *dot = new QWidget(row);
+    dot->setFixedSize(5, 5);
+    dot->setStyleSheet(QStringLiteral("background:%1;border-radius:2px;")
+                           .arg(cssColor(tmpl.accent)));
+    nameRow->addWidget(dot, 0, Qt::AlignVCenter);
+    auto *name = new ElidedLabel(tmpl.name, row);
+    name->setPixelSize(11);
+    name->setFontWeight(QFont::Medium);
+    name->setTextColor(Theme::Text1);
+    nameRow->addWidget(name, 1);
+    if (selected) {
+        auto *check = new QWidget(row);
+        check->setFixedSize(14, 14);
+        check->setObjectName(QStringLiteral("oralTemplateCheckCompact"));
+        check->setStyleSheet(
+            QStringLiteral("#oralTemplateCheckCompact { background:%1;"
+                           " border:1px solid %1; border-radius:7px; }")
+                .arg(Theme::Primary.name()));
+        auto *checkLayout = new QHBoxLayout(check);
+        checkLayout->setContentsMargins(0, 0, 0, 0);
+        checkLayout->addWidget(Studio::iconLabel(Icons::Glyph::Check, 8,
+                                                 Theme::OnAccent, check),
+                               0, Qt::AlignCenter);
+        nameRow->addWidget(check, 0, Qt::AlignVCenter);
+    }
+    texts->addLayout(nameRow);
+    auto *tagline = Ui::label(tmpl.tagline, 9, QFont::Normal,
+                              Theme::alpha(Theme::Text2, 0.75), row);
+    tagline->setWordWrap(true);
+    tagline->setFixedHeight(24);
+    texts->addWidget(tagline);
+    texts->addStretch(1);
+    auto *tag = Studio::tagLabel(tmpl.tags.value(0), Theme::Text2,
+                                 Theme::alpha(Theme::Surface3, 0.8), 8, row);
+    texts->addWidget(tag, 0, Qt::AlignLeft);
+    layout->addLayout(texts, 1);
+
+    card->contentLayout()->addWidget(row);
+    if (templateId != QLatin1String("clean")
+        && templateId != QLatin1String("admissions")) {
+        card->setToolTip(
+            QStringLiteral("当前版本仅开放「清透讲解」「升学规划」模板，"
+                           "其它模板即将上线"));
+    }
+    connect(card, &Card::clicked, this,
+            [this, templateId] { chooseTemplate(templateId); });
+    return card;
+}
+
+QWidget *OralPage::buildSetupTemplatesPanel()
+{
+    const StudioData::OralTemplate tmpl =
+        StudioData::oralTemplate(m_project.templateId);
+    auto *panel = new OralSetupPanel(
+        Icons::Glyph::Sparkle, QStringLiteral("包装模板"), tmpl.name,
+        m_setupScreen);
+    panel->setFixedWidth(360);
+    panel->setFixedHeight(330);
+    auto *header = panel->headerLayout();
+    auto *previewHint = new QWidget(panel);
+    auto *previewHintLayout = new QHBoxLayout(previewHint);
+    previewHintLayout->setContentsMargins(0, 0, 0, 0);
+    previewHintLayout->setSpacing(4);
+    previewHintLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 10,
+                                                    Theme::Ai, previewHint));
+    previewHintLayout->addWidget(Ui::label(QStringLiteral("点击即预览"), 9,
+                                            QFont::Normal, Theme::Text3,
+                                            previewHint));
+    header->addWidget(previewHint, 0, Qt::AlignVCenter);
+
+    auto *body = panel->bodyLayout();
+    auto *gridHost = new QWidget(panel);
+    auto *grid = new QGridLayout(gridHost);
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(8);
+    grid->setVerticalSpacing(8);
+    grid->setAlignment(Qt::AlignTop);
+    const QVector<StudioData::OralTemplate> &templates =
+        StudioData::oralTemplates();
+    for (int index = 0; index < templates.size(); ++index) {
+        grid->addWidget(
+            createCompactTemplateTile(
+                templates.at(index).id,
+                templates.at(index).id == m_project.templateId, gridHost),
+            index / 2, index % 2);
+    }
+    grid->setColumnStretch(0, 1);
+    grid->setColumnStretch(1, 1);
+    // 模板卡按设计稿保持三行高度；模板多于 6 套时只在卡片内部滚动。
+    auto *scroll = new QScrollArea(panel);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setStyleSheet(QStringLiteral(
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: transparent; }"));
+    scroll->viewport()->setAutoFillBackground(false);
+    scroll->setFixedHeight(262);
+    scroll->setWidget(gridHost);
+    body->addWidget(scroll, 1);
+    return panel;
+}
+
+QWidget *OralPage::buildSetupSoundPanel()
+{
+    auto *panel = new OralSetupPanel(
+        Icons::Glyph::Music, QStringLiteral("声音包装"),
+        QStringLiteral("BGM · 音效 · 人声"), m_setupScreen);
+    auto *header = panel->headerLayout();
+    auto *aiHint = new QWidget(panel);
+    auto *aiHintLayout = new QHBoxLayout(aiHint);
+    aiHintLayout->setContentsMargins(0, 0, 0, 0);
+    aiHintLayout->setSpacing(4);
+    aiHintLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 10,
+                                               Theme::Ai, aiHint));
+    aiHintLayout->addWidget(Ui::label(QStringLiteral("AI 自动混音"), 9,
+                                       QFont::Normal, Theme::Text3, aiHint));
+    header->addWidget(aiHint, 0, Qt::AlignVCenter);
+    auto *body = panel->bodyLayout();
+
+    auto *switchesHost = new QWidget(panel);
+    auto *switchGrid = new QGridLayout(switchesHost);
+    switchGrid->setContentsMargins(0, 0, 0, 0);
+    switchGrid->setHorizontalSpacing(8);
+    switchGrid->setVerticalSpacing(8);
+    auto bindSwitch = [this](Studio::SwitchRow *row,
+                             std::function<void(bool)> setter) {
+        connect(row, &Studio::SwitchRow::toggled, this,
+                [this, setter](bool value) {
+                    setter(value);
+                    rebuildSetup();
+                });
+    };
+
+    auto *bgmRow = new Studio::SwitchRow(
+        QStringLiteral("背景音乐"), QStringLiteral("按情绪匹配 · 人声闪避"),
+        m_project.bgm, switchesHost);
+    bindSwitch(bgmRow, [this](bool value) { m_project.bgm = value; });
+    switchGrid->addWidget(bgmRow, 0, 0);
+    auto *sfxRow = new Studio::SwitchRow(
+        QStringLiteral("音效点缀"), QStringLiteral("转场与重点处补音效"),
+        m_project.sfx, switchesHost);
+    bindSwitch(sfxRow, [this](bool value) { m_project.sfx = value; });
+    switchGrid->addWidget(sfxRow, 0, 1);
+    const bool hasInstruction =
+        !m_project.breathCutInstruction.trimmed().isEmpty();
+    auto *breathRow = new Studio::SwitchRow(
+        QStringLiteral("剪气口"),
+        hasInstruction ? QStringLiteral("已含额外删除指令")
+                       : QStringLiteral("清理呼吸与长停顿"),
+        m_project.breathCut, switchesHost);
+    bindSwitch(breathRow, [this](bool value) { m_project.breathCut = value; });
+    switchGrid->addWidget(breathRow, 0, 2);
+    auto *denoiseRow = new Studio::SwitchRow(
+        QStringLiteral("降噪"),
+        m_project.denoise
+            ? QStringLiteral("%1强度 · 人声轨")
+                  .arg(StudioData::oralDenoiseLevelName(
+                      m_project.denoiseLevel))
+            : QStringLiteral("压制底噪 · 保留人声"),
+        m_project.denoise, switchesHost);
+    bindSwitch(denoiseRow, [this](bool value) { m_project.denoise = value; });
+    switchGrid->addWidget(denoiseRow, 0, 3);
+    for (int column = 0; column < 4; ++column) {
+        switchGrid->setColumnStretch(column, 1);
+    }
+    body->addWidget(switchesHost);
+
+    if (!m_project.breathCut && !m_project.denoise) {
+        return panel;
+    }
+    body->addSpacing(8);
+
+    auto *settingsHost = new QWidget(panel);
+    auto *settingsGrid = new QGridLayout(settingsHost);
+    settingsGrid->setContentsMargins(0, 0, 0, 0);
+    settingsGrid->setHorizontalSpacing(8);
+    settingsGrid->setVerticalSpacing(8);
+    int column = 0;
+    if (m_project.breathCut) {
+        auto *breathPanel = new QWidget(settingsHost);
+        breathPanel->setObjectName(QStringLiteral("breathCutPanel"));
+        breathPanel->setStyleSheet(
+            QStringLiteral("#breathCutPanel { background:%1; border:1px solid %2;"
+                           " border-radius:9px; }")
+                .arg(Theme::alpha(Theme::Surface2, 0.35)
+                         .name(QColor::HexArgb),
+                     Theme::Border.name()));
+        auto *panelLayout = new QVBoxLayout(breathPanel);
+        panelLayout->setContentsMargins(10, 10, 10, 10);
+        panelLayout->setSpacing(0);
+
+        auto *head = new QWidget(breathPanel);
+        auto *headLayout = new QHBoxLayout(head);
+        headLayout->setContentsMargins(0, 0, 0, 0);
+        headLayout->setSpacing(5);
+        headLayout->addWidget(Studio::iconLabel(Icons::Glyph::Scissors, 14,
+                                                Theme::Primary, head));
+        headLayout->addWidget(Ui::label(QStringLiteral("额外删除指令"), 11,
+                                         QFont::Medium, Theme::Text1, head));
+        headLayout->addWidget(Studio::pillLabel(
+            QStringLiteral("选填"), Theme::Text3, Theme::Surface1,
+            Theme::Border, 8, head));
+        headLayout->addStretch(1);
+        headLayout->addWidget(Ui::label(
+            QStringLiteral("默认清理呼吸与长停顿 · 保留 0.4 秒换气"), 9,
+            QFont::Normal, Theme::Text3, head));
+        panelLayout->addWidget(head);
+        panelLayout->addSpacing(8);
+
+        auto *editor = new QTextEdit(breathPanel);
+        Studio::applyTextAreaStyle(editor, false, 10);
+        editor->setAcceptRichText(false);
+        editor->setFixedHeight(50);
+        editor->setPlaceholderText(QStringLiteral(
+            "例如：删掉所有「嗯、啊、那个」语气词，以及 00:12–00:18 的重复片段。"));
+        editor->setPlainText(m_project.breathCutInstruction);
+        panelLayout->addWidget(editor);
+        panelLayout->addSpacing(6);
+
+        auto *statusRow = new QWidget(breathPanel);
+        auto *statusLayout = new QHBoxLayout(statusRow);
+        statusLayout->setContentsMargins(0, 0, 0, 0);
+        statusLayout->setSpacing(6);
+        auto *iconHost = new QWidget(statusRow);
+        auto *iconHostLayout = new QHBoxLayout(iconHost);
+        iconHostLayout->setContentsMargins(0, 0, 0, 0);
+        iconHostLayout->setSpacing(0);
+        auto *checkIcon = Studio::iconLabel(Icons::Glyph::Check, 10,
+                                             Theme::Success, iconHost);
+        auto *sparkleIcon = Studio::iconLabel(Icons::Glyph::Sparkle, 10,
+                                               Theme::Ai, iconHost);
+        iconHostLayout->addWidget(checkIcon);
+        iconHostLayout->addWidget(sparkleIcon);
+        statusLayout->addWidget(iconHost, 0, Qt::AlignVCenter);
+        auto *statusLabel = new ElidedLabel(QString(), statusRow);
+        statusLabel->setPixelSize(9);
+        statusLabel->setTextColor(Theme::Text3);
+        statusLayout->addWidget(statusLabel, 1);
+        auto *counterLabel = monoLabel(QString(), 9, Theme::Text3, statusRow);
+        statusLayout->addWidget(counterLabel);
+        auto *clearButton = new LinkLabel(QStringLiteral("清空"), statusRow);
+        clearButton->setPixelSize(9);
+        clearButton->setTextColor(Theme::Text3);
+        clearButton->setHoverColor(Theme::Text1);
+        clearButton->setUnderlineOnHover(false);
+        statusLayout->addWidget(clearButton);
+        panelLayout->addWidget(statusRow);
+
+        auto refreshPanel = [this, counterLabel, clearButton, checkIcon,
+                             sparkleIcon, statusLabel, breathRow] {
+            const QString text = m_project.breathCutInstruction;
+            const bool hasText = !text.trimmed().isEmpty();
+            checkIcon->setVisible(hasText);
+            sparkleIcon->setVisible(!hasText);
+            statusLabel->setText(
+                hasText ? QStringLiteral("额外指令已记录，生成时与默认规则一起执行")
+                        : QStringLiteral("未填写时按默认规则清理气口"));
+            counterLabel->setText(QStringLiteral("%1/200").arg(text.size()));
+            clearButton->setVisible(text.size() > 0);
+            breathRow->setDescription(
+                hasText ? QStringLiteral("已含额外删除指令")
+                        : QStringLiteral("清理呼吸与长停顿"));
+        };
+        connect(editor, &QTextEdit::textChanged, this,
+                [this, editor, refreshPanel] {
+                    QString text = editor->toPlainText();
+                    if (text.size() > 200) {
+                        text.truncate(200);
+                        const QSignalBlocker blocker(editor);
+                        editor->setPlainText(text);
+                        editor->moveCursor(QTextCursor::End);
+                    }
+                    m_project.breathCutInstruction = text;
+                    refreshPanel();
+                });
+        connect(clearButton, &QAbstractButton::clicked, this,
+                [editor] { editor->clear(); });
+        refreshPanel();
+        settingsGrid->addWidget(breathPanel, 0, column);
+        settingsGrid->setColumnStretch(column, 17);
+        ++column;
+    }
+    if (m_project.denoise) {
+        auto *denoisePanel = new QWidget(settingsHost);
+        denoisePanel->setObjectName(QStringLiteral("denoisePanel"));
+        denoisePanel->setStyleSheet(
+            QStringLiteral("#denoisePanel { background:%1; border:1px solid %2;"
+                           " border-radius:9px; }")
+                .arg(Theme::alpha(Theme::Surface2, 0.35)
+                         .name(QColor::HexArgb),
+                     Theme::Border.name()));
+        auto *panelLayout = new QVBoxLayout(denoisePanel);
+        panelLayout->setContentsMargins(10, 10, 10, 10);
+        panelLayout->setSpacing(0);
+        auto *head = new QWidget(denoisePanel);
+        auto *headLayout = new QHBoxLayout(head);
+        headLayout->setContentsMargins(0, 0, 0, 0);
+        headLayout->setSpacing(5);
+        headLayout->addWidget(Studio::iconLabel(Icons::Glyph::Mic, 14,
+                                                Theme::Primary, head));
+        headLayout->addWidget(Ui::label(QStringLiteral("降噪强度"), 11,
+                                         QFont::Medium, Theme::Text1, head));
+        headLayout->addStretch(1);
+        headLayout->addWidget(Studio::tagLabel(
+            QStringLiteral("仅人声轨"), Theme::Text3, Theme::Surface3, 8,
+            head));
+        panelLayout->addWidget(head);
+        panelLayout->addSpacing(8);
+        auto *level = new Studio::SegmentedControl(denoisePanel);
+        level->setOptions({QStringLiteral("轻度"), QStringLiteral("标准"),
+                           QStringLiteral("强力")});
+        level->setCompact(true);
+        level->setPixelSize(9);
+        level->setCurrentIndex(
+            m_project.denoiseLevel == StudioData::OralDenoiseLevel::Light
+                ? 0
+                : (m_project.denoiseLevel
+                           == StudioData::OralDenoiseLevel::Strong
+                       ? 2
+                       : 1));
+        panelLayout->addWidget(level);
+        panelLayout->addSpacing(6);
+        auto denoiseText = [](StudioData::OralDenoiseLevel level) {
+            return level == StudioData::OralDenoiseLevel::Light
+                ? QStringLiteral("只压制持续底噪，保留环境氛围与呼吸感。")
+                : (level == StudioData::OralDenoiseLevel::Strong
+                       ? QStringLiteral("更彻底地去除底噪，适合嘈杂室内。")
+                       : QStringLiteral("抑制环境底噪，保留齿音与人声细节。"));
+        };
+        auto *description = Ui::label(denoiseText(m_project.denoiseLevel), 9,
+                                       QFont::Normal, Theme::Text3,
+                                       denoisePanel);
+        description->setWordWrap(true);
+        panelLayout->addWidget(description);
+        connect(level, &Studio::SegmentedControl::currentChanged, this,
+                [this, description, denoiseRow, denoiseText](int index) {
+                    m_project.denoiseLevel =
+                        index == 0 ? StudioData::OralDenoiseLevel::Light
+                        : (index == 2 ? StudioData::OralDenoiseLevel::Strong
+                                      : StudioData::OralDenoiseLevel::Standard);
+                    description->setText(
+                        denoiseText(m_project.denoiseLevel));
+                    denoiseRow->setDescription(
+                        QStringLiteral("%1强度 · 人声轨")
+                            .arg(StudioData::oralDenoiseLevelName(
+                                m_project.denoiseLevel)));
+                });
+        settingsGrid->addWidget(denoisePanel, 0, column);
+        settingsGrid->setColumnStretch(column, 10);
+    }
+    body->addWidget(settingsHost);
+    return panel;
 }
 
 QWidget *OralPage::buildSetupStepOne()
@@ -2808,77 +4631,58 @@ QWidget *OralPage::buildSetupStepTwo()
 QWidget *OralPage::buildSetupFooter()
 {
     auto *footer = new QWidget(m_setupScreen);
-    footer->setFixedHeight(52);
+    footer->setFixedHeight(60);
     footer->setObjectName(QStringLiteral("oralFooter"));
     footer->setStyleSheet(
         QStringLiteral("#oralFooter { background:%1; }").arg(Theme::Surface1.name()));
     auto *layout = new QHBoxLayout(footer);
-    layout->setContentsMargins(22, 0, 22, 0);
-    layout->setSpacing(12);
+    layout->setContentsMargins(24, 0, 24, 0);
+    layout->setSpacing(14);
 
-    // 相关素材是可选项：只有口播视频也可以进入包装设置并成片。
-    const bool ready = m_project.hasSource;
+    // 新工作台要求口播视频与至少 1 个相关素材都齐备后才可一键包装。
+    const bool ready = m_project.hasSource && !m_project.materials.isEmpty();
+    layout->addWidget(makeIconCircle(
+                          ready ? Icons::Glyph::Check : Icons::Glyph::Alert, 32,
+                          ready ? Theme::Success : Theme::Ai,
+                          ready ? Studio::successSoft() : Studio::aiSoft(),
+                          ready ? Theme::alpha(Theme::Success, 0.30)
+                                : Theme::alpha(Theme::Ai, 0.30),
+                          footer),
+                      0, Qt::AlignVCenter);
+
     auto *texts = new QVBoxLayout;
     texts->setContentsMargins(0, 0, 0, 0);
     texts->setSpacing(1);
+    texts->addWidget(Ui::label(
+        ready ? QStringLiteral("准备就绪，可以开始一键包装")
+              : QStringLiteral("还差一步：补充口播视频与相关素材"),
+        12, QFont::Medium, Theme::Text1, footer));
+    const StudioData::OralTemplate tmpl =
+        StudioData::oralTemplate(m_project.templateId);
     auto *summary = new ElidedLabel(
-        m_project.step == 1
-            ? (ready ? (m_project.materials.isEmpty()
-                            ? QStringLiteral("只有口播视频也可以继续，AI 会按口播生成字幕与节奏")
-                            : QStringLiteral("素材已就绪，AI 将先识别口播，再按语义匹配素材"))
-                     : QStringLiteral("至少需要 1 段口播视频（相关素材可选）"))
-            : (m_project.materials.isEmpty()
-                   ? QStringLiteral("成片时长以生成为准 · 不插入 B-Roll · %1 · %2")
-                         .arg(m_project.ratio,
-                              m_project.outputBoth
-                                  ? QStringLiteral("成片 + 剪映草稿")
-                                  : QStringLiteral("成片 MP4"))
-                   : QStringLiteral("成片时长以生成为准 · %1 处 B-Roll · %2 · %3")
-                         .arg(QString::number(
-                                  StudioData::oralBrollCount(m_project.density)),
-                              m_project.ratio,
-                              m_project.outputBoth
-                                  ? QStringLiteral("成片 + 剪映草稿")
-                                  : QStringLiteral("成片 MP4"))),
+        ready ? QStringLiteral("成片 %1 · %2 · 模板「%3」· 成片 MP4 · 预计 2–4 分钟")
+                    .arg(m_project.ratio,
+                         oralRatioDimensions(m_project.ratio), tmpl.name)
+              : QStringLiteral("上传口播后，点击任意素材即可在画布预览裁切效果"),
         footer);
     summary->setPixelSize(10);
-    summary->setTextColor(Theme::Text2);
+    summary->setTextColor(Theme::Text3);
     texts->addWidget(summary);
-    auto *hint = Ui::label(
-        m_project.step == 1
-            ? QStringLiteral("设置会随项目自动保存，可随时返回修改")
-            : QStringLiteral("所有包装设置将在点击一键包装后执行；生成约 2–4 分钟；"
-                             "完成后自动下载，可后台运行"),
-        9, QFont::Normal, Theme::Text3, footer);
-    texts->addWidget(hint);
     layout->addLayout(texts, 1);
 
-    if (m_project.step == 2) {
-        auto *previous = new Button(QStringLiteral("上一步"), Button::Default, footer);
-        connect(previous, &QAbstractButton::clicked, this, [this] {
-            m_project.step = 1;
-            rebuildSetup();
-        });
-        layout->addWidget(previous);
-        auto *start = new Button(QStringLiteral("一键包装"), Button::Primary, footer);
-        start->setLeadingGlyph(Icons::Glyph::Sparkle);
-        start->setEnabled(ready);
-        start->setToolTip(ready ? QStringLiteral("开始 AI 自动包装")
-                                : QStringLiteral("请先添加口播视频"));
-        connect(start, &QAbstractButton::clicked, this, &OralPage::startGeneration);
-        layout->addWidget(start);
-    } else {
-        auto *next = new Button(QStringLiteral("下一步：包装设置"), Button::Primary,
-                                footer);
-        next->setEnabled(ready);
-        next->setToolTip(ready ? QStringLiteral("选择包装模板与输出设置")
-                               : QStringLiteral("请先添加口播视频"));
-        connect(next, &QAbstractButton::clicked, this, [this] {
-            m_project.step = 2;
-            rebuildSetup();
-        });
-        layout->addWidget(next);
-    }
+    layout->addWidget(Ui::label(
+                          QStringLiteral("生成时可切到其他页面，任务在后台继续"), 10,
+                          QFont::Normal, Theme::Text3, footer),
+                      0, Qt::AlignVCenter);
+    auto *start = new Button(QStringLiteral("一键包装"), Button::Primary,
+                             footer);
+    start->setLeadingGlyph(Icons::Glyph::Sparkle);
+    start->setFixedHeight(36);
+    start->setEnabled(ready);
+    start->setToolTip(ready ? QStringLiteral("开始 AI 自动包装")
+                            : QStringLiteral("请先补齐口播视频与相关素材"));
+    connect(start, &QAbstractButton::clicked, this, &OralPage::startGeneration);
+    layout->addWidget(start, 0, Qt::AlignVCenter);
     return footer;
 }
 
@@ -2923,6 +4727,8 @@ void OralPage::importVideoFile(const QString &path)
     m_project.source.preview = QImage();
     m_project.source.sample = false;
     m_project.hasSource = true;
+    m_previewMaterialId.clear();
+    m_stageMode = 0;
     // 重新导入同一路径时允许重试曾失败的截帧。
     m_failedPreviewPaths.remove(absolutePath);
     rebuildSetup();
@@ -2988,6 +4794,10 @@ void OralPage::probeSourceMetadata(const QString &path)
                 if (m_sourcePreviewUpdater) {
                     m_sourcePreviewUpdater(m_project.source);
                 }
+                if (m_setupStage) {
+                    static_cast<OralSetupStage *>(m_setupStage)
+                        ->setProject(m_project);
+                }
             });
     connect(process, &QProcess::errorOccurred, this,
             [process](QProcess::ProcessError error) {
@@ -3015,6 +4825,8 @@ void OralPage::openMaterialFiles()
 void OralPage::addMaterials(const QStringList &paths)
 {
     constexpr int kMaterialLimit = 24;
+    const bool wasReady =
+        m_project.hasSource && !m_project.materials.isEmpty();
     int added = 0;
     int skipped = 0;
     bool limitReached = false;
@@ -3045,6 +4857,11 @@ void OralPage::addMaterials(const QStringList &paths)
         return;
     }
 
+    m_previewMaterialId.clear();
+    // 首次凑齐口播与素材时切到成片预览，与设计稿的就绪态一致。
+    if (m_project.hasSource && !wasReady) {
+        m_stageMode = 1;
+    }
     rebuildSetup();
     QString message =
         QStringLiteral("已添加 %1 个素材，AI 正在建立匹配").arg(added);
@@ -3065,18 +4882,29 @@ void OralPage::removeMaterial(const QString &id)
             break;
         }
     }
+    if (m_previewMaterialId == id) {
+        m_previewMaterialId.clear();
+    }
+    m_setupMaterialTiles.remove(id);
     rebuildSetup();
 }
 
 void OralPage::previewMaterial(const StudioData::OralMaterial &material)
 {
-    const QFileInfo info(material.filePath);
-    if (material.filePath.isEmpty() || !info.isFile()) {
-        emit toastRequested(QStringLiteral("素材文件不存在，无法预览"));
-        return;
+    // 单页工作台：点击素材在左侧画布预览裁切效果，再点一次返回。
+    const QString next =
+        m_previewMaterialId == material.id ? QString() : material.id;
+    m_previewMaterialId = next;
+    for (auto it = m_setupMaterialTiles.constBegin();
+         it != m_setupMaterialTiles.constEnd(); ++it) {
+        if (auto *tile = static_cast<MaterialTile *>(it.value())) {
+            tile->setSelected(it.key() == next);
+        }
     }
-    emit previewRequested(material.name, info.absoluteFilePath(),
-                          isVideoMaterialFile(info));
+    if (m_setupStage) {
+        static_cast<OralSetupStage *>(m_setupStage)
+            ->setPreviewMaterialId(next);
+    }
 }
 
 void OralPage::ensureMaterialPreviews()
@@ -3230,10 +5058,12 @@ void OralPage::startNextThumbnailJob()
 
 void OralPage::applyMaterialThumbnail(const QString &path, const QImage &image)
 {
+    bool stageChanged = false;
     // 首帧同时回填给口播原片（若当前原片就是刚截帧的视频）。
     if (m_project.hasSource && m_project.source.preview.isNull()
         && m_project.source.filePath == path) {
         m_project.source.preview = image;
+        stageChanged = true;
         if (m_sourcePreviewUpdater) {
             m_sourcePreviewUpdater(m_project.source);
         }
@@ -3247,7 +5077,13 @@ void OralPage::applyMaterialThumbnail(const QString &path, const QImage &image)
         }
     }
     if (!changed) {
+        if (stageChanged && m_setupStage) {
+            static_cast<OralSetupStage *>(m_setupStage)->setProject(m_project);
+        }
         return;
+    }
+    if (m_setupStage) {
+        static_cast<OralSetupStage *>(m_setupStage)->setProject(m_project);
     }
     const QVector<Studio::MaterialVisualWidget *> widgets =
         m_previewWidgets.value(path);
@@ -3282,7 +5118,10 @@ void OralPage::clearSource()
     // 只清空口播视频，已添加的相关素材保留。
     m_project.hasSource = false;
     m_project.source = StudioData::OralSource();
+    m_previewMaterialId.clear();
+    m_stageMode = 0;
     rebuildSetup();
+    emit toastRequested(QStringLiteral("已移除口播视频，可重新上传"));
 }
 
 void OralPage::chooseTemplate(const QString &templateId)
@@ -3298,10 +5137,11 @@ void OralPage::chooseTemplate(const QString &templateId)
     if (m_screen == Screen::Hub) {
         rebuildHub();
     } else {
+        // 点击模板立即切到「成片预览」，画布同步展示新模板效果。
+        m_previewMaterialId.clear();
+        m_stageMode = 1;
         rebuildSetup();
     }
-    emit toastRequested(QStringLiteral("已选择「%1」模板，开始包装时自动套用")
-                            .arg(StudioData::oralTemplateName(templateId)));
 }
 
 void OralPage::applyRatio(const QString &ratio)
@@ -3330,6 +5170,10 @@ void OralPage::startGeneration()
 {
     if (!m_project.hasSource) {
         emit toastRequested(QStringLiteral("请先添加口播视频"));
+        return;
+    }
+    if (m_project.materials.isEmpty()) {
+        emit toastRequested(QStringLiteral("请至少添加 1 个相关素材"));
         return;
     }
     // 保持用户选择的模板；未选择时沿用默认「清透讲解」。
@@ -4949,6 +6793,9 @@ void OralPage::restartFromResult()
     project.denoise = result.denoise;
     project.denoiseLevel = result.denoiseLevel;
     m_project = project;
+    m_previewMaterialId.clear();
+    m_safeAreaOverlay = false;
+    m_stageMode = hasSource && !project.materials.isEmpty() ? 1 : 0;
     showSetup();
 
     if (hasSource) {

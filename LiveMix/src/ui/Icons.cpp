@@ -41,6 +41,8 @@ const char *sourceFor(Glyph glyph)
         return R"(<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>)";
     case Glyph::Trash:
         return R"(<path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6M10 11v6M14 11v6"/>)";
+    case Glyph::Pencil:
+        return R"(<path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/>)";
     case Glyph::Check:
         return R"(<path d="M20 6L9 17l-5-5"/>)";
     case Glyph::Bolt:

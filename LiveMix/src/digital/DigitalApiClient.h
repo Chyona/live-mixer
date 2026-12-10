@@ -69,7 +69,8 @@ public:
     bool synthesizeSpeech(const QString &baseUrl, const QString &apiKey,
                           const QString &text,
                           const DigitalData::DigitalVoice &voice,
-                          const QString &outputPath, QString *error,
+                          double speed, const QString &outputPath,
+                          QString *error,
                           const StatusCallback &onStatus = {});
 
     // 声音复刻：POST /v1/audio/voices，返回 voice_id 与初始状态。

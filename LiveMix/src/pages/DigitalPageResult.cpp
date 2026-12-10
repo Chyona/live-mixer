@@ -214,10 +214,17 @@ void DigitalPage::rebuildResult()
     }
 
     const DigitalTemplate tmpl = getTemplate(m_result.templateId);
-    const QString voiceDisplay = m_result.voiceCloned
-        ? QStringLiteral("%1 · 克隆").arg(m_result.voiceName)
-        : QStringLiteral("%1 · %2").arg(m_result.voiceName,
-                                          m_result.voiceLabel);
+    const QString speedNote =
+        qFuzzyCompare(clampVoiceSpeed(m_result.voiceSpeed), 1.0)
+            ? QString()
+            : QStringLiteral(" · 语速 %1")
+                  .arg(voiceSpeedLabel(m_result.voiceSpeed));
+    const QString voiceDisplay =
+        (m_result.voiceCloned
+             ? QStringLiteral("%1 · 我的声音").arg(m_result.voiceName)
+             : QStringLiteral("%1 · %2").arg(m_result.voiceName,
+                                              m_result.voiceLabel))
+        + speedNote;
     QString fileName = m_result.projectName;
     fileName.replace(QStringLiteral(" · "), QStringLiteral("_"));
     const QString movies =
@@ -875,14 +882,26 @@ void DigitalPage::restartFromResult()
     stopVoiceSample();
 
     DigitalAvatar avatar;
+    bool savedUploadFound = false;
+    if (!m_result.avatarPreset) {
+        // 我的形象优先取本机资产库中的最新名称与标识色。
+        for (const DigitalAvatar &item : m_myAvatars) {
+            if (item.id == m_result.avatarId) {
+                avatar = item;
+                savedUploadFound = true;
+                break;
+            }
+        }
+    }
     if (m_result.avatarPreset) {
         avatar = getAvatar(m_result.avatarId);
         Digital::AvatarCache::applyLocalState(&avatar);
-    } else {
+    } else if (!savedUploadFound) {
         avatar.id = m_result.avatarId;
         avatar.name = m_result.avatarName;
         avatar.preset = false;
         avatar.look = m_result.avatarLook;
+        avatar.accent = m_result.avatarAccent;
         avatar.resolution = m_result.avatarResolution.isEmpty()
             ? QStringLiteral("1920×1080")
             : m_result.avatarResolution;
@@ -896,6 +915,7 @@ void DigitalPage::restartFromResult()
     m_project.hasAvatar = true;
     m_project.avatar = avatar;
     m_project.voiceId = m_result.voiceId;
+    m_project.voiceSpeed = clampVoiceSpeed(m_result.voiceSpeed);
     if (m_result.voiceCloned) {
         bool available = false;
         for (const DigitalVoice &voice : m_project.clonedVoices) {

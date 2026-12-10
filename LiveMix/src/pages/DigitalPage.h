@@ -22,6 +22,7 @@ class QLabel;
 class QMediaPlayer;
 class QAudioOutput;
 class QScrollArea;
+class QSlider;
 class QStackedWidget;
 class QTextEdit;
 class QThread;
@@ -43,6 +44,10 @@ class DigitalPosterWidget;
 class StageSummaryCard;
 class StepRail;
 class Waveform;
+}
+
+namespace DigitalUi {
+class VoiceOptionTile;
 }
 
 class DigitalPage : public QWidget
@@ -88,6 +93,7 @@ private:
     QWidget *createRecentCard(const DigitalData::DigitalResult &result,
                               QWidget *parent);
     QWidget *buildStudioHeader();
+    QWidget *buildPreviewStage();
     QWidget *buildAvatarCard();
     QWidget *buildVoiceCard();
     QWidget *buildScriptCard();
@@ -116,6 +122,10 @@ private:
     bool beginProject(bool sample);
     void chooseAvatar(const DigitalData::DigitalAvatar &avatar);
     void removeAvatar();
+    void removeMyAvatar(const DigitalData::DigitalAvatar &avatar);
+    void promptRenameMyAvatar(const DigitalData::DigitalAvatar &avatar);
+    void renameMyAvatar(const DigitalData::DigitalAvatar &avatar,
+                        const QString &name);
     void uploadAvatar();
     void previewAvatar();
     void startAvatarDownload(const DigitalData::DigitalAvatar &avatar,
@@ -125,10 +135,11 @@ private:
     void onAvatarDownloadFinished(bool success, const QString &avatarId,
                                   const QString &error);
     void chooseVoice(const QString &voiceId);
+    void removeClonedVoice(const DigitalData::DigitalVoice &voice);
+    void setVoiceSpeed(double speed);
+    void updateVoiceSpeedUi();
     void addClonedVoice(const DigitalData::DigitalVoice &voice);
     void chooseTemplate(const QString &templateId);
-    void openVoicePicker();
-    void openAvatarPicker();
     void openCloneVoiceDialog();
     void toggleVoiceSample(const QString &voiceId);
     void stopVoiceSample();
@@ -160,8 +171,12 @@ private:
     void saveHistory();
     void loadClonedVoices();
     void saveClonedVoices();
+    // 我的形象：上传后自动保存到本地资产库，跨项目与重启复用。
+    void loadMyAvatars();
+    void saveMyAvatars();
     QString historyFilePath() const;
     QString voicesFilePath() const;
+    QString avatarsFilePath() const;
     QString draftRootDir() const;
 
     void togglePlayback();
@@ -190,6 +205,14 @@ private:
     QScrollArea *m_studioScroll = nullptr;
     DigitalData::DigitalProject m_project;
 
+    // 我的形象资产库：上传的正脸视频保存为可复用形象。
+    QVector<DigitalData::DigitalAvatar> m_myAvatars;
+    // 形象 / 音色卡片当前页签：0 预置，1 我的；两处默认展示预置。
+    int m_avatarTab = 0;
+    int m_voiceTab = 0;
+    QString m_voiceQuery;
+    int m_voiceGender = 0; // 0 全部 / 1 女声 / 2 男声
+
     // 预置数字人下载：首次选择时在后台下载到本地缓存，完成后可本地预览。
     QPointer<Digital::AvatarDownloadTask> m_avatarTask;
     QPointer<QThread> m_avatarThread;
@@ -206,6 +229,9 @@ private:
     // 工作台动态控件
     QLabel *m_studioDescription = nullptr;
     QLabel *m_studioStepLabel = nullptr;
+    // 竖屏预览：海报、配音行与语速联动。
+    Studio::DigitalPosterWidget *m_studioPreviewPoster = nullptr;
+    ElidedLabel *m_studioPreviewVoice = nullptr;
     Studio::StepRail *m_stepRail = nullptr;
     QLabel *m_promptCount = nullptr;
     QTextEdit *m_promptEdit = nullptr;
@@ -230,8 +256,15 @@ private:
     QLabel *m_footerHint = nullptr;
     Button *m_startButton = nullptr;
     Button *m_voiceSampleButton = nullptr;
-    // 我的克隆音色卡上的播放/暂停按钮，试听状态变化时同步图标。
+    // 配音语速：滑杆、倍率与节奏提示；拖动时就地刷新，不重建工作台。
+    QSlider *m_voiceSpeedSlider = nullptr;
+    QLabel *m_voiceSpeedValue = nullptr;
+    ElidedLabel *m_voiceSpeedHint = nullptr;
+    QWidget *m_voiceSpeedReset = nullptr;
+    // 我的声音卡上的播放/暂停按钮，试听状态变化时同步图标。
     QHash<QString, GlyphButton *> m_clonePlayButtons;
+    // 预置音色选项：试听状态变化时就地更新播放角标。
+    QHash<QString, DigitalUi::VoiceOptionTile *> m_voiceOptionTiles;
     bool m_settingText = false;
 
     // AI 写稿：进度条动画 + 独立工作线程。
