@@ -1,10 +1,11 @@
 #pragma once
 
-// 文件作用：智能口播专用的语音识别客户端。
+// 文件作用：智能口播 / 一键混剪共用的语音识别客户端。
 // 与直播切片的 AsrClient 完全独立：
-// - 首选模型固定为豆包极速版 volc.bigasr.auc_turbo，直接上传本地 MP3；
-// - 如果当前 API Key 未开通该资源，调用方可通过 transcribeUrl /
-//   transcribeWithModel 回退到 volc.seedasr.auc 或 qwen3-asr-flash；
+// - 智能口播与直播切片同一方案：整段 MP3 先上传取公网 URL，再用
+//   volc.seedasr.auc 识别（transcribeUrl）；
+// - 一键混剪仍走本地文件 + volc.bigasr.auc_turbo（transcribe）；
+// - 标准版失败时可通过 transcribeWithModel 回退到 qwen3-asr-flash；
 // - 解析分句、逐词时间戳与可选的说话人信息，输出 Oral::SpeechAnalysis。
 // 这样直播切片后续调整 ASR 模型或链路时，不会影响智能口播。
 
