@@ -1,5 +1,13 @@
 name: live-mixer
 
+# 容器日志统一限额轮转：Docker 默认 json-file 驱动不限大小、不轮转，
+# 长期运行会把磁盘写满（曾出现单容器日志 19G）。应用自身日志见各服务的 logs 挂载。
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "50m"
+    max-file: "3"
+
 services:
   live-mixer:
     container_name: live-mixer
@@ -10,8 +18,7 @@ services:
     mem_limit: 12G
     memswap_limit: 12G
     cpus: '6'
-    logging:
-      driver: 'none'
+    logging: *default-logging
     ports:
       - "31000:30000"
     volumes:
@@ -65,6 +72,7 @@ services:
     container_name: live-capcut-mate
     platform: linux/amd64
     restart: unless-stopped  # 除非手动停止，否则总是重启容器
+    logging: *default-logging
     ports:
       - "31001:30000"
     volumes:
@@ -91,6 +99,7 @@ services:
     container_name: live-nginx
     platform: linux/amd64
     restart: unless-stopped  # 除非手动停止，否则总是重启容器
+    logging: *default-logging
     ports:
       - "81:80"
     environment:
