@@ -627,9 +627,7 @@ public:
         // 设计稿按 16:9 展示口播原片，宽度变化时高度随之调整。
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setFixedHeight(315);
-        setToolTip(source.filePath.isEmpty()
-                       ? QStringLiteral("示例口播（原型演示）")
-                       : QStringLiteral("点击播放口播原片；拖入新视频可替换"));
+        setToolTip(QStringLiteral("点击播放口播原片；拖入新视频可替换"));
     }
 
     void setSource(const StudioData::OralSource &source)
@@ -680,7 +678,7 @@ protected:
         painter.fillRect(rect(), shade);
         painter.setClipping(false);
 
-        // 左上角标签：口播原片为胶囊，示例素材为小方标，与设计稿一致。
+        // 左上角标签：口播原片胶囊，与设计稿一致。
         const QFont pillFont = Theme::font(10, QFont::Medium);
         const QFontMetrics pillMetrics(pillFont);
         const QString pillText = QStringLiteral("口播原片");
@@ -693,24 +691,6 @@ protected:
         painter.setFont(pillFont);
         painter.setPen(Theme::Primary);
         painter.drawText(pillRect, Qt::AlignCenter, pillText);
-
-        if (m_source.sample) {
-            const QFont sampleFont = Theme::font(9);
-            const QFontMetrics sampleMetrics(sampleFont);
-            const QString sampleText = QStringLiteral("示例素材");
-            const QRectF sampleRect(
-                pillRect.right() + 6,
-                pillRect.center().y()
-                    - (sampleMetrics.height() + 4) / 2.0,
-                sampleMetrics.horizontalAdvance(sampleText) + 12,
-                sampleMetrics.height() + 4);
-            painter.setPen(QPen(Theme::BorderStrong, 1.0));
-            painter.setBrush(QColor(0, 0, 0, 115));
-            painter.drawRoundedRect(sampleRect, 4, 4);
-            painter.setFont(sampleFont);
-            painter.setPen(QColor(255, 255, 255, 191));
-            painter.drawText(sampleRect, Qt::AlignCenter, sampleText);
-        }
 
         const QString resolution = m_source.resolution;
         const QFont resolutionFont = Theme::monoFont(9);
@@ -1162,48 +1142,6 @@ private:
     bool m_hovered = false;
 };
 
-// 相关素材空状态里的示例快捷添加：缩略图 + 名称 + 加号。
-class QuickAddTile : public Card
-{
-public:
-    QuickAddTile(const StudioData::OralMaterial &material,
-                 std::function<void()> onAdd, QWidget *parent = nullptr)
-        : Card(Theme::alpha(Theme::Surface2, 0.45), Theme::Border, 7, parent)
-    {
-        setHoverEnabled(true);
-        setClickable(true);
-        setHoverColors(Theme::alpha(Theme::Primary, 0.16),
-                       Theme::alpha(Theme::Primary, 0.45));
-        setCursor(Qt::PointingHandCursor);
-        setFixedHeight(38);
-        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-        contentLayout()->setContentsMargins(6, 5, 6, 5);
-
-        auto *row = new QWidget(this);
-        auto *layout = new QHBoxLayout(row);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(6);
-        auto *thumb = new QWidget(row);
-        thumb->setFixedSize(44, 28);
-        auto *thumbLayout = new QGridLayout(thumb);
-        thumbLayout->setContentsMargins(0, 0, 0, 0);
-        auto *visual = new Studio::MaterialVisualWidget(thumb);
-        visual->setMaterial(material);
-        visual->setRoundedFrame(4, Theme::Border);
-        thumbLayout->addWidget(visual, 0, 0);
-        layout->addWidget(thumb, 0, Qt::AlignVCenter);
-        auto *name = new ElidedLabel(material.name, row);
-        name->setPixelSize(9);
-        name->setTextColor(Theme::Text2);
-        layout->addWidget(name, 1);
-        layout->addWidget(Studio::iconLabel(Icons::Glyph::Plus, 12,
-                                             Theme::Text3, row),
-                          0, Qt::AlignVCenter);
-        contentLayout()->addWidget(row);
-        connect(this, &Card::clicked, this, std::move(onAdd));
-    }
-};
-
 // 可接收文件拖放的区块卡片：口播视频与相关素材共用。
 class MediaDropCard : public Studio::SectionCard
 {
@@ -1546,7 +1484,6 @@ struct OralStageCallbacks
     std::function<void(int, const QString &)> stateChanged;
     std::function<void(bool)> safeAreaChanged;
     std::function<void()> uploadRequested;
-    std::function<void()> sampleRequested;
     std::function<void()> replaceRequested;
     std::function<void()> removeRequested;
     std::function<void()> clearMaterialRequested;
@@ -1616,40 +1553,24 @@ public:
                 m_callbacks.uploadRequested();
             }
         });
-        m_sampleButton = new Button(QStringLiteral("使用示例口播"),
-                                    Button::Default, this);
-        m_sampleButton->setCompact(true);
-        m_sampleButton->setFixedSize(172, 26);
-        m_sampleButton->setLeadingGlyph(Icons::Glyph::Play);
-        connect(m_sampleButton, &QAbstractButton::clicked, this, [this] {
-            if (m_callbacks.sampleRequested) {
-                m_callbacks.sampleRequested();
-            }
-        });
         const bool empty = !previewMaterial() && !m_project.hasSource;
         m_uploadButton->setVisible(empty);
-        m_sampleButton->setVisible(empty);
         if (empty) {
             m_uploadButton->raise();
-            m_sampleButton->raise();
         }
     }
 
     void resizeEvent(QResizeEvent *event) override
     {
         QWidget::resizeEvent(event);
-        if (!m_uploadButton || !m_sampleButton) {
+        if (!m_uploadButton) {
             return;
         }
         const qreal iconTop = height() * 0.24;
         const qreal top = iconTop + 48 + 82;
         m_uploadButton->move(qRound((width() - m_uploadButton->width()) / 2.0),
                              qRound(top));
-        m_sampleButton->move(
-            qRound((width() - m_sampleButton->width()) / 2.0),
-            qRound(top + m_uploadButton->height() + 6));
         m_uploadButton->raise();
-        m_sampleButton->raise();
     }
 
     void setSafeArea(bool active)
@@ -1898,17 +1819,17 @@ private:
             Qt::AlignHCenter | Qt::TextWordWrap,
             QStringLiteral("直接在 9:16 画布预览成片构图，替换视频后沿用当前包装设置。"));
 
-        const qreal sampleBottom = iconRect.bottom() + 82 + 28 + 6 + 26;
+        const qreal hintTop = iconRect.bottom() + 82 + 28;
         painter.setFont(Theme::font(9));
         painter.setPen(Theme::Text3);
         painter.drawText(
-            QRectF(0, sampleBottom + 12, width(), 34),
+            QRectF(0, hintTop + 12, width(), 34),
             Qt::AlignHCenter,
             QStringLiteral("支持 MP4 / MOV · 1–10 分钟\n建议 1080p 以上 · 人声清晰"));
         painter.setPen(Theme::alpha(Theme::Text3, 0.7));
         painter.setFont(Theme::font(8));
         painter.drawText(
-            QRectF(0, sampleBottom + 48, width(), 16),
+            QRectF(0, hintTop + 48, width(), 16),
             Qt::AlignCenter, QStringLiteral("或直接把视频拖进画布"));
     }
 
@@ -1931,15 +1852,6 @@ private:
         drawCanvasChip(painter, chipRect, QStringLiteral("口播原片"),
                        Theme::Primary, Studio::primarySoft(),
                        Theme::alpha(Theme::Primary, 0.35));
-        if (m_project.source.sample) {
-            const QSizeF sample = chipSize(QStringLiteral("示例"));
-            drawCanvasChip(painter,
-                           QRectF(chipRect.right() + 6, 10, sample.width(),
-                                  sample.height()),
-                           QStringLiteral("示例"),
-                           QColor(255, 255, 255, 191),
-                           QColor(0, 0, 0, 115), Theme::BorderStrong);
-        }
         if (!m_project.source.resolution.isEmpty()) {
             const QString resolution = m_project.source.resolution;
             const QFont font = Theme::monoFont(9);
@@ -2148,7 +2060,6 @@ private:
     QTimer *m_timer = nullptr;
     OralStageCallbacks m_callbacks;
     Button *m_uploadButton = nullptr;
-    Button *m_sampleButton = nullptr;
     QRectF m_returnRect;
 };
 
@@ -2678,12 +2589,10 @@ void OralPage::rebuildHub()
             QStringLiteral("完成第一个口播包装后，成片、发布文案与剪映草稿会自动保存到这里，随时回看或重新包装。"),
             {QStringLiteral("成片自动下载"), QStringLiteral("发布文案可复制"),
              QStringLiteral("可回看与重新包装")},
-            QStringLiteral("用示例口播试包装"),
+            QString(),
             QStringLiteral("开始第一个口播"), m_hubContent);
         connect(empty, &Studio::EmptyRecent::startRequested, this,
                 &OralPage::startProject);
-        connect(empty, &Studio::EmptyRecent::sampleRequested, this,
-                &OralPage::startSampleProject);
         m_hubLayout->addWidget(empty);
     }
 
@@ -3089,15 +2998,10 @@ QWidget *OralPage::createRecentCard(const StudioData::OralResult &result,
 
 void OralPage::startProject()
 {
-    openNewProject(false);
+    openNewProject();
 }
 
-void OralPage::startSampleProject()
-{
-    openNewProject(true);
-}
-
-void OralPage::openNewProject(bool sample)
+void OralPage::openNewProject()
 {
     if (isRunning()) {
         const auto answer = QMessageBox::question(
@@ -3127,14 +3031,7 @@ void OralPage::openNewProject(bool sample)
     m_project.templateId = templateId;
     m_previewMaterialId.clear();
     m_safeAreaOverlay = false;
-    if (sample) {
-        m_project.source = StudioData::demoOralSource();
-        m_project.hasSource = true;
-        m_project.materials = StudioData::demoMaterials();
-        m_stageMode = 1;
-    } else {
-        m_stageMode = 0;
-    }
+    m_stageMode = 0;
     showSetup();
 }
 
@@ -3252,10 +3149,6 @@ QWidget *OralPage::buildSetupHeader()
     titleLine->setSpacing(8);
     titleLine->addWidget(Ui::label(QStringLiteral("真人口播包装"), 18,
                                     QFont::DemiBold, Theme::Text1, header));
-    if (m_project.hasSource && m_project.source.sample) {
-        titleLine->addWidget(new Chip(QStringLiteral("示例项目"), Chip::Ai,
-                                      header));
-    }
     titleLine->addStretch(1);
     titles->addLayout(titleLine);
     auto *description = Ui::label(
@@ -3304,15 +3197,6 @@ QWidget *OralPage::buildSetupStagePanel()
         m_safeAreaOverlay = on;
     };
     callbacks.uploadRequested = [this] { openVideoFile(); };
-    callbacks.sampleRequested = [this] {
-        m_project.source = StudioData::demoOralSource();
-        m_project.hasSource = true;
-        m_previewMaterialId.clear();
-        m_stageMode = m_project.materials.isEmpty() ? 0 : 1;
-        rebuildSetup();
-        emit toastRequested(
-            QStringLiteral("已载入示例口播，可直接在 9:16 画布预览成片效果"));
-    };
     callbacks.replaceRequested = [this] { openVideoFile(); };
     callbacks.removeRequested = [this] { clearSource(); };
     callbacks.clearMaterialRequested = [this] {
@@ -3349,37 +3233,6 @@ void OralPage::setStageMode(int mode, const QString &previewMaterialId)
     }
 }
 
-void OralPage::quickAddMaterial(const StudioData::OralMaterial &material)
-{
-    if (m_project.materials.size() >= 24) {
-        emit toastRequested(QStringLiteral("最多添加 24 个相关素材"));
-        return;
-    }
-    const bool wasReady = m_project.hasSource && !m_project.materials.isEmpty();
-    StudioData::OralMaterial copy = material;
-    copy.id = QStringLiteral("%1-quick-%2")
-                  .arg(material.id)
-                  .arg(QDateTime::currentMSecsSinceEpoch());
-    m_project.materials.append(copy);
-    m_previewMaterialId.clear();
-    if (m_project.hasSource && !wasReady) {
-        m_stageMode = 1;
-    }
-    rebuildSetup();
-}
-
-void OralPage::clearSampleProject()
-{
-    m_project.hasSource = false;
-    m_project.source = StudioData::OralSource();
-    m_project.materials.clear();
-    m_previewMaterialId.clear();
-    m_stageMode = 0;
-    rebuildSetup();
-    emit toastRequested(
-        QStringLiteral("已清空示例，请上传自己的口播与素材"));
-}
-
 QWidget *OralPage::buildSetupMaterialsPanel()
 {
     auto *panel = new OralSetupPanel(
@@ -3411,39 +3264,7 @@ QWidget *OralPage::buildSetupMaterialsPanel()
     header->addWidget(upload, 0, Qt::AlignVCenter);
 
     auto *body = panel->bodyLayout();
-    if (m_project.hasSource && m_project.source.sample) {
-        auto *note = new QWidget(panel);
-        note->setObjectName(QStringLiteral("oralSampleBanner"));
-        note->setStyleSheet(
-            QStringLiteral("#oralSampleBanner { background:%1;"
-                           " border:1px solid %2; border-radius:7px; }")
-                .arg(Studio::aiSoft().name(QColor::HexArgb),
-                     Theme::alpha(Theme::Ai, 0.25).name(QColor::HexArgb)));
-        auto *noteLayout = new QHBoxLayout(note);
-        noteLayout->setContentsMargins(10, 4, 10, 4);
-        noteLayout->setSpacing(6);
-        noteLayout->addWidget(Studio::iconLabel(Icons::Glyph::Sparkle, 12,
-                                                Theme::Ai, note),
-                              0, Qt::AlignVCenter);
-        auto *noteText = new ElidedLabel(
-            m_project.materials.isEmpty()
-                ? QStringLiteral("示例口播已载入，添加素材后即可开始包装")
-                : QStringLiteral("示例项目已识别口播与素材标签，可直接调整包装"),
-            note);
-        noteText->setPixelSize(10);
-        noteText->setTextColor(Theme::Text2);
-        noteLayout->addWidget(noteText, 1);
-        auto *clear = new LinkLabel(QStringLiteral("清空示例"), note);
-        clear->setPixelSize(10);
-        clear->setTextColor(Theme::Ai);
-        clear->setHoverColor(Theme::Text1);
-        clear->setUnderlineOnHover(true);
-        connect(clear, &QAbstractButton::clicked, this,
-                &OralPage::clearSampleProject);
-        noteLayout->addWidget(clear, 0, Qt::AlignVCenter);
-        body->addWidget(note);
-        body->addSpacing(8);
-    } else if (!m_project.materials.isEmpty()) {
+    if (!m_project.materials.isEmpty()) {
         auto *hint = Ui::label(
             QStringLiteral("点击素材可在画布预览裁切效果，AI 会按口播语义自动插入画面。"),
             10, QFont::Normal, Theme::Text3, panel);
@@ -3495,39 +3316,6 @@ QWidget *OralPage::buildSetupMaterialsPanel()
         connect(uploadButton, &QAbstractButton::clicked, this,
                 &OralPage::openMaterialFiles);
         emptyLayout->addWidget(uploadButton, 0, Qt::AlignHCenter);
-        emptyLayout->addSpacing(16);
-
-        auto *dividerRow = new QWidget(empty);
-        auto *dividerLayout = new QHBoxLayout(dividerRow);
-        dividerLayout->setContentsMargins(0, 0, 0, 0);
-        dividerLayout->setSpacing(8);
-        dividerLayout->addWidget(Ui::separator(true, dividerRow), 1);
-        dividerLayout->addWidget(Ui::label(
-            QStringLiteral("或从示例素材快速添加"), 9, QFont::Normal,
-            Theme::Text3, dividerRow));
-        dividerLayout->addWidget(Ui::separator(true, dividerRow), 1);
-        dividerRow->setFixedWidth(360);
-        emptyLayout->addWidget(dividerRow, 0, Qt::AlignHCenter);
-        emptyLayout->addSpacing(8);
-
-        auto *quickHost = new QWidget(empty);
-        auto *quickGrid = new QGridLayout(quickHost);
-        quickGrid->setContentsMargins(0, 0, 0, 0);
-        quickGrid->setHorizontalSpacing(6);
-        quickGrid->setVerticalSpacing(6);
-        const QVector<StudioData::OralMaterial> &demos =
-            StudioData::demoMaterials();
-        for (int index = 0; index < qMin(4, demos.size()); ++index) {
-            auto *tile = new QuickAddTile(
-                demos.at(index),
-                [this, material = demos.at(index)] {
-                    quickAddMaterial(material);
-                },
-                quickHost);
-            quickGrid->addWidget(tile, index / 2, index % 2);
-        }
-        quickHost->setFixedWidth(360);
-        emptyLayout->addWidget(quickHost, 0, Qt::AlignHCenter);
         body->addWidget(empty);
         body->addStretch(1);
         return panel;
@@ -3980,27 +3768,6 @@ QWidget *OralPage::buildSetupStepOne()
     auto *layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
-
-    if (m_project.hasSource && m_project.source.sample) {
-        auto *note = new Studio::Note(
-            QStringLiteral(
-                "<b style=\"color:%1\">已载入示例口播</b>：这段口播已经过 ASR 识别；"
-                "也可以直接下一步：只有口播视频时，AI 会按口播画面生成字幕与节奏。")
-                .arg(Theme::Text1.name()),
-            Studio::Note::Ai);
-        auto *clear = new LinkLabel(QStringLiteral("清空示例"), note);
-        clear->setPixelSize(10);
-        clear->setTextColor(Theme::Ai);
-        clear->setHoverColor(Theme::Text1);
-        clear->setUnderlineOnHover(true);
-        connect(clear, &QAbstractButton::clicked, this, [this] {
-            clearSource();
-            emit toastRequested(QStringLiteral("已清空示例口播，请上传自己的口播视频"));
-        });
-        note->rowLayout()->addWidget(clear, 0, Qt::AlignTop);
-        layout->addWidget(note);
-        layout->addSpacing(12);
-    }
 
     auto *grid = new QWidget(content);
     auto *gridLayout = new QHBoxLayout(grid);
@@ -4725,7 +4492,6 @@ void OralPage::importVideoFile(const QString &path)
     m_project.source.resolution = QStringLiteral("—");
     m_project.source.filePath = absolutePath;
     m_project.source.preview = QImage();
-    m_project.source.sample = false;
     m_project.hasSource = true;
     m_previewMaterialId.clear();
     m_stageMode = 0;
@@ -6753,7 +6519,6 @@ void OralPage::restartFromResult()
         project.source.size = MediaUtils::formatByteSize(
             inputs.sourceSizeBytes > 0 ? inputs.sourceSizeBytes
                                        : QFileInfo(inputs.sourcePath).size());
-        project.source.sample = false;
         project.source.duration = inputs.sourceDurationMs > 0
             ? MediaUtils::formatDuration(inputs.sourceDurationMs)
             : QStringLiteral("—");

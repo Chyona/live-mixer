@@ -87,8 +87,6 @@ private:
     QWidget *buildSetupSoundPanel();
     QWidget *createCompactTemplateTile(const QString &templateId,
                                        bool selected, QWidget *parent);
-    void quickAddMaterial(const StudioData::OralMaterial &material);
-    void clearSampleProject();
     void setStageMode(int mode, const QString &previewMaterialId);
     QWidget *buildSetupStepOne();
     QWidget *buildSetupStepTwo();
@@ -100,9 +98,7 @@ private:
     QWidget *createRecentCard(const StudioData::OralResult &result, QWidget *parent);
 
     void startProject();
-    // 用示例口播与示例素材直接体验完整包装流程。
-    void startSampleProject();
-    void openNewProject(bool sample);
+    void openNewProject();
     void openVideoFile();
     void openMaterialFiles();
     void clearSource();

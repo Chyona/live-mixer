@@ -79,10 +79,9 @@ struct OralSource {
     QString size;
     int words = 0;
     int segments = 0;
-    bool sample = false;
     QVector<OralTranscriptLine> transcript;
     QStringList topics;
-    // 本地导入口播视频的真实路径与首帧缩略图；示例素材为空。
+    // 本地导入口播视频的真实路径与首帧缩略图。
     QString filePath;
     QImage preview;
 };
