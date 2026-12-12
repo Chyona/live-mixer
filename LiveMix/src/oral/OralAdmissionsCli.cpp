@@ -67,7 +67,6 @@ int runAdmissionsCli(const QString &videoPath, const QString &outputDir,
     request.project.hasSource = true;
     request.project.source.filePath = videoPath;
     request.project.source.name = QFileInfo(videoPath).fileName();
-    request.project.source.sample = false;
     request.project.ratio = QStringLiteral("9:16");
     request.project.outputBoth = true;
     request.project.breathCut = false;

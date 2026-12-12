@@ -302,13 +302,17 @@ EmptyRecent::EmptyRecent(const QString &title, const QString &description,
     auto *buttonLayout = new QHBoxLayout(buttons);
     buttonLayout->setContentsMargins(0, 0, 0, 0);
     buttonLayout->setSpacing(8);
-    auto *sample = new Button(sampleLabel, Button::Default, buttons);
-    sample->setLeadingGlyph(Icons::Glyph::Play);
-    connect(sample, &QAbstractButton::clicked, this, &EmptyRecent::sampleRequested);
+    // sampleLabel 为空时不提供示例入口，只保留正式开始按钮。
+    if (!sampleLabel.isEmpty()) {
+        auto *sample = new Button(sampleLabel, Button::Default, buttons);
+        sample->setLeadingGlyph(Icons::Glyph::Play);
+        connect(sample, &QAbstractButton::clicked, this,
+                &EmptyRecent::sampleRequested);
+        buttonLayout->addWidget(sample);
+    }
     auto *start = new Button(startLabel, Button::Primary, buttons);
     start->setLeadingGlyph(Icons::Glyph::Sparkle);
     connect(start, &QAbstractButton::clicked, this, &EmptyRecent::startRequested);
-    buttonLayout->addWidget(sample);
     buttonLayout->addWidget(start);
     row->addWidget(buttons, 0, Qt::AlignVCenter);
 }

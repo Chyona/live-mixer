@@ -533,7 +533,6 @@ OralSource demoOralSource()
     source.size = QStringLiteral("412 MB");
     source.words = 486;
     source.segments = 6;
-    source.sample = true;
     source.transcript = {
         {QStringLiteral("00:00"),
          QStringLiteral("夏天通勤最怕的不是晒黑，是闷。"), QStringLiteral("闷")},
