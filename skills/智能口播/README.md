@@ -1,9 +1,11 @@
 # 智能口播
 
-把一段真人口播视频和相关素材，自动包装成可直接发布的短视频：
+把一段真人口播视频（相关素材可选），自动包装成可直接发布的短视频：
 
-**口播视频 + 相关素材 → 剪气口 / 降噪 → 整片 ASR → 语义与素材理解 →
+**口播视频（+ 可选相关素材）→ 剪气口 / 降噪 → 整片 ASR → 语义与素材理解 →
 自动 B-roll、字幕、封面、BGM、音效 → MP4 成片 / 剪映草稿。**
+
+没有相关素材时按纯口播成片，不插入 B-Roll。
 
 本技能是开源客户端 [LiveMix Studio](https://github.com/Chyona/live-mixer) 的
 脚本化实现，成片与剪映草稿的生成规则与客户端的「智能口播」逐参数一致。
@@ -12,8 +14,8 @@
 
 ## 开始前准备
 
-1. **口播视频**：MP4 / MOV / M4V / MKV / AVI / WEBM；
-2. **相关素材**：至少 1 个、最多 24 个图片或视频，可给文件或目录；
+1. **口播视频（必填）**：MP4 / MOV / M4V / MKV / AVI / WEBM；
+2. **相关素材（可选）**：最多 24 个图片或视频，可给文件或目录；
 3. **API 密钥**：`export LIVEMIX_API_KEY="你的密钥"`，或编辑
    `~/.livemix/config.json` 的 `service.apiKey`。
 
@@ -25,10 +27,13 @@
 # 1. 检查环境（可选 --ping 验证 API 密钥）
 python3 scripts/koubo.py doctor --ping
 
-# 2. 查看素材准备提示（不带参数）
+# 2. 查看准备提示（不带参数）
 python3 scripts/koubo.py
 
-# 3. 一键智能口播
+# 3. 一键智能口播（纯口播）
+python3 scripts/koubo.py run --video ./口播.mp4
+
+# 有相关素材时自动插入 B-Roll
 python3 scripts/koubo.py run \
   --video ./口播.mp4 \
   --materials ./素材1.jpg ./素材2.mp4
@@ -46,11 +51,11 @@ python3 scripts/koubo.py download-draft --draft-url "..." --title "口播成片"
 
 | 命令 | 作用 |
 | --- | --- |
-| `run` | 一键智能口播包装（口播视频 + 相关素材） |
+| `run` | 一键智能口播包装（口播视频；相关素材可选） |
 | `doctor` | 检查 ffmpeg、配置与 API 密钥 |
 | `download-draft` | 下载并安装剪映草稿到本机 |
 | `init` | 写入默认配置 |
-| `selftest` | 12 项纯逻辑自检（不联网） |
+| `selftest` | 13 项纯逻辑自检（不联网） |
 
 ## 默认口径（与客户端一致）
 

@@ -15,23 +15,28 @@
 ## 1. `run` — 一键智能口播
 
 ```bash
+# 纯口播：只给口播视频，不插入 B-Roll
+python3 scripts/koubo.py run --video ./口播.mp4
+
+# 口播视频 + 相关素材（自动插入 B-Roll）
 python3 scripts/koubo.py run \
   --video ./口播.mp4 \
   --materials ./素材1.jpg ./素材2.mp4 ./素材3.png
 ```
 
-### 必填输入
+### 输入
 
 | 参数 | 说明 |
 | --- | --- |
-| `--video` / `-v` | 口播视频路径；支持 MP4 / MOV / M4V / MKV / AVI / WEBM |
-| `--materials` / `-m` | 相关素材路径，可一次给多个；也接受素材目录；最多 24 个 |
+| `--video` / `-v` | 必填。口播视频路径；支持 MP4 / MOV / M4V / MKV / AVI / WEBM |
+| `--materials` / `-m` | 可选。相关素材路径，可一次给多个；也接受素材目录；最多 24 个 |
 
 `--material` 与 `--materials` 等价，可重复出现；`--materials` 也可以重复出现。
 素材目录会按文件名排序展开，自动过滤不支持的扩展名并打印提示。
 
-> 缺少 `--video` 或至少 1 个可用素材时：只打印「还没有开始剪辑」的准备提示，
-> stdout 输出 `ok=false`，退出码 `2`，**不会调用任何付费接口**。
+> 缺少 `--video` 时：只打印「还没有开始剪辑」的准备提示，stdout 输出
+> `ok=false`，退出码 `2`，**不会调用任何付费接口**。
+> 相关素材是可选项；没有素材或素材都不可用时照常生成纯口播成片，不插入 B-Roll。
 
 ### 可选开关（默认即客户端默认值）
 
@@ -139,9 +144,9 @@ python3 scripts/koubo.py run \
 ```json
 {
   "ok": false,
-  "error": "缺少口播视频或相关素材，未开始剪辑。",
-  "missing": {"video": true, "materials": false},
-  "hint": "准备口播视频与至少 1 个相关素材后重新运行 run。"
+  "error": "缺少口播视频，未开始剪辑。",
+  "missing": {"video": true},
+  "hint": "准备口播视频后重新运行 run；相关素材可选。"
 }
 ```
 
@@ -221,20 +226,21 @@ python3 scripts/koubo.py init [--force]
 python3 scripts/koubo.py selftest
 ```
 
-12 项测试，不联网、不依赖 ffmpeg：
+13 项测试，不联网、不依赖 ffmpeg：
 
 1. 剪气口 · 长静音；
 2. 剪气口 · 语气词；
 3. 剪气口 · 误删保护；
 4. 字幕 · 断句；
 5. 字幕 · 词级对齐；
-6. 镜头 · 本地补齐；
+6. 镜头 · 本地补齐（含无素材时不规划）；
 7. ASR · 解析；
 8. 封面 · 提示词 2 提取；
 9. 音效 · 目录匹配；
 10. 素材 · 结构；
-11. 结果 · 命名；
-12. 计划 · 轨道。
+11. 缓存 · 无素材；
+12. 结果 · 命名；
+13. 计划 · 轨道。
 
 输出：
 
@@ -247,7 +253,10 @@ python3 scripts/koubo.py selftest
 ## 6. 常见调用示例
 
 ```bash
-# 最小用法
+# 最小用法：纯口播成片
+python3 scripts/koubo.py run -v ./口播.mp4
+
+# 口播 + 素材
 python3 scripts/koubo.py run -v ./口播.mp4 -m ./素材1.jpg ./素材2.mp4
 
 # 素材目录

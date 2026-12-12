@@ -3152,7 +3152,7 @@ QWidget *OralPage::buildSetupHeader()
     titleLine->addStretch(1);
     titles->addLayout(titleLine);
     auto *description = Ui::label(
-        QStringLiteral("上传口播与相关素材，选择包装模板并调整声音，"
+        QStringLiteral("上传口播视频（相关素材可选），选择包装模板并调整声音，"
                        "左侧画布实时预览成片效果。"),
         11, QFont::Normal, Theme::Text2, header);
     description->setWordWrap(true);
@@ -3238,7 +3238,7 @@ QWidget *OralPage::buildSetupMaterialsPanel()
     auto *panel = new OralSetupPanel(
         Icons::Glyph::Image, QStringLiteral("相关素材"),
         m_project.materials.isEmpty()
-            ? QStringLiteral("至少 1 个")
+            ? QStringLiteral("可选 · 最多 24 个")
             : QStringLiteral("%1 / 24 个").arg(m_project.materials.size()),
         m_setupScreen);
     panel->setMinimumHeight(330);
@@ -3300,7 +3300,8 @@ QWidget *OralPage::buildSetupMaterialsPanel()
                                           QFont::Medium, Theme::Text1, empty),
                                0, Qt::AlignHCenter);
         auto *desc = Ui::label(
-            QStringLiteral("上传产品、场景或细节画面，AI 会按口播语义自动插入 B-Roll。"),
+            QStringLiteral("可选：上传产品、场景或细节画面，AI 会按口播语义自动插入 "
+                           "B-Roll；不添加也能直接按纯口播成片。"),
             10, QFont::Normal, Theme::Text3, empty);
         desc->setWordWrap(true);
         desc->setAlignment(Qt::AlignCenter);
@@ -4406,8 +4407,8 @@ QWidget *OralPage::buildSetupFooter()
     layout->setContentsMargins(24, 0, 24, 0);
     layout->setSpacing(14);
 
-    // 新工作台要求口播视频与至少 1 个相关素材都齐备后才可一键包装。
-    const bool ready = m_project.hasSource && !m_project.materials.isEmpty();
+    // 相关素材可选：只要有口播视频就可以一键包装；无素材时成片只保留口播画面。
+    const bool ready = m_project.hasSource;
     layout->addWidget(makeIconCircle(
                           ready ? Icons::Glyph::Check : Icons::Glyph::Alert, 32,
                           ready ? Theme::Success : Theme::Ai,
@@ -4422,7 +4423,7 @@ QWidget *OralPage::buildSetupFooter()
     texts->setSpacing(1);
     texts->addWidget(Ui::label(
         ready ? QStringLiteral("准备就绪，可以开始一键包装")
-              : QStringLiteral("还差一步：补充口播视频与相关素材"),
+              : QStringLiteral("还差一步：上传口播视频"),
         12, QFont::Medium, Theme::Text1, footer));
     const StudioData::OralTemplate tmpl =
         StudioData::oralTemplate(m_project.templateId);
@@ -4430,7 +4431,7 @@ QWidget *OralPage::buildSetupFooter()
         ready ? QStringLiteral("成片 %1 · %2 · 模板「%3」· 成片 MP4 · 预计 2–4 分钟")
                     .arg(m_project.ratio,
                          oralRatioDimensions(m_project.ratio), tmpl.name)
-              : QStringLiteral("上传口播后，点击任意素材即可在画布预览裁切效果"),
+              : QStringLiteral("上传口播视频后即可开始；相关素材可选"),
         footer);
     summary->setPixelSize(10);
     summary->setTextColor(Theme::Text3);
@@ -4447,7 +4448,7 @@ QWidget *OralPage::buildSetupFooter()
     start->setFixedHeight(36);
     start->setEnabled(ready);
     start->setToolTip(ready ? QStringLiteral("开始 AI 自动包装")
-                            : QStringLiteral("请先补齐口播视频与相关素材"));
+                            : QStringLiteral("请先上传口播视频"));
     connect(start, &QAbstractButton::clicked, this, &OralPage::startGeneration);
     layout->addWidget(start, 0, Qt::AlignVCenter);
     return footer;
@@ -4624,7 +4625,7 @@ void OralPage::addMaterials(const QStringList &paths)
     }
 
     m_previewMaterialId.clear();
-    // 首次凑齐口播与素材时切到成片预览，与设计稿的就绪态一致。
+    // 首次添加素材时切到成片预览，与设计稿的就绪态一致。
     if (m_project.hasSource && !wasReady) {
         m_stageMode = 1;
     }
@@ -4938,10 +4939,7 @@ void OralPage::startGeneration()
         emit toastRequested(QStringLiteral("请先添加口播视频"));
         return;
     }
-    if (m_project.materials.isEmpty()) {
-        emit toastRequested(QStringLiteral("请至少添加 1 个相关素材"));
-        return;
-    }
+    // 相关素材可选：没有素材时按纯口播成片，不插入 B-Roll。
     // 保持用户选择的模板；未选择时沿用默认「清透讲解」。
     if (m_project.templateId.trimmed().isEmpty()) {
         m_project.templateId = QStringLiteral("clean");
@@ -6560,7 +6558,7 @@ void OralPage::restartFromResult()
     m_project = project;
     m_previewMaterialId.clear();
     m_safeAreaOverlay = false;
-    m_stageMode = hasSource && !project.materials.isEmpty() ? 1 : 0;
+    m_stageMode = hasSource ? 1 : 0;
     showSetup();
 
     if (hasSource) {

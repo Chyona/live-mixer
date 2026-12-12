@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import traceback
@@ -168,7 +169,10 @@ def _test_shots_plan() -> str:
         assert shot["startMs"] >= previous_end, shot
         assert shot["transition"] == "叠化", shot
         previous_end = shot["endMs"]
-    return "B-Roll 自动补足 12 处、互不重叠且避开片头片尾"
+    empty = shots.build_shot_plan(speech, semantics, [], 12, "medium", [], True)
+    assert empty["shots"] == [], empty
+    assert empty["targetCount"] == 0, empty
+    return "B-Roll 自动补足 12 处、互不重叠且避开片头片尾；无素材时不规划"
 
 
 def _test_asr_parse() -> str:
@@ -237,6 +241,35 @@ def _test_materials() -> str:
     assert materials[0]["kind"] == "图片", materials
     assert materials[1]["kind"] == "视频", materials
     return "素材结构、ID 与图片/视频类型与客户端一致"
+
+
+def _test_analysis_cache_optional_materials() -> str:
+    speech = {
+        "text": "你好",
+        "durationMs": 500,
+        "utterances": [{"text": "你好", "startMs": 0, "endMs": 500}],
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        cache_path = os.path.join(directory, "analysis.json")
+        with open(cache_path, "w", encoding="utf-8") as handle:
+            json.dump({
+                "version": 1,
+                "speech": speech,
+                "semantics": {"title": "标题", "segments": []},
+                "materials": [],
+            }, handle, ensure_ascii=False)
+        cached = plan_module.load_analysis_cache(cache_path)
+        assert cached is not None, cached
+        assert cached["materials"] == [], cached
+        with open(cache_path, "w", encoding="utf-8") as handle:
+            json.dump({
+                "version": 1,
+                "speech": {},
+                "semantics": {},
+                "materials": [],
+            }, handle, ensure_ascii=False)
+        assert plan_module.load_analysis_cache(cache_path) is None
+    return "分析缓存可以没有相关素材，但必须有 ASR 结果"
 
 
 def _test_project_name() -> str:
@@ -319,6 +352,7 @@ TESTS: List[tuple] = [
     ("封面 · 提示词 2", _test_cover_prompt_extract),
     ("音效 · 目录匹配", _test_sfx_resolve),
     ("素材 · 结构", _test_materials),
+    ("缓存 · 无素材", _test_analysis_cache_optional_materials),
     ("结果 · 命名", _test_project_name),
     ("计划 · 轨道", _test_plan_timeline),
 ]

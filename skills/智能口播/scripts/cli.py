@@ -74,22 +74,26 @@ def _expand_material_paths(raw_paths: List[str]) -> List[str]:
 FRIENDLY_HELP = """\
 智能口播 · 一键口播包装
 ============================================================
-把一段真人口播视频 + 相关素材，自动变成带字幕、B-roll、封面、
+把一段真人口播视频（相关素材可选），自动变成带字幕、B-roll、封面、
 BGM 与音效的竖屏成片。成片与剪映草稿的生成规则逐参数对齐
 LiveMix 客户端，所有包装参数默认使用客户端默认值。
 
-开始前只需要准备两样东西：
-  1. 口播视频：真人出镜、声音清晰的一段视频
+开始前只需要准备：
+  1. 口播视频（必填）：真人出镜、声音清晰的一段视频
      （MP4 / MOV / M4V / MKV / AVI / WEBM）。
-  2. 相关素材：至少 1 个、最多 24 个图片或视频
+  2. 相关素材（可选）：最多 24 个图片或视频
      （PNG / JPG / JPEG / WEBP / GIF / BMP / MP4 / MOV / M4V / MKV / AVI / WEBM）。
      可以逐个给出，也可以直接给一个素材目录。
+     不添加素材时按纯口播成片，不插入 B-Roll。
 
 还需要一个 API 密钥（只用于 ASR / 大模型 / 剪映小助手）：
   export LIVEMIX_API_KEY="你的密钥"
   或编辑 ~/.livemix/config.json 的 service.apiKey。
 
-提供了口播视频和相关素材之后，才会开始剪辑：
+提供了口播视频之后即可开始剪辑：
+  python3 scripts/koubo.py run --video ./口播.mp4
+
+同时提供相关素材（会自动插入 B-Roll）：
   python3 scripts/koubo.py run --video ./口播.mp4 --materials ./素材1.jpg ./素材2.mp4
 
 素材放在一个目录里：
@@ -110,22 +114,16 @@ LiveMix 客户端，所有包装参数默认使用客户端默认值。
 """
 
 
-def _missing_inputs_message(video: str, materials: List[str]) -> str:
+def _missing_inputs_message(video: str) -> str:
     lines: List[str] = ["还没有开始剪辑："]
     if not video:
         lines.append("  ✗ 缺少口播视频（--video 或 -v）。")
     else:
         lines.append(f"  ✓ 口播视频：{video}")
-    if not materials:
-        lines.append("  ✗ 缺少相关素材（--materials 或 -m，至少 1 个图片/视频）。")
-    else:
-        lines.append(f"  ✓ 相关素材：{len(materials)} 个")
     lines.append("")
-    lines.append("请把口播视频和相关素材准备好后，再运行：")
-    lines.append(
-        "  python3 scripts/koubo.py run --video ./口播.mp4 "
-        "--materials ./素材1.jpg ./素材2.mp4"
-    )
+    lines.append("请把口播视频准备好后，再运行：")
+    lines.append("  python3 scripts/koubo.py run --video ./口播.mp4")
+    lines.append("相关素材是可选项；添加后会自动插入 B-Roll。")
     lines.append("")
     lines.append(FRIENDLY_HELP)
     return "\n".join(lines)
@@ -135,16 +133,13 @@ def command_run(args: argparse.Namespace) -> int:
     video = os.path.abspath(os.path.expanduser(args.video)) if args.video else ""
     raw_materials = _flatten(args.materials) + _flatten(args.material)
     materials_paths = _expand_material_paths(raw_materials)
-    if not video or not materials_paths:
-        print(_missing_inputs_message(video, materials_paths), file=sys.stderr)
+    if not video:
+        print(_missing_inputs_message(video), file=sys.stderr)
         _emit({
             "ok": False,
-            "error": "缺少口播视频或相关素材，未开始剪辑。",
-            "missing": {
-                "video": not bool(video),
-                "materials": not bool(materials_paths),
-            },
-            "hint": "准备口播视频与至少 1 个相关素材后重新运行 run。",
+            "error": "缺少口播视频，未开始剪辑。",
+            "missing": {"video": True},
+            "hint": "准备口播视频后重新运行 run；相关素材可选。",
         })
         return 2
 
@@ -199,11 +194,13 @@ def command_run(args: argparse.Namespace) -> int:
     materials, skipped = pipeline.make_materials(
         materials_paths, ffmpeg_configured=cfg.ffmpeg_path
     )
-    if not materials:
-        message = "提供的素材都不可用：仅支持 PNG/JPG/JPEG/WEBP/GIF/BMP 与常见视频格式。"
-        print(message, file=sys.stderr)
-        _emit({"ok": False, "error": message})
-        return 2
+    if materials_paths and not materials:
+        print(
+            "[提示] 提供的素材都不可用，将按纯口播成片继续"
+            "（仅支持 PNG/JPG/JPEG/WEBP/GIF/BMP 与常见视频格式）。",
+            file=sys.stderr,
+            flush=True,
+        )
     for path in skipped:
         print(f"[提示] 已跳过不支持的素材：{path}", file=sys.stderr, flush=True)
 
@@ -229,17 +226,22 @@ def command_run(args: argparse.Namespace) -> int:
                 flush=True,
             )
     materials = readable
-    if not materials:
-        message = "提供的素材都无法读取，请检查文件是否完整、编码是否受支持。"
-        print(message, file=sys.stderr)
-        _emit({"ok": False, "error": message})
-        return 2
+    if materials_paths and not materials:
+        print(
+            "[提示] 提供的素材都无法读取，将按纯口播成片继续。",
+            file=sys.stderr,
+            flush=True,
+        )
 
     report = _progress(args)
     report("============================================================")
     report("开始智能口播剪辑")
     report(f"  口播视频：{video}")
-    report(f"  相关素材：{len(materials)} 个（最多 24 个）")
+    report(
+        f"  相关素材：{len(materials)} 个（最多 24 个）"
+        if materials
+        else "  相关素材：未添加（纯口播成片，不插入 B-Roll）"
+    )
     report(
         "  包装参数：9:16 · 智能关键词字幕 · B-roll 适中 · "
         "转场/标题/BGM/音效/剪气口开启 · 降噪关闭"
@@ -459,27 +461,28 @@ def build_parser() -> argparse.ArgumentParser:
     common = _common_parser()
     parser = argparse.ArgumentParser(
         prog="koubo.py",
-        description="智能口播：口播视频 + 相关素材 → 字幕 / B-roll / 封面 / BGM / 音效成片",
-        epilog="不带参数运行会显示素材准备提示；只有提供口播视频和相关素材后才会开始剪辑。",
+        description="智能口播：口播视频（相关素材可选）→ 字幕 / B-roll / 封面 / BGM / 音效成片",
+        epilog="不带参数运行会显示准备提示；提供口播视频后即可开始剪辑，相关素材可选。",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command")
 
     run = subparsers.add_parser(
         "run", parents=[common],
-        help="一键智能口播包装（口播视频 + 相关素材）",
+        help="一键智能口播包装（口播视频，相关素材可选）",
         description=(
-            "输入口播视频与相关素材，其余参数全部使用 LiveMix 客户端默认值。"
+            "输入口播视频（相关素材可选），其余参数全部使用 LiveMix 客户端默认值。"
         ),
     )
     run.add_argument("--video", "-v", default="", help="口播视频路径（MP4 / MOV 等）")
     run.add_argument(
         "--materials", "-m", nargs="+", action="append", default=None,
-        metavar="PATH", help="相关素材路径或素材目录，可一次给多个；最多 24 个",
+        metavar="PATH",
+        help="可选：相关素材路径或素材目录，可一次给多个；不加则按纯口播成片",
     )
     run.add_argument(
         "--material", nargs="+", action="append", default=None,
-        metavar="PATH", help="追加素材（与 --materials 等价）",
+        metavar="PATH", help="追加可选素材（与 --materials 等价）",
     )
     run.add_argument("--ratio", choices=["9:16", "16:9"], default="9:16",
                      help="画布比例（默认 9:16）")
