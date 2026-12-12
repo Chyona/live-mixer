@@ -10,6 +10,8 @@ services:
     mem_limit: 12G
     memswap_limit: 12G
     cpus: '6'
+    logging:
+      driver: 'none'
     ports:
       - "31000:30000"
     volumes:

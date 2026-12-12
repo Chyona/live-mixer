@@ -30,7 +30,8 @@ def load_analysis_cache(cache_path: str) -> Optional[Dict[str, Any]]:
     semantics = root.get("semantics") if isinstance(root.get("semantics"), dict) else {}
     materials = root.get("materials") if isinstance(root.get("materials"), list) else []
     utterances = speech.get("utterances")
-    if not isinstance(utterances, list) or not utterances or not materials:
+    # 相关素材是可选项：缓存可以只有 ASR / 语义结果。
+    if not isinstance(utterances, list) or not utterances:
         return None
     for material in materials:
         if not isinstance(material, dict):

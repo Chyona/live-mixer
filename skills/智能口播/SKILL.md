@@ -1,13 +1,13 @@
 ---
 name: livemix-oral
-description: 当用户想用一段真人口播视频和相关素材（图片/视频）自动生成包装好的短视频时使用：剪气口删除语气词与长静音、可选的本地人声降噪、豆包 ASR 逐词转写、DeepSeek 语义分段与素材理解、自动规划 B-Roll 镜头、智能关键词字幕、片头标题花字、封面图生图、BGM 与音效，最后通过剪映小助手云渲染成片，并可下载剪映草稿。本技能逐参数复刻开源客户端 LiveMix Studio 的「智能口播」功能，脚本全部使用 Python 标准库。触发词：智能口播、口播包装、口播成片、真人口播、口播视频、相关素材、B-Roll、自动字幕、剪气口、语气词删除、人声降噪、封面海报、剪映草稿、口播切片、LiveMix。
-description_zh: 当用户想用一段真人口播视频和相关素材（图片/视频）自动生成包装好的短视频时使用：剪气口删除语气词与长静音、可选的本地人声降噪、豆包 ASR 逐词转写、DeepSeek 语义分段与素材理解、自动规划 B-Roll 镜头、智能关键词字幕、片头标题花字、封面图生图、BGM 与音效，最后通过剪映小助手云渲染成片，并可下载剪映草稿。本技能逐参数复刻开源客户端 LiveMix Studio 的「智能口播」功能，脚本全部使用 Python 标准库。触发词：智能口播、口播包装、口播成片、真人口播、口播视频、相关素材、B-Roll、自动字幕、剪气口、语气词删除、人声降噪、封面海报、剪映草稿、口播切片、LiveMix。
-description_en: "Turn a talking-head video plus related image/video materials into a fully packaged short video exactly like LiveMix Studio's Smart Oral feature: remove filler words and long silences, optional local voice denoise, Doubao ASR with word timing, DeepSeek semantic segmentation and material understanding, automatic B-Roll planning, keyword captions, opening title, AI-generated cover poster, BGM and SFX, then cloud render through CapCut Mate and download the Jianying/CapCut draft. Python-only scripts, parameter-for-parameter parity with the LiveMix client. Triggers: smart oral, talking head, oral video, B-roll, auto captions, filler removal, voice denoise, cover poster, Jianying draft, LiveMix."
+description: 当用户想用一段真人口播视频（相关素材可选）自动生成包装好的短视频时使用：剪气口删除语气词与长静音、可选的本地人声降噪、豆包 ASR 逐词转写、DeepSeek 语义分段与素材理解、自动规划 B-Roll 镜头、智能关键词字幕、片头标题花字、封面图生图、BGM 与音效，最后通过剪映小助手云渲染成片，并可下载剪映草稿。没有相关素材时按纯口播成片。本技能逐参数复刻开源客户端 LiveMix Studio 的「智能口播」功能，脚本全部使用 Python 标准库。触发词：智能口播、口播包装、口播成片、真人口播、口播视频、相关素材、B-Roll、自动字幕、剪气口、语气词删除、人声降噪、封面海报、剪映草稿、口播切片、LiveMix。
+description_zh: 当用户想用一段真人口播视频（相关素材可选）自动生成包装好的短视频时使用：剪气口删除语气词与长静音、可选的本地人声降噪、豆包 ASR 逐词转写、DeepSeek 语义分段与素材理解、自动规划 B-Roll 镜头、智能关键词字幕、片头标题花字、封面图生图、BGM 与音效，最后通过剪映小助手云渲染成片，并可下载剪映草稿。没有相关素材时按纯口播成片。本技能逐参数复刻开源客户端 LiveMix Studio 的「智能口播」功能，脚本全部使用 Python 标准库。触发词：智能口播、口播包装、口播成片、真人口播、口播视频、相关素材、B-Roll、自动字幕、剪气口、语气词删除、人声降噪、封面海报、剪映草稿、口播切片、LiveMix。
+description_en: "Turn a talking-head video (related image/video materials optional) into a fully packaged short video exactly like LiveMix Studio's Smart Oral feature: remove filler words and long silences, optional local voice denoise, Doubao ASR with word timing, DeepSeek semantic segmentation and optional material understanding, automatic B-Roll planning when materials exist, keyword captions, opening title, AI-generated cover poster, BGM and SFX, then cloud render through CapCut Mate and download the Jianying/CapCut draft. Python-only scripts, parameter-for-parameter parity with the LiveMix client. Triggers: smart oral, talking head, oral video, B-roll, auto captions, filler removal, voice denoise, cover poster, Jianying draft, LiveMix."
 slug: livemix-oral
 version: 1.0.0
 display_name: 智能口播助手
 display_name_en: Smart Oral
-summary: 逐参数复刻 LiveMix Studio 的智能口播：口播视频 + 相关素材 → 剪气口/降噪 → ASR → 语义与素材理解 → 自动 B-Roll → 字幕/封面/BGM/音效 → MP4 成片与剪映草稿。所有内容参数使用客户端默认值，脚本全部为 Python 标准库实现。
+summary: 逐参数复刻 LiveMix Studio 的智能口播：口播视频（相关素材可选）→ 剪气口/降噪 → ASR → 语义与素材理解 → 自动 B-Roll → 字幕/封面/BGM/音效 → MP4 成片与剪映草稿。所有内容参数使用客户端默认值，脚本全部为 Python 标准库实现。
 tags:
   - 智能口播
   - 口播包装
@@ -36,23 +36,24 @@ disable: false
 
 # 智能口播
 
-> **一段真人口播 + 几个相关素材，自动包装成可直接发布的短视频。**
+> **一段真人口播（相关素材可选），自动包装成可直接发布的短视频。**
 > 本技能是开源客户端 **[LiveMix Studio](https://github.com/Chyona/live-mixer)** 的脚本化实现：
-> 口播视频 + 相关素材 → 剪气口 / 降噪 → 整片转写 → 语义与素材理解 →
+> 口播视频（+ 可选相关素材）→ 剪气口 / 降噪 → 整片转写 → 语义与素材理解 →
 > 自动 B-Roll、字幕、封面、BGM、音效 → MP4 成片 / 剪映草稿。
 > 脚本只用 **Python 3.9+ 标准库**，外部依赖仅为 `ffmpeg` / `ffprobe`。
 
 ---
 
-## 先告诉用户要准备什么（必须）
+## 先告诉用户要准备什么
 
-开始剪辑前，先向用户说明只需要两类文件，**没有准备好就不开始**：
+开始剪辑前，先向用户说明：
 
-1. **口播视频**：一段真人出镜、声音清晰的口播视频。
-   支持 `MP4 / MOV / M4V / MKV / AVI / WEBM`。
-2. **相关素材**：至少 1 个、最多 24 个图片或视频。
+1. **口播视频（必填）**：一段真人出镜、声音清晰的口播视频。
+   支持 `MP4 / MOV / M4V / MKV / AVI / WEBM`。没有口播视频时不开始。
+2. **相关素材（可选）**：最多 24 个图片或视频。
    支持 `PNG / JPG / JPEG / WEBP / GIF / BMP / MP4 / MOV / M4V / MKV / AVI / WEBM`。
    可以逐个给文件，也可以直接给一个素材目录。
+   不添加素材时按纯口播成片：不插入 B-Roll，字幕、封面、BGM、音效照常生成。
 
 另需一个 **API 密钥**（只用于 ASR / 大模型 / 剪映小助手）：
 `LIVEMIX_API_KEY` 环境变量，或 `~/.livemix/config.json` 的 `service.apiKey`。
@@ -62,7 +63,7 @@ disable: false
 > BGM 开启、音效开启、剪气口开启、降噪关闭、只输出 MP4 成片
 > （剪映草稿保留在服务端，可稍后下载）。
 
-直接运行不带参数的命令，会显示同样的素材准备提示：
+直接运行不带参数的命令，会显示同样的准备提示：
 
 ```bash
 python3 scripts/koubo.py
@@ -74,15 +75,19 @@ python3 scripts/koubo.py
 
 1. **确认技能根目录**：以下命令均以技能根目录为当前目录；若不在，使用绝对路径
    `python3 <skill-dir>/scripts/koubo.py ...`。
-2. **先问素材，再动手**：
-   - 问用户要「口播视频」和「相关素材」；
-   - 用户只给了一个视频、没给素材时，**不要开始**，提示补充至少 1 个素材；
+2. **先确认输入，再动手**：
+   - 问用户要「口播视频」，并询问是否有可选的相关素材；
+   - 只有口播视频、没有素材时可以直接开始：按纯口播成片，不插入 B-Roll；
    - 用户给的素材目录里混有不支持的文件时，脚本会自动跳过并打印提示。
 3. **先诊断**：首次使用或失败后运行 `doctor --ping`，确认 ffmpeg / ffprobe、
    API 密钥与输出目录。
 4. **执行一键包装**：
 
    ```bash
+   # 纯口播成片（相关素材可选）
+   python3 scripts/koubo.py run --video /path/to/口播.mp4
+
+   # 有相关素材时自动插入 B-Roll
    python3 scripts/koubo.py run \
      --video /path/to/口播.mp4 \
      --materials /path/to/素材1.jpg /path/to/素材2.mp4
@@ -115,14 +120,14 @@ python3 scripts/koubo.py
 | **人声降噪** | 默认关闭。本地 STFT 频域降噪：1024/256 periodic Hann、最安静 18% 帧估计噪声谱、decision-directed 先验 SNR + Wiener 增益、快起慢落平滑、重叠相加；只重编码人声轨，画面 `-c:v copy` | `denoise.py` + `ffmpeg.decode_audio_f32/mux_audio_f32` |
 | **整片转写** | 首选豆包极速版 `volc.bigasr.auc_turbo`（本地 MP3）；未开通时自动回退 `volc.seedasr.auc`（公网 URL）或 `qwen3-asr-flash`（本地文件） | `asr.py` |
 | **语义分析** | 固定 `deepseek-flash`：内容分段、主题/关键词、重点句、发布文案 | `llm.analyze_semantics` |
-| **素材理解** | 关键帧图片 + 本地视觉特征（主色/亮度/饱和度/细节/运动）交给 DeepSeek；不支持图片时自动降级纯文本 | `media.py` + `llm.analyze_materials` |
-| **B-Roll 规划** | 按语义段与素材标签让模型规划镜头；模型给多/给少/失败时本地补齐，保证不重叠、避开片头片尾 0.8 秒 | `llm.plan_shots` + `shots.py` |
+| **素材理解** | 可选。关键帧图片 + 本地视觉特征（主色/亮度/饱和度/细节/运动）交给 DeepSeek；未添加素材或素材都不可用时跳过 | `media.py` + `llm.analyze_materials` |
+| **B-Roll 规划** | 按语义段与素材标签让模型规划镜头；模型给多/给少/失败时本地补齐，保证不重叠、避开片头片尾 0.8 秒；无素材时不插入 B-Roll | `llm.plan_shots` + `shots.py` |
 | **字幕系统** | 按标点与字数断句，优先逐词时间线对齐；智能关键词/大字强调/极简白字三套样式；关键词高亮 `#6E8BFF` | `subtitles.py` + `capcut.add_captions` |
 | **封面海报** | 提示词 1 + 口播全文 → DeepSeek 生成提示词 2 → 口播首帧上传成公网 URL → `gemini-3.1-flash-lite-image` 图生图；每次成片都重新生成，带随机种子 | `cover.py` |
 | **BGM / 音效** | 素材服务随机 BGM（音量 0.12，短于成片按整首循环）；13 种内置音效，DeepSeek 稀疏选点（约 5 处/分钟，最多 8 处，音量 0.1） | `assets.py` + `sfx_catalog.py` + `llm.select_sfx` |
 | **轨道合成** | V1 口播、V2 视频 B-Roll、V3 图片 B-Roll、V4 封面（0–10ms）、T1 标题、T2 字幕、A1 BGM、A2 音效 | `capcut.py` + `pipeline.py` |
 | **云渲染 / 草稿** | `gen_video` 轮询，成片下载到本地；可选下载剪映草稿并改写为本地占位符路径 | `capcut.py` + `draft_download.py` |
-| **诊断与自检** | 检查 ffmpeg/密钥；12 项纯逻辑自检，不联网 | `doctor` / `selftest` |
+| **诊断与自检** | 检查 ffmpeg/密钥；13 项纯逻辑自检，不联网 | `doctor` / `selftest` |
 
 **1:1 范围**：成片与草稿的生成规则逐参数对齐 LiveMix Studio 的智能口播，包括
 模型名、服务地址、ffmpeg 参数、剪气口区间算法、降噪 DSP、字幕断句与词级对齐、
@@ -159,6 +164,9 @@ export LIVEMIX_API_KEY="你的密钥"
 ### 1. 准备素材
 
 ```bash
+# 只给口播视频：纯口播成片，不插入 B-Roll
+python3 scripts/koubo.py run --video ./口播.mp4
+
 # 口播视频 + 逐个素材
 python3 scripts/koubo.py run \
   --video ./口播.mp4 \
@@ -168,7 +176,8 @@ python3 scripts/koubo.py run \
 python3 scripts/koubo.py run --video ./口播.mp4 --materials ./素材目录
 ```
 
-> 没有提供口播视频或至少 1 个素材时，脚本只打印准备提示，**不会开始剪辑**。
+> 相关素材是可选项。没有提供口播视频时，脚本只打印准备提示，**不会开始剪辑**；
+> 提供了口播视频但没有素材时照常生成成片，只是不插入 B-Roll。
 
 ### 2. 等待成片
 
@@ -200,11 +209,11 @@ python3 scripts/koubo.py download-draft \
 
 | 命令 | 作用 | 关键参数 |
 | --- | --- | --- |
-| `run` | 一键智能口播包装 | `--video`、`--materials`；可选 8 组开关、`--both`、`--json-out` |
+| `run` | 一键智能口播包装 | `--video`；`--materials`（可选）；可选 8 组开关、`--both`、`--json-out` |
 | `doctor` | 检查环境与密钥 | `--ping` |
 | `download-draft` | 下载并安装剪映草稿 | `--draft-url` / `--draft-id`、`--title` |
 | `init` | 写入默认配置 | `--force` |
-| `selftest` | 12 项纯逻辑自检 | — |
+| `selftest` | 13 项纯逻辑自检 | — |
 
 所有命令把**进度写 stderr、结果 JSON 写 stdout**；退出码 `0` 表示成功，
 `1` 表示失败，`2` 表示缺少输入，`130` 表示用户中断。完整参数见
@@ -239,7 +248,7 @@ python3 scripts/koubo.py download-draft \
 | 语义 / 素材 / 镜头 / 音效 | `deepseek-flash` |
 | 字幕 | 竖屏智能关键词按 13 字断句（1–2 字短尾并入前一条，最多 17 字）；字号 11、白字、黑描边 0.35/18、位置 `-0.40×高`；关键词 `#6E8BFF`、字号 +2 |
 | 片头标题 | 字号 14、上方 `+0.30×高`、黑色半透明底 0.35、渐显 200ms |
-| B-Roll | 目标 12 处；每处 1.5–4 秒；避开片头/片尾 0.8 秒；每 2.5 秒最多 1 处；图片渐显/渐隐 240ms + 1.05 缓推，视频透明度 240ms |
+| B-Roll | 有素材时目标 12 处；每处 1.5–4 秒；避开片头/片尾 0.8 秒；每 2.5 秒最多 1 处；图片渐显/渐隐 240ms + 1.05 缓推，视频透明度 240ms；没有素材时不插入 |
 | 封面 | `gemini-3.1-flash-lite-image`，首帧图生图，随机种子、关闭水印；占成片 `0–10000` 微秒（10ms） |
 | BGM | 随机 1 首，音量 0.12，短于成片按整首循环 |
 | 音效 | 13 种内置，稀疏选点，最多 8 处，音量 0.1 |
@@ -250,8 +259,9 @@ python3 scripts/koubo.py download-draft \
 
 ## 硬规则（必须遵守）
 
-1. **先素材后剪辑**：没有口播视频或至少 1 个相关素材时，不得调用 `run`；
-   脚本也会拒绝并向用户显示准备提示。
+1. **口播视频必填，相关素材可选**：没有口播视频时不得调用 `run`；
+   脚本也会拒绝并向用户显示准备提示。只有口播视频时照常成片，
+   不插入 B-Roll。
 2. **内容参数只用默认值**：不要自行修改字幕样式、B-roll 数量、音量、
    模型、服务地址或提示词来「优化」成片；需要调整时使用 `run` 暴露的
    可选开关，并明确告知用户改变了默认值。
@@ -328,7 +338,7 @@ skills/智能口播/
     ├── shots.py                 # B-Roll 规划与本地补齐
     ├── trim.py                  # 剪气口保留区间
     ├── denoise.py               # STFT 频域降噪
-    ├── selftest.py              # 12 项纯逻辑自检
+    ├── selftest.py              # 13 项纯逻辑自检
     ├── http_client.py           # urllib HTTP 客户端
     ├── probe.py / locator.py    # ffprobe / ffmpeg 定位
     ├── util.py                  # 时间、文件名、指纹、JSON
@@ -345,8 +355,8 @@ skills/智能口播/
   `~/.livemix/config.json`。
 - **`豆包极速版未开通`**：脚本会自动回退标准版 / qwen；如果都失败，
   检查密钥额度与音频是否清晰。
-- **没有 B-Roll**：素材太少、口播太短或素材全部不可读时会自动减少；
-  日志里会说明原因。
+- **没有 B-Roll**：没有添加相关素材（纯口播成片），或素材太少、口播太短、
+  素材全部不可读；日志里会说明原因。
 - **封面没生成**：首帧上传或图生图失败只跳过封面，不阻断成片；
   日志里有具体原因。
 - **云渲染失败 / 超时**：检查草稿是否仍有效、密钥额度；草稿本身仍可在

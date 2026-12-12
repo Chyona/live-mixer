@@ -341,8 +341,6 @@ class OralPipeline:
             raise PipelineError("请先配置 API 密钥（LIVEMIX_API_KEY 或 ~/.livemix/config.json）。")
         if not os.path.isfile(self.options.source_path):
             raise PipelineError(f"口播视频不存在：{self.options.source_path}")
-        if not self.options.materials:
-            raise PipelineError("至少提供 1 个相关素材（图片或视频）。")
 
         self._log(
             STAGE_ANALYZE,
@@ -830,11 +828,14 @@ class OralPipeline:
         return util.sha1_hex("\n".join(parts))
 
     def _analyze_materials_local(self) -> List[Dict[str, Any]]:
+        profiles: List[Dict[str, Any]] = []
+        if not self.options.materials:
+            # 相关素材是可选项：只有口播视频时跳过素材理解，直接进入镜头/字幕规划。
+            return profiles
         try:
             os.makedirs(self.analysis_frame_dir, exist_ok=True)
         except OSError as error:
             raise PipelineError(f"无法创建素材关键帧目录：{error}")
-        profiles: List[Dict[str, Any]] = []
         for material in self.options.materials:
             file_path = str(material.get("filePath", "")).strip()
             if not file_path or not os.path.isfile(file_path):
@@ -916,7 +917,11 @@ class OralPipeline:
                 "info",
             )
         if not profiles:
-            raise PipelineError("没有可用的相关素材，请检查素材文件是否存在。")
+            self._log(
+                STAGE_MATCH,
+                "没有可用的相关素材，继续只用口播画面成片",
+                "muted",
+            )
         return profiles
 
     def _ensure_analysis(self, media_source_path: str,
@@ -1073,22 +1078,30 @@ class OralPipeline:
 
             self._log(STAGE_MATCH, "正在分析相关素材…", "info")
             profiles = self._analyze_materials_local()
-            self._log(STAGE_MATCH, "正在用大模型理解素材画面…", "info")
-            try:
-                analyzed = llm.analyze_materials(
-                    self.options.api_url,
-                    self.options.api_key,
-                    profiles,
-                    on_status=lambda text: self._log(STAGE_MATCH, text, "info"),
-                    **self._ffmpeg_kwargs(),
-                )
-            except Exception as error:
+            if profiles:
+                self._log(STAGE_MATCH, "正在用大模型理解素材画面…", "info")
+                try:
+                    analyzed = llm.analyze_materials(
+                        self.options.api_url,
+                        self.options.api_key,
+                        profiles,
+                        on_status=lambda text: self._log(STAGE_MATCH, text, "info"),
+                        **self._ffmpeg_kwargs(),
+                    )
+                except Exception as error:
+                    self._log(
+                        STAGE_MATCH,
+                        f"素材画面理解失败，已使用本地特征继续：{error}",
+                        "muted",
+                    )
+                    analyzed = profiles
+            else:
+                analyzed = []
                 self._log(
                     STAGE_MATCH,
-                    f"素材画面理解失败，已使用本地特征继续：{error}",
-                    "muted",
+                    "未添加相关素材，跳过素材画面理解，按纯口播成片",
+                    "info",
                 )
-                analyzed = profiles
             edit_plan["materials"] = analyzed
             self._log(
                 STAGE_MATCH,
@@ -1114,22 +1127,29 @@ class OralPipeline:
             STAGE_MATCH, f"规划 B-Roll 镜头（目标 {target_count} 处）…", "info"
         )
         llm_shots: List[Dict[str, Any]] = []
-        try:
-            llm_shots = llm.plan_shots(
-                self.options.api_url,
-                self.options.api_key,
-                edit_plan["speech"],
-                edit_plan["semantics"],
-                edit_plan["materials"],
-                target_count,
-                on_status=lambda text: self._log(STAGE_MATCH, text, "info"),
-            )
-        except Exception as error:
+        if not edit_plan["materials"]:
             self._log(
                 STAGE_MATCH,
-                f"大模型镜头规划失败，改用本地语义匹配：{error}",
-                "muted",
+                "没有相关素材，本次成片不插入 B-Roll",
+                "info",
             )
+        else:
+            try:
+                llm_shots = llm.plan_shots(
+                    self.options.api_url,
+                    self.options.api_key,
+                    edit_plan["speech"],
+                    edit_plan["semantics"],
+                    edit_plan["materials"],
+                    target_count,
+                    on_status=lambda text: self._log(STAGE_MATCH, text, "info"),
+                )
+            except Exception as error:
+                self._log(
+                    STAGE_MATCH,
+                    f"大模型镜头规划失败，改用本地语义匹配：{error}",
+                    "muted",
+                )
         edit_plan["shots"] = shots_module.build_shot_plan(
             edit_plan["speech"],
             edit_plan["semantics"],

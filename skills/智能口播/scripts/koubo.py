@@ -2,8 +2,9 @@
 """智能口播 CLI 入口。
 
 用法：
-    python3 scripts/koubo.py                       # 查看素材准备提示
+    python3 scripts/koubo.py                       # 查看准备提示
     python3 scripts/koubo.py doctor --ping         # 检查环境与密钥
+    python3 scripts/koubo.py run --video 口播.mp4  # 纯口播成片
     python3 scripts/koubo.py run --video 口播.mp4 --materials 素材1.jpg 素材2.mp4
     python3 scripts/koubo.py download-draft --draft-url '...'
 
