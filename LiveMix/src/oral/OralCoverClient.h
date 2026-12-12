@@ -3,7 +3,8 @@
 // 文件作用：智能口播封面海报生成。
 // 分两步：
 // 1. 内置提示词 1 + 口播文案 → DeepSeek 生成提示词 2；
-// 2. 提示词 2 + 口播首帧 → gemini-3.1-flash-lite-image 图生图，得到封面海报。
+// 2. 提示词 2 + 口播首帧 → gemini-3.1-flash-lite-image 图生图（1K 档 +
+//    画布宽高比），得到封面海报。
 // 两个请求都与 LLM / ASR 共用设置页的网关地址。
 // 首帧必须先上传成公网 URL：网关当前会把 data URI 中的 base64 当成 URL
 // 透传给上游，返回「invalid url specified」。
@@ -31,7 +32,8 @@ public:
 
     // 第二步：提示词 2 + 首帧图 → 封面。
     // referenceImageUrl：已上传的口播首帧公网地址；prompt：提示词 2；
-    // width × height：输出画布尺寸。成功时图片写入 outputPath。
+    // width × height：最终画布尺寸，用于计算 aspect_ratio（模型固定出 1K）。
+    // 成功时图片写入 outputPath。
     bool generate(const QString &baseUrl, const QString &apiKey,
                   const QString &referenceImageUrl, const QString &prompt,
                   int width, int height, const QString &outputPath,
