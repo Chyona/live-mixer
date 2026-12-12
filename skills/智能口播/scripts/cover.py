@@ -8,6 +8,7 @@ gemini-3.1-flash-lite-image 以口播首帧图生图。
 from __future__ import annotations
 
 import base64
+import math
 import os
 import random
 import time
@@ -240,11 +241,16 @@ def generate(base_url: str, api_key: str, reference_image_url: str,
         raise RuntimeError("封面输出尺寸无效。")
     url = _gateway_url(base_url, "images/generations")
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    # gemini-3.1-flash-lite-image 只支持 1K 输出档；按像素传 1080x1920 会被
+    # 网关折算成 2K，上游返回「Image size 2K is not supported for this model」。
+    # 显式请求 1K，用 aspect_ratio 控制画幅，后续再统一裁到画布尺寸。
+    ratio_divisor = math.gcd(width, height)
     payload = {
         "model": IMAGE_MODEL,
         "prompt": prompt,
         "image": reference_image_url.strip(),
-        "size": f"{width}x{height}",
+        "size": "1K",
+        "aspect_ratio": f"{width // ratio_divisor}:{height // ratio_divisor}",
         "seed": random.SystemRandom().randrange(1, 2147483647),
         "watermark": False,
     }

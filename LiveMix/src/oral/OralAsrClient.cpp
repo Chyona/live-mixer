@@ -1,7 +1,9 @@
-// 文件作用：智能口播 ASR 客户端实现。
-// 首选 POST /v1/audio/transcriptions，模型 volc.bigasr.auc_turbo，本地文件走
-// multipart 的 file 字段；未开通时可回退到 seedasr（file_url）或 qwen（file）。
-// 响应中的 segments / words 时间单位为秒，统一转换为毫秒。
+// 文件作用：智能口播 / 一键混剪共用的 ASR 客户端实现。
+// 统一 POST /v1/audio/transcriptions：transcribeUrl 走 file_url（seedasr，
+// 智能口播使用，与直播切片一致）；transcribe 走 multipart 的 file 字段
+// （turbo，本地文件，一键混剪使用）；transcribeWithModel 可指定模型
+// （qwen3-asr-flash 兜底）。响应中的 segments / words 时间单位为秒，
+// 统一转换为毫秒。
 
 #include "OralAsrClient.h"
 

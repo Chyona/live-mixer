@@ -1087,42 +1087,26 @@ bool PipelineService::transcribeSpeech(const QString &audioPath, AsrClient *asr,
     if (!asr || !capcut || !speech) {
         return false;
     }
+    // 与直播切片保持同一方案：整段 MP3 先上传取得公网地址，再用豆包标准版
+    // volc.seedasr.auc 识别（标准版只接受公网 URL，支持长音频）。
     addLog(StudioData::OralStage::Analyze,
-           QStringLiteral("正在调用 ASR（%1）…").arg(AsrClient::modelName()),
+           QStringLiteral("正在调用 ASR（%1）…")
+               .arg(AsrClient::fallbackUrlModelName()),
            StudioData::Tone::Info);
-    QString primaryError;
-    if (asr->transcribe(audioPath, m_request.gatewayBaseUrl, m_request.apiKey,
-                        speech, &primaryError)) {
-        return true;
-    }
-    // 首选模型是产品指定的豆包极速版；如果当前 API Key 未开通该资源，
-    // 自动回退到标准版（公网 URL）或 qwen3-asr-flash（本地文件）。
-    if (!asrErrorNeedsFallback(primaryError)) {
-        if (error) {
-            *error = primaryError;
-        }
-        return false;
-    }
-    addLog(StudioData::OralStage::Analyze,
-           QStringLiteral("豆包极速版未开通，正在回退标准版 ASR…"),
-           StudioData::Tone::Muted);
     QString audioUrl;
-    QString fallbackError;
-    if (capcut->uploadFile(audioPath, m_request.apiKey, &audioUrl,
-                           &fallbackError)
+    QString asrError;
+    if (capcut->uploadFile(audioPath, m_request.apiKey, &audioUrl, &asrError)
         && asr->transcribeUrl(audioUrl, AsrClient::fallbackUrlModelName(),
                               m_request.gatewayBaseUrl, m_request.apiKey,
-                              speech, &fallbackError)) {
-        addLog(StudioData::OralStage::Analyze,
-               QStringLiteral("已回退到 %1 完成识别")
-                   .arg(AsrClient::fallbackUrlModelName()),
-               StudioData::Tone::Info);
+                              speech, &asrError)) {
         return true;
     }
+    // 标准版失败时用本地文件模型兜底，避免一次网络或上游抖动中断成片。
     addLog(StudioData::OralStage::Analyze,
            QStringLiteral("标准版识别失败，继续回退本地文件模型：%1")
-               .arg(fallbackError),
+               .arg(asrError),
            StudioData::Tone::Muted);
+    QString fallbackError;
     if (asr->transcribeWithModel(
             audioPath, AsrClient::fallbackFileModelName(),
             m_request.gatewayBaseUrl, m_request.apiKey, speech,
@@ -1134,7 +1118,7 @@ bool PipelineService::transcribeSpeech(const QString &audioPath, AsrClient *asr,
         return true;
     }
     if (error) {
-        *error = primaryError
+        *error = asrError
             + QStringLiteral("；回退也失败：%1").arg(fallbackError);
     }
     return false;

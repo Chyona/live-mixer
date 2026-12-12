@@ -18,6 +18,8 @@
 #include <QThread>
 #include <QUrl>
 
+#include <numeric>
+
 namespace {
 
 // 产品指定的封面生成模型。
@@ -373,8 +375,15 @@ bool CoverClient::generate(const QString &baseUrl, const QString &apiKey,
     payload.insert(QStringLiteral("prompt"), prompt);
     // 只传 URL：网关会把 data URI 的 base64 当 URL 解析，上游直接 400。
     payload.insert(QStringLiteral("image"), referenceImageUrl.trimmed());
-    payload.insert(QStringLiteral("size"),
-                   QStringLiteral("%1x%2").arg(width).arg(height));
+    // gemini-3.1-flash-lite-image 只支持 1K 输出档；按像素传 1080x1920 会被
+    // 网关折算成 2K，上游返回「Image size 2K is not supported for this model」。
+    // 这里显式请求 1K，并用 aspect_ratio 控制画幅，落轨前再统一裁到画布尺寸。
+    const int ratioDivisor = std::gcd(width, height);
+    payload.insert(QStringLiteral("size"), QStringLiteral("1K"));
+    payload.insert(QStringLiteral("aspect_ratio"),
+                   QStringLiteral("%1:%2")
+                       .arg(width / ratioDivisor)
+                       .arg(height / ratioDivisor));
     // 显式传随机种子，不依赖网关默认值；即使提示词与参考图完全相同，
     // 重新成片也会得到另一张封面。火山方舟种子范围为 [-1, 2147483647]。
     payload.insert(QStringLiteral("seed"),
