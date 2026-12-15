@@ -76,12 +76,14 @@ public:
     // translations 与 request.texts 等长，缺失或无效的条目为空；至少一条成功即返回 true。
     bool translateCaptions(const LlmTranslationRequest &request,
                            QStringList *translations, QString *error,
-                           const StreamCallback &onStatus = {});
+                           const StreamCallback &onStatus = {},
+                           const std::function<bool()> &shouldAbort = {});
 
     // 自动音效：稀疏挑选需要加音效的字幕及类别。
     // categories 与 request.segments 等长，-1 表示该字幕不加音效。
     bool selectSfx(const LlmSfxRequest &request, QVector<int> *categories,
-                   QString *error, const StreamCallback &onStatus = {});
+                   QString *error, const StreamCallback &onStatus = {},
+                   const std::function<bool()> &shouldAbort = {});
 
 private:
     HttpClient *m_http = nullptr;

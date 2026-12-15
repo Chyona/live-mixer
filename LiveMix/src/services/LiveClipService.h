@@ -17,6 +17,8 @@
 #include <QString>
 #include <QVector>
 
+#include <atomic>
+
 // 成片数量规则：每条成片至少使用 5 分钟素材，避免切得过碎导致内容重复；
 // 最多使用 30 分钟素材，避免条数过少浪费素材。
 // 允许条数 = [ceil(素材总时长 / 30 分钟), floor(素材总时长 / 5 分钟)]。
@@ -123,7 +125,8 @@ private:
                                HttpClient *http, const QString &inputPath,
                                const SelectedProject &project, int index,
                                double speed, ClipDraft *draftRecord,
-                               QString *error);
+                               QString *error,
+                               const std::atomic<bool> *abortFlag = nullptr);
 
     // 裁剪统一使用本地 MP4：HLS 录像优先复用已有 MP4，必要时无损转封装。
     QString resolveDraftInputPath(const MediaSource &source, QString *error);

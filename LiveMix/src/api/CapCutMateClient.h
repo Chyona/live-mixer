@@ -134,40 +134,45 @@ public:
     bool uploadFile(const QString &filePath, const QString &apiKey, QString *url,
                     QString *error, const std::function<bool()> &shouldAbort = {});
 
-    bool createDraft(int width, int height, CapCutDraftInfo *draft, QString *error);
+    bool createDraft(int width, int height, CapCutDraftInfo *draft, QString *error,
+                     const std::function<bool()> &shouldAbort = {});
 
     // 批量添加视频，多个切片按 start/end 顺序铺在同一条主视频轨上；
     // 每段设置 sceneStart/End 时同时提交 scene_timelines 应用变速。
     // scaleX/scaleY 为请求级等比缩放（同一请求内所有视频共用），
     // 平台去重时逐段随机放大。
     bool addVideos(const QString &draftUrl, const QVector<CapCutVideoInfo> &videos,
-                   double scaleX, double scaleY, QString *error);
+                   double scaleX, double scaleY, QString *error,
+                   const std::function<bool()> &shouldAbort = {});
 
     // 添加图片轨（add_images）。alpha / scale / transform 都是请求级参数，
     // 同一请求内的图片共用，因此每张不同位置需要逐张调用。
     bool addImages(const QString &draftUrl, const QVector<CapCutImageInfo> &images,
                    double scaleX, double scaleY, int transformX, int transformY,
-                   double alpha, QString *error);
+                   double alpha, QString *error,
+                   const std::function<bool()> &shouldAbort = {});
 
     // 添加一张贴纸（add_sticker）；时间区间为成片播放轴上的微秒。
     bool addSticker(const QString &draftUrl, const QString &stickerId,
                     qint64 startUs, qint64 endUs, double scale, int transformX,
-                    int transformY, QString *error);
+                    int transformY, QString *error,
+                    const std::function<bool()> &shouldAbort = {});
 
     bool addCaptions(const QString &draftUrl, const QVector<CapCutCaption> &captions,
-                     const CapCutCaptionStyle &style, QString *error);
+                     const CapCutCaptionStyle &style, QString *error,
+                     const std::function<bool()> &shouldAbort = {});
 
     // 添加视频特效轨（add_effects）；每条特效覆盖自己的时间窗。
     bool addEffects(const QString &draftUrl, const QVector<CapCutEffectInfo> &effects,
-                    QString *error);
+                    QString *error, const std::function<bool()> &shouldAbort = {});
 
     // 添加滤镜轨（add_filters）；一条滤镜可覆盖整条成片时间轴。
     bool addFilters(const QString &draftUrl, const QVector<CapCutFilterInfo> &filters,
-                    QString *error);
+                    QString *error, const std::function<bool()> &shouldAbort = {});
 
     // 添加音频轨（add_audios）；多段按 start/end 顺序铺在同一条音频轨上。
     bool addAudios(const QString &draftUrl, const QVector<CapCutAudioInfo> &audios,
-                   QString *error);
+                   QString *error, const std::function<bool()> &shouldAbort = {});
 
     // 云端合成成片：提交 gen_video 后通过 gen_video_status 轮询。
     bool genVideo(const QString &draftUrl, const QString &apiKey, QString *error);
