@@ -9,6 +9,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QRandomGenerator>
 #include <QStringList>
 #include <QThread>
 #include <QTimer>
@@ -610,6 +611,45 @@ QString requestErrorMessage(const HttpResponse &response)
     return QStringLiteral("HTTP %1").arg(response.httpStatus);
 }
 
+// 退避重试：指数增长 + 抖动，服务端给出 Retry-After 时优先遵守。
+constexpr int kLlmMaxAttempts = 5;
+constexpr int kLlmRateLimitBaseDelayMs = 1500;
+constexpr int kLlmRateLimitMaxDelayMs = 20000;
+
+int llmRetryDelayMs(int attempt, const HttpResponse &response)
+{
+    const int retryAfter = response.retryAfterMs(60000);
+    if (retryAfter > 0) {
+        return qMax(500, retryAfter);
+    }
+    const qint64 exponential =
+        qint64(kLlmRateLimitBaseDelayMs) << qMin(attempt, 10);
+    const int capped =
+        int(qMin<qint64>(kLlmRateLimitMaxDelayMs, exponential));
+    const int spread = qMax(1, capped / 4);
+    return qMax(200, capped - spread
+                         + QRandomGenerator::global()->bounded(spread * 2 + 1));
+}
+
+bool sleepWithAbort(int milliseconds, const std::function<bool()> &shouldAbort)
+{
+    int remaining = milliseconds;
+    while (remaining > 0) {
+        if (shouldAbort && shouldAbort()) {
+            return false;
+        }
+        const int slice = qMin(remaining, 100);
+        QThread::msleep(static_cast<unsigned long>(slice));
+        remaining -= slice;
+    }
+    return !(shouldAbort && shouldAbort());
+}
+
+bool isCancelled(const std::function<bool()> &shouldAbort)
+{
+    return shouldAbort && shouldAbort();
+}
+
 } // namespace
 
 LlmClient::LlmClient(HttpClient *http)
@@ -620,7 +660,8 @@ LlmClient::LlmClient(HttpClient *http)
 bool LlmClient::selectProject(const LlmSelectionRequest &request,
                               LlmSelectionResult *result, QString *error,
                               const StreamCallback &onThought,
-                              const StreamCallback &onStatus)
+                              const StreamCallback &onStatus,
+                              const std::function<bool()> &shouldAbort)
 {
     if (!m_http || !result) {
         if (error) {
@@ -687,10 +728,17 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
         }
     };
 
-    constexpr int kMaxAttempts = 3;
+    constexpr int kMaxAttempts = kLlmMaxAttempts;
     QString lastError;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (isCancelled(shouldAbort)) {
+            lastError = QStringLiteral("已取消");
+            if (error) {
+                *error = lastError;
+            }
+            return false;
+        }
         StreamState state;
         QString thoughtBuffer;
         QElapsedTimer thoughtClock;
@@ -806,7 +854,7 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                 idleTimer.start();
                 processChunk(chunk);
                 return doneSeen;
-            });
+            }, shouldAbort);
         idleTimer.stop();
         if (!pending.isEmpty()) {
             processLine(pending);
@@ -867,16 +915,23 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
 
         lastError = QStringLiteral("LLM 请求失败：%1")
                         .arg(requestErrorMessage(response));
+        if (isCancelled(shouldAbort)) {
+            lastError = QStringLiteral("已取消");
+            if (error) {
+                *error = lastError;
+            }
+            return false;
+        }
         const bool overloaded =
             response.httpStatus == 429
             || (response.httpStatus >= 500 && response.httpStatus < 600);
         const bool network = !response.networkOk;
         if (overloaded || network) {
-            // 超时/断网只再试一次；429/5xx 最多三次，避免无限延长等待。
-            const int allowedAttempts = (network && !overloaded) ? 2 : kMaxAttempts;
+            // 超时/断网只再试一次；429/5xx 最多 kMaxAttempts 次，指数退避 + 抖动。
+            const int allowedAttempts =
+                (network && !overloaded) ? 2 : kMaxAttempts;
             if (attempt + 1 < allowedAttempts) {
-                const int waitSeconds =
-                    overloaded ? (attempt == 0 ? 2 : 5) : 2;
+                const int waitMs = llmRetryDelayMs(attempt, response);
                 if (onStatus) {
                     const QString reason =
                         response.httpStatus == 429
@@ -885,9 +940,15 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                                           : QStringLiteral("请求未完成"));
                     onStatus(QStringLiteral("%1，%2 秒后重试…")
                                  .arg(reason)
-                                 .arg(waitSeconds));
+                                 .arg(qMax(1, (waitMs + 999) / 1000)));
                 }
-                QThread::msleep(static_cast<unsigned long>(waitSeconds) * 1000);
+                if (!sleepWithAbort(waitMs, shouldAbort)) {
+                    lastError = QStringLiteral("已取消");
+                    if (error) {
+                        *error = lastError;
+                    }
+                    return false;
+                }
                 continue;
             }
         }
@@ -932,10 +993,11 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
         return false;
     }
 
-    constexpr int kMaxAttempts = 3;
+    constexpr int kMaxAttempts = kLlmMaxAttempts;
     constexpr int kTranslationTimeoutMs = 180000;
     QString lastError;
     bool strictJson = false;
+    int formatFailures = 0;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         QJsonArray messages;
@@ -980,6 +1042,9 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
             }
             if (content.trimmed().isEmpty()) {
                 lastError = QStringLiteral("LLM 未返回英文译文。");
+                if (++formatFailures >= 3) {
+                    break;
+                }
                 strictJson = true;
                 continue;
             }
@@ -1001,6 +1066,9 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
 
             lastError = QStringLiteral("无法解析 LLM 返回的译文 JSON：%1")
                             .arg(content.left(256));
+            if (++formatFailures >= 3) {
+                break;
+            }
             strictJson = true;
             continue;
         }
@@ -1012,9 +1080,10 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
             || (response.httpStatus >= 500 && response.httpStatus < 600);
         const bool network = !response.networkOk;
         if (overloaded || network) {
-            const int allowedAttempts = (network && !overloaded) ? 2 : kMaxAttempts;
+            const int allowedAttempts =
+                (network && !overloaded) ? 2 : kMaxAttempts;
             if (attempt + 1 < allowedAttempts) {
-                const int waitSeconds = overloaded ? (attempt == 0 ? 2 : 5) : 2;
+                const int waitMs = llmRetryDelayMs(attempt, response);
                 if (onStatus) {
                     const QString reason =
                         response.httpStatus == 429
@@ -1023,9 +1092,9 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
                                           : QStringLiteral("请求未完成"));
                     onStatus(QStringLiteral("%1，%2 秒后重试…")
                                  .arg(reason)
-                                 .arg(waitSeconds));
+                                 .arg(qMax(1, (waitMs + 999) / 1000)));
                 }
-                QThread::msleep(static_cast<unsigned long>(waitSeconds) * 1000);
+                sleepWithAbort(waitMs, {});
                 continue;
             }
         }
@@ -1073,10 +1142,11 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
         return false;
     }
 
-    constexpr int kMaxAttempts = 2;
+    constexpr int kMaxAttempts = kLlmMaxAttempts;
     constexpr int kSfxTimeoutMs = 180000;
     QString lastError;
     bool strictJson = false;
+    int formatFailures = 0;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         QJsonArray messages;
@@ -1122,6 +1192,9 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
             }
             if (content.trimmed().isEmpty()) {
                 lastError = QStringLiteral("LLM 未返回音效选点。");
+                if (++formatFailures >= 2) {
+                    break;
+                }
                 strictJson = true;
                 continue;
             }
@@ -1141,6 +1214,9 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
 
             lastError = QStringLiteral("无法解析 LLM 返回的音效 JSON：%1")
                             .arg(content.left(256));
+            if (++formatFailures >= 2) {
+                break;
+            }
             strictJson = true;
             continue;
         }
@@ -1151,13 +1227,24 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
             response.httpStatus == 429
             || (response.httpStatus >= 500 && response.httpStatus < 600);
         const bool network = !response.networkOk;
-        if ((overloaded || network) && attempt + 1 < kMaxAttempts) {
-            if (onStatus) {
-                onStatus(overloaded ? QStringLiteral("模型服务繁忙，2 秒后重试…")
-                                    : QStringLiteral("请求未完成，2 秒后重试…"));
+        if (overloaded || network) {
+            const int allowedAttempts =
+                (network && !overloaded) ? 2 : kMaxAttempts;
+            if (attempt + 1 < allowedAttempts) {
+                const int waitMs = llmRetryDelayMs(attempt, response);
+                if (onStatus) {
+                    const QString reason =
+                        response.httpStatus == 429
+                            ? QStringLiteral("模型服务繁忙")
+                            : (overloaded ? QStringLiteral("模型服务暂时不可用")
+                                          : QStringLiteral("请求未完成"));
+                    onStatus(QStringLiteral("%1，%2 秒后重试…")
+                                 .arg(reason)
+                                 .arg(qMax(1, (waitMs + 999) / 1000)));
+                }
+                sleepWithAbort(waitMs, {});
+                continue;
             }
-            QThread::msleep(2000);
-            continue;
         }
         break;
     }

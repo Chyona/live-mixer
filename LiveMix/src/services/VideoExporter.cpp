@@ -7,6 +7,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QRandomGenerator>
 #include <QThread>
 #include <QUrl>
 
@@ -22,6 +23,53 @@ constexpr double kEncodeEnd = 86.0;
 constexpr double kExportFileBytesPerSecond = 0.42 * 1024.0 * 1024.0;
 constexpr int kFps = 30;
 constexpr int kSegments = 3;
+constexpr int kDownloadMaxAttempts = 5;
+constexpr int kDownloadMaxTransientAttempts = 2;
+constexpr int kDownloadBaseDelayMs = 1000;
+constexpr int kDownloadMaxDelayMs = 20000;
+
+bool isRateLimitDownloadError(const QString &message)
+{
+    const QString lower = message.toLower();
+    const QStringList needles = {
+        QStringLiteral("429"), QStringLiteral("rate limit"),
+        QStringLiteral("too many requests"), QStringLiteral("限流"),
+        QStringLiteral("请求过于频繁"), QStringLiteral("访问频繁"),
+        QStringLiteral("繁忙"),
+    };
+    for (const QString &needle : needles) {
+        if (lower.contains(needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isTransientDownloadError(const QString &message)
+{
+    const QString lower = message.toLower();
+    const QStringList needles = {
+        QStringLiteral("http 5"), QStringLiteral("502"),
+        QStringLiteral("503"), QStringLiteral("504"),
+        QStringLiteral("网络"), QStringLiteral("连接"),
+        QStringLiteral("connection"), QStringLiteral("temporarily"),
+    };
+    for (const QString &needle : needles) {
+        if (lower.contains(needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int downloadRetryDelayMs(int attempt)
+{
+    const qint64 exponential = qint64(kDownloadBaseDelayMs) << qMin(attempt, 10);
+    const int capped = int(qMin<qint64>(kDownloadMaxDelayMs, exponential));
+    const int spread = qMax(1, capped / 4);
+    return qMax(200, capped - spread
+                         + QRandomGenerator::global()->bounded(spread * 2 + 1));
+}
 
 } // namespace
 
@@ -260,35 +308,66 @@ void VideoExporter::run()
 
     const QUrl url(videoUrl);
     QString error;
-    const bool ok = http.downloadToFile(
-        url, m_job.outputPath, &error, 60 * 60 * 1000,
-        [this](qint64 received, qint64 total) {
-            m_job.downloadedBytes = qMax<qint64>(0, received);
-            if (total > 0) {
-                m_job.fileSizeBytes = total;
-            }
-            const qint64 now = m_clock.elapsed();
-            if (m_lastSampleMs >= 0 && now - m_lastSampleMs >= 250) {
-                const qint64 deltaBytes = received - m_lastSampleBytes;
-                const qint64 deltaMs = now - m_lastSampleMs;
-                if (deltaMs > 0) {
-                    m_speed = deltaBytes * 1000.0 / deltaMs;
-                    m_job.speedBytesPerSecond = m_speed;
+    bool ok = false;
+    for (int attempt = 0; attempt < kDownloadMaxAttempts; ++attempt) {
+        error.clear();
+        ok = http.downloadToFile(
+            url, m_job.outputPath, &error, 60 * 60 * 1000,
+            [this](qint64 received, qint64 total) {
+                m_job.downloadedBytes = qMax<qint64>(0, received);
+                if (total > 0) {
+                    m_job.fileSizeBytes = total;
                 }
-                m_lastSampleMs = now;
-                m_lastSampleBytes = received;
-            }
-            const qint64 totalBytes =
-                m_job.fileSizeBytes > 0 ? m_job.fileSizeBytes : 0;
-            const double fraction = totalBytes > 0
-                ? qBound(0.0, double(received) / totalBytes, 1.0)
-                : 0.0;
-            m_job.progress = totalBytes > 0
-                ? kEncodeEnd + fraction * (100.0 - kEncodeEnd)
-                : 92.0;
-            report();
-        },
-        [this] { return m_cancelled.load(); });
+                const qint64 now = m_clock.elapsed();
+                if (m_lastSampleMs >= 0 && now - m_lastSampleMs >= 250) {
+                    const qint64 deltaBytes = received - m_lastSampleBytes;
+                    const qint64 deltaMs = now - m_lastSampleMs;
+                    if (deltaMs > 0) {
+                        m_speed = deltaBytes * 1000.0 / deltaMs;
+                        m_job.speedBytesPerSecond = m_speed;
+                    }
+                    m_lastSampleMs = now;
+                    m_lastSampleBytes = received;
+                }
+                const qint64 totalBytes =
+                    m_job.fileSizeBytes > 0 ? m_job.fileSizeBytes : 0;
+                const double fraction = totalBytes > 0
+                    ? qBound(0.0, double(received) / totalBytes, 1.0)
+                    : 0.0;
+                m_job.progress = totalBytes > 0
+                    ? kEncodeEnd + fraction * (100.0 - kEncodeEnd)
+                    : 92.0;
+                report();
+            },
+            [this] { return m_cancelled.load(); });
+        if (ok || m_cancelled.load()) {
+            break;
+        }
+        const bool rateLimited = isRateLimitDownloadError(error);
+        const bool transient = isTransientDownloadError(error);
+        if (!rateLimited && !transient) {
+            break;
+        }
+        const int allowedAttempts =
+            rateLimited ? kDownloadMaxAttempts : kDownloadMaxTransientAttempts;
+        if (attempt + 1 >= allowedAttempts) {
+            break;
+        }
+        const int delayMs = downloadRetryDelayMs(attempt);
+        m_job.progress = kEncodeEnd;
+        qInfo() << "Video export download failed; retry in" << delayMs
+                << "ms:" << error;
+        m_job.downloadedBytes = 0;
+        m_speed = 0.0;
+        m_job.speedBytesPerSecond = 0.0;
+        m_lastSampleMs = m_clock.elapsed();
+        m_lastSampleBytes = 0;
+        report(true);
+        if (!sleepInterruptible(delayMs)) {
+            emit cancelled();
+            return;
+        }
+    }
 
     if (m_cancelled.load()) {
         emit cancelled();

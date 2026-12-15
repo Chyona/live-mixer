@@ -2,7 +2,7 @@
 
 // 文件作用：导出成片任务的注册表与线程编排。
 // 每个草稿最多一个导出任务，任务在独立线程运行，界面通过 jobChanged 获取快照。
-// 批量导出固定 2 路并发，其余排队；关闭导出弹窗不会中断任务。
+// 批量导出固定 3 路并发，其余排队；关闭导出弹窗不会中断任务。
 
 #include "../data/ClipTypes.h"
 #include "VideoExportJob.h"
@@ -38,7 +38,7 @@ public:
     VideoExportJob job(qint64 draftRowId) const;
     QVector<VideoExportJob> jobs() const;
 
-    // 批量导出成片：固定 2 路并发。
+    // 批量导出成片：固定 3 路并发。
     void startBatch(const QVector<ClipDraft> &drafts, const QString &apiKey,
                     const QString &exportDir);
     void cancelBatch();
@@ -67,7 +67,7 @@ private:
         VideoExporter *exporter = nullptr;
     };
 
-    static constexpr int kBatchConcurrency = 2;
+    static constexpr int kBatchConcurrency = 3;
 
     Runtime *findRuntime(qint64 draftRowId) const;
     void launch(Runtime *runtime, const QString &resumeVideoUrl,

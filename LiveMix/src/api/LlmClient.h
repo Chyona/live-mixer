@@ -66,9 +66,11 @@ public:
 
     // 流式调用：onThought 接收模型 reasoning_content 的增量（已限频），
     // onStatus 接收等待、重试等过程提示，供过程页展示“仍在工作”。
+    // shouldAbort 返回 true 时尽快中断请求与退避等待。
     bool selectProject(const LlmSelectionRequest &request, LlmSelectionResult *result,
                        QString *error, const StreamCallback &onThought = {},
-                       const StreamCallback &onStatus = {});
+                       const StreamCallback &onStatus = {},
+                       const std::function<bool()> &shouldAbort = {});
 
     // 逐条把中文字幕翻译成英文，用于中英文双字幕。
     // translations 与 request.texts 等长，缺失或无效的条目为空；至少一条成功即返回 true。

@@ -35,7 +35,7 @@ public:
     QVector<DraftDownloadJob> jobs() const;
 
     // ---------------------------------------------------------------------
-    // 批量导出到剪映：固定 3 路并发，其余按顺序排队。
+    // 批量导出到剪映：固定 6 路并发，其余按顺序排队。
     // 单条失败只影响当前草稿，队列继续；已完成的草稿立即就绪。
     // ---------------------------------------------------------------------
     void startBatch(const QVector<ClipDraft> &drafts, const QString &databasePath,
@@ -65,7 +65,7 @@ private:
         DraftDownloader *downloader = nullptr;
     };
 
-    static constexpr int kBatchConcurrency = 3;
+    static constexpr int kBatchConcurrency = 6;
 
     Runtime *findRuntime(qint64 draftRowId) const;
     void launch(Runtime *runtime);

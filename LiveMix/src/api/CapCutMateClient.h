@@ -132,7 +132,7 @@ public:
 
     // 上传本地文件，返回对象存储的临时 URL。
     bool uploadFile(const QString &filePath, const QString &apiKey, QString *url,
-                    QString *error);
+                    QString *error, const std::function<bool()> &shouldAbort = {});
 
     bool createDraft(int width, int height, CapCutDraftInfo *draft, QString *error);
 

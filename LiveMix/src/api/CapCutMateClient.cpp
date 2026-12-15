@@ -15,14 +15,210 @@
 #include <QJsonObject>
 #include <QSaveFile>
 #include <QSet>
+#include <QThread>
 #include <QUrl>
 #include <QUrlQuery>
+
+#include <QRandomGenerator>
 
 namespace {
 
 // 剪映草稿内素材路径使用的占位符前缀（与剪映客户端约定一致）。
 constexpr char kDraftPathPlaceholder[] =
     "##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##";
+
+// 限流/服务端瞬时错误退避重试：指数增长 + 抖动，优先遵守 Retry-After。
+constexpr int kMaxRateLimitAttempts = 5;
+constexpr int kMaxTransientAttempts = 2;
+constexpr int kRetryBaseDelayMs = 1000;
+constexpr int kRetryMaxDelayMs = 20000;
+
+bool textLooksRateLimited(const QString &message)
+{
+    const QString lower = message.toLower();
+    const QStringList needles = {
+        QStringLiteral("429"), QStringLiteral("rate limit"),
+        QStringLiteral("too many requests"), QStringLiteral("限流"),
+        QStringLiteral("请求过于频繁"), QStringLiteral("访问频繁"),
+        QStringLiteral("频率限制"), QStringLiteral("繁忙"),
+    };
+    for (const QString &needle : needles) {
+        if (lower.contains(needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool responseLooksRateLimited(const HttpResponse &response)
+{
+    if (response.httpStatus == 429 || response.httpStatus == 503) {
+        return true;
+    }
+    if (!response.json.isEmpty()) {
+        const int code = response.json.value(QStringLiteral("code")).toInt(0);
+        if (code == 429 || code == 503) {
+            return true;
+        }
+        if (textLooksRateLimited(
+                response.json.value(QStringLiteral("message")).toString())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool responseLooksTransient(const HttpResponse &response)
+{
+    if (!response.networkOk) {
+        return true;
+    }
+    if (response.httpStatus == 429 || response.httpStatus == 502
+        || response.httpStatus == 503 || response.httpStatus == 504) {
+        return true;
+    }
+    return false;
+}
+
+int retryDelayMs(int attempt, const HttpResponse &response)
+{
+    const int retryAfter = response.retryAfterMs(60000);
+    if (retryAfter > 0) {
+        return qMax(500, retryAfter);
+    }
+    const qint64 exponential = qint64(kRetryBaseDelayMs) << qMin(attempt, 10);
+    const int capped = int(qMin<qint64>(kRetryMaxDelayMs, exponential));
+    const int spread = qMax(1, capped / 4);
+    return qMax(200, capped - spread
+                         + QRandomGenerator::global()->bounded(spread * 2 + 1));
+}
+
+bool textLooksTransient(const QString &message)
+{
+    const QString lower = message.toLower();
+    const QStringList needles = {
+        QStringLiteral("超时"), QStringLiteral("timeout"),
+        QStringLiteral("timed out"), QStringLiteral("网络"),
+        QStringLiteral("连接"), QStringLiteral("connection"),
+        QStringLiteral("temporarily"), QStringLiteral("http 5"),
+        QStringLiteral("服务器返回 http 5"), QStringLiteral("502"),
+        QStringLiteral("503"), QStringLiteral("504"),
+        QStringLiteral("服务器暂时不可用"),
+    };
+    for (const QString &needle : needles) {
+        if (lower.contains(needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sleepWithAbort(int milliseconds, const std::function<bool()> &shouldAbort)
+{
+    int remaining = milliseconds;
+    while (remaining > 0) {
+        if (shouldAbort && shouldAbort()) {
+            return false;
+        }
+        const int slice = qMin(remaining, 100);
+        QThread::msleep(static_cast<unsigned long>(slice));
+        remaining -= slice;
+    }
+    return !(shouldAbort && shouldAbort());
+}
+
+bool downloadToFileWithRetry(
+    HttpClient *http, const QUrl &url, const QString &localFile, int timeoutMs,
+    const std::function<void(qint64, qint64)> &progress,
+    const std::function<bool()> &shouldAbort, QString *error)
+{
+    QString lastError;
+    for (int attempt = 0; attempt < kMaxRateLimitAttempts; ++attempt) {
+        if (shouldAbort && shouldAbort()) {
+            if (error) {
+                *error = QStringLiteral("已取消下载");
+            }
+            return false;
+        }
+        QString attemptError;
+        if (http->downloadToFile(url, localFile, &attemptError, timeoutMs, progress,
+                                 shouldAbort)) {
+            return true;
+        }
+        lastError = attemptError;
+        if (shouldAbort && shouldAbort()) {
+            if (error) {
+                *error = lastError;
+            }
+            return false;
+        }
+        const bool rateLimited = textLooksRateLimited(attemptError);
+        const bool transient = textLooksTransient(attemptError);
+        if (!rateLimited && !transient) {
+            break;
+        }
+        const int allowedAttempts =
+            rateLimited ? kMaxRateLimitAttempts : kMaxTransientAttempts;
+        if (attempt + 1 >= allowedAttempts) {
+            break;
+        }
+        const qint64 exponential = qint64(kRetryBaseDelayMs) << qMin(attempt, 10);
+        const int capped = int(qMin<qint64>(kRetryMaxDelayMs, exponential));
+        const int spread = qMax(1, capped / 4);
+        const int delayMs =
+            qMax(200, capped - spread
+                           + QRandomGenerator::global()->bounded(spread * 2 + 1));
+        qInfo() << "draft file download failed; retry in" << delayMs
+                << "ms:" << lastError;
+        if (progress) {
+            progress(0, -1);
+        }
+        if (!sleepWithAbort(delayMs, shouldAbort)) {
+            if (error) {
+                *error = QStringLiteral("已取消下载");
+            }
+            return false;
+        }
+    }
+    if (error) {
+        *error = lastError;
+    }
+    return false;
+}
+
+template <typename SendFn>
+HttpResponse requestWithRetry(SendFn &&send, bool retryTransient,
+                              const std::function<bool()> &shouldAbort = {})
+{
+    HttpResponse response;
+    for (int attempt = 0; attempt < kMaxRateLimitAttempts; ++attempt) {
+        if (shouldAbort && shouldAbort()) {
+            response = HttpResponse();
+            response.error = QStringLiteral("请求已取消");
+            return response;
+        }
+        response = send();
+        const bool rateLimited = responseLooksRateLimited(response);
+        const bool transient = retryTransient && responseLooksTransient(response);
+        if (!rateLimited && !transient) {
+            return response;
+        }
+        const int allowedAttempts =
+            rateLimited ? kMaxRateLimitAttempts : kMaxTransientAttempts;
+        if (attempt + 1 >= allowedAttempts) {
+            break;
+        }
+        const int delayMs = retryDelayMs(attempt, response);
+        qInfo() << "capcut-mate request rate-limited/transient; retry in" << delayMs
+                << "ms; status:" << response.httpStatus << "attempt:" << attempt + 1;
+        if (!sleepWithAbort(delayMs, shouldAbort)) {
+            response = HttpResponse();
+            response.error = QStringLiteral("请求已取消");
+            return response;
+        }
+    }
+    return response;
+}
 
 bool checkEnvelope(const HttpResponse &response, QJsonObject *json, QString *error)
 {
@@ -307,7 +503,8 @@ bool CapCutMateClient::writeDraftReadmeFile(const QString &draftDir)
 }
 
 bool CapCutMateClient::uploadFile(const QString &filePath, const QString &apiKey,
-                                  QString *url, QString *error)
+                                  QString *url, QString *error,
+                                  const std::function<bool()> &shouldAbort)
 {
     if (!m_http) {
         if (error) {
@@ -322,10 +519,14 @@ bool CapCutMateClient::uploadFile(const QString &filePath, const QString &apiKey
         return false;
     }
 
-    const HttpResponse response = m_http->postMultipart(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("upload_file")),
-        {{QStringLiteral("apiKey"), apiKey}}, filePath, fileMimeType(filePath),
-        QByteArray(), 15 * 60 * 1000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postMultipart(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("upload_file")),
+                {{QStringLiteral("apiKey"), apiKey}}, filePath, fileMimeType(filePath),
+                QByteArray(), 15 * 60 * 1000, shouldAbort);
+        },
+        true, shouldAbort);
 
     QJsonObject json;
     if (!checkEnvelope(response, &json, error)) {
@@ -364,9 +565,13 @@ bool CapCutMateClient::genVideo(const QString &draftUrl, const QString &apiKey,
     payload.insert(QStringLiteral("apiKey"), apiKey.trimmed());
     payload.insert(QStringLiteral("draft_url"), draftUrl);
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("gen_video")), payload,
-        QByteArray(), 60000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("gen_video")), payload,
+                QByteArray(), 60000);
+        },
+        false);
     QJsonObject json;
     return checkEnvelope(response, &json, error);
 }
@@ -384,9 +589,13 @@ bool CapCutMateClient::genVideoStatus(const QString &draftUrl,
     QJsonObject payload;
     payload.insert(QStringLiteral("draft_url"), draftUrl);
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("gen_video_status")), payload,
-        QByteArray(), 60000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("gen_video_status")),
+                payload, QByteArray(), 60000);
+        },
+        true);
     QJsonObject json;
     if (!checkEnvelope(response, &json, error)) {
         return false;
@@ -414,9 +623,13 @@ bool CapCutMateClient::createDraft(int width, int height, CapCutDraftInfo *draft
     payload.insert(QStringLiteral("width"), qMax(1, width));
     payload.insert(QStringLiteral("height"), qMax(1, height));
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("create_draft")), payload,
-        QByteArray(), 60000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("create_draft")), payload,
+                QByteArray(), 60000);
+        },
+        false);
     QJsonObject json;
     if (!checkEnvelope(response, &json, error)) {
         return false;
@@ -489,9 +702,13 @@ bool CapCutMateClient::addVideos(const QString &draftUrl,
     payload.insert(QStringLiteral("scale_x"), scaleX);
     payload.insert(QStringLiteral("scale_y"), scaleY);
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_videos")), payload,
-        QByteArray(), 120000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("add_videos")), payload,
+                QByteArray(), 120000);
+        },
+        false);
     return checkEnvelope(response, nullptr, error);
 }
 
@@ -536,9 +753,13 @@ bool CapCutMateClient::addImages(const QString &draftUrl,
     payload.insert(QStringLiteral("transform_y"), transformY);
     payload.insert(QStringLiteral("alpha"), alpha);
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_images")), payload,
-        QByteArray(), 120000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("add_images")), payload,
+                QByteArray(), 120000);
+        },
+        false);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_images failed; images:" << imageArray.size()
@@ -570,9 +791,13 @@ bool CapCutMateClient::addSticker(const QString &draftUrl,
     payload.insert(QStringLiteral("transform_x"), transformX);
     payload.insert(QStringLiteral("transform_y"), transformY);
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_sticker")), payload,
-        QByteArray(), 60000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("add_sticker")), payload,
+                QByteArray(), 60000);
+        },
+        false);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_sticker failed; stickerId:" << stickerId
@@ -613,9 +838,13 @@ bool CapCutMateClient::addEffects(const QString &draftUrl,
                    QString::fromUtf8(
                        QJsonDocument(effectArray).toJson(QJsonDocument::Compact)));
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_effects")), payload,
-        QByteArray(), 120000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("add_effects")), payload,
+                QByteArray(), 120000);
+        },
+        false);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_effects failed; effects:" << effectArray.size()
@@ -657,9 +886,13 @@ bool CapCutMateClient::addFilters(const QString &draftUrl,
                    QString::fromUtf8(
                        QJsonDocument(filterArray).toJson(QJsonDocument::Compact)));
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_filters")), payload,
-        QByteArray(), 120000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("add_filters")), payload,
+                QByteArray(), 120000);
+        },
+        false);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_filters failed; filters:" << filterArray.size()
@@ -704,9 +937,13 @@ bool CapCutMateClient::addAudios(const QString &draftUrl,
                    QString::fromUtf8(
                        QJsonDocument(audioArray).toJson(QJsonDocument::Compact)));
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_audios")), payload,
-        QByteArray(), 120000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("add_audios")), payload,
+                QByteArray(), 120000);
+        },
+        false);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_audios failed; audios:" << audioArray.size()
@@ -761,9 +998,13 @@ bool CapCutMateClient::addCaptions(const QString &draftUrl,
     payload.insert(QStringLiteral("transform_x"), style.transformX);
     payload.insert(QStringLiteral("transform_y"), style.transformY);
 
-    const HttpResponse response = m_http->postJson(
-        ServiceEndpoints::capCutMateUrl(QStringLiteral("add_captions")), payload,
-        QByteArray(), 120000);
+    const HttpResponse response = requestWithRetry(
+        [&] {
+            return m_http->postJson(
+                ServiceEndpoints::capCutMateUrl(QStringLiteral("add_captions")), payload,
+                QByteArray(), 120000);
+        },
+        false);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         // 服务端只会返回通用文案，真实异常在其日志里；本地至少记录错误码与文案，
@@ -785,7 +1026,8 @@ bool CapCutMateClient::fetchDraftFiles(const QString &draftId, QStringList *file
     query.addQueryItem(QStringLiteral("draft_id"), draftId);
     url.setQuery(query);
 
-    const HttpResponse response = m_http->get(url, 60000, shouldAbort);
+    const HttpResponse response = requestWithRetry(
+        [&] { return m_http->get(url, 60000, shouldAbort); }, true, shouldAbort);
     QJsonObject json;
     if (!checkEnvelope(response, &json, error)) {
         return false;
@@ -928,7 +1170,9 @@ bool CapCutMateClient::downloadDraft(const QString &draftId, const QString &draf
         }
 
         if (file.isJson) {
-            const HttpResponse response = m_http->get(QUrl(file.url), 60000, shouldAbort);
+            const HttpResponse response = requestWithRetry(
+                [&] { return m_http->get(QUrl(file.url), 60000, shouldAbort); },
+                true, shouldAbort);
             if (!response.isHttpOk() || response.body.isEmpty()) {
                 const QString message = cancelled()
                     ? QStringLiteral("已取消下载")
@@ -961,13 +1205,13 @@ bool CapCutMateClient::downloadDraft(const QString &draftId, const QString &draf
 
         notifyFile(DraftDownloadEvent::Type::FileProgress, file.relative, file.kind, 0, -1);
         QString downloadError;
-        const bool ok = m_http->downloadToFile(
-            QUrl(file.url), localFile, &downloadError, 600000,
+        const bool ok = downloadToFileWithRetry(
+            m_http, QUrl(file.url), localFile, 600000,
             [&](qint64 received, qint64 total) {
                 notifyFile(DraftDownloadEvent::Type::FileProgress, file.relative,
                            file.kind, received, total);
             },
-            shouldAbort);
+            shouldAbort, &downloadError);
         if (!ok) {
             const QString message = cancelled()
                 ? QStringLiteral("已取消下载")
@@ -1084,13 +1328,13 @@ bool CapCutMateClient::downloadDraft(const QString &draftId, const QString &draf
 
         notifyFile(DraftDownloadEvent::Type::FileProgress, asset.relative, asset.kind, 0, -1);
         QString downloadError;
-        const bool ok = m_http->downloadToFile(
-            QUrl(asset.url), localFile, &downloadError, 600000,
+        const bool ok = downloadToFileWithRetry(
+            m_http, QUrl(asset.url), localFile, 600000,
             [&](qint64 received, qint64 total) {
                 notifyFile(DraftDownloadEvent::Type::FileProgress, asset.relative,
                            asset.kind, received, total);
             },
-            shouldAbort);
+            shouldAbort, &downloadError);
 
         if (!ok) {
             if (cancelled()) {

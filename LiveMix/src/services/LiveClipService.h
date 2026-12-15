@@ -2,10 +2,10 @@
 
 // 文件作用：直播切片流水线（工作线程任务）。
 // 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 流式抽取对齐 PCM 并按样本
-// 分片（每片 30 分钟、两侧上下文重叠、静音优先切点）→ 逐片提交 ASR（分片级
-// 缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间合并为
-// 全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
-// 30 分钟的若干段调用 LLM 选片（返回句段索引）→ 合并相邻句段 →
+// 分片（每片 2 小时、两侧上下文重叠、静音优先切点）→ 最多 5 段并发提交 ASR
+// （分片级缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间
+// 合并为全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
+// 30 分钟的若干段，最多 3 段并发调用 LLM 选片（返回句段索引）→ 合并相邻句段 →
 // ffmpeg 裁剪 → 拼接到同一条剪映草稿。
 // 该对象会被移动到独立 QThread 中执行，通过信号把进度传回界面线程。
 
@@ -100,8 +100,7 @@ private:
         QVector<AsrUtterance> segments;
     };
 
-    bool ensureTranscript(MediaRepository *repository, HttpClient *http,
-                          CapCutMateClient *capcut, const QString &mediaPath,
+    bool ensureTranscript(MediaRepository *repository, const QString &mediaPath,
                           const QString &fingerprintPath, AsrTranscript *transcript,
                           QString *error);
     // 把转写按成片数量均分为等长时间窗；窗口数即目标成片数。

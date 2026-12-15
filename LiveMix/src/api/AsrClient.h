@@ -9,6 +9,8 @@
 
 #include <QString>
 
+#include <functional>
+
 class HttpClient;
 
 class AsrClient
@@ -18,8 +20,11 @@ public:
 
     // gatewayBaseUrl 来自设置页的 API 地址（默认 https://api.jcaigc.cn/v1）。
     // 标准版只接受公网音频地址，调用前需要先把 MP3 上传成 URL。
+    // httpStatus / retryAfterMs 用于上层在限流时退避重试；shouldAbort 用于取消。
     bool transcribe(const QString &audioUrl, const QString &gatewayBaseUrl,
-                    const QString &apiKey, AsrTranscript *transcript, QString *error);
+                    const QString &apiKey, AsrTranscript *transcript, QString *error,
+                    int *httpStatus = nullptr, int *retryAfterMs = nullptr,
+                    const std::function<bool()> &shouldAbort = {});
 
     // 当前使用的 ASR 模型名（同时参与分片缓存键，避免模型切换后误用旧结果）。
     static QString modelName();
