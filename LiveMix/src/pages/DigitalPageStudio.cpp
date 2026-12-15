@@ -4,6 +4,7 @@
 #include "DigitalPageWidgets.h"
 
 #include "../core/AppConfig.h"
+#include "../core/NotificationSound.h"
 #include "../digital/DigitalAvatarCache.h"
 #include "../digital/DigitalAvatarDownloadTask.h"
 #include "../digital/DigitalScriptTask.h"
@@ -2803,6 +2804,7 @@ void DigitalPage::onScriptFinished(bool success, const QString &script,
     }
     m_scriptTask = nullptr;
     m_analysisProgress = 100;
+    NotificationSound::playIfEnabled(m_config);
 
     if (!success) {
         m_project.analysis = m_project.script.trimmed().isEmpty()

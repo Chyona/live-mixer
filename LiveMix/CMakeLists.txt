@@ -103,6 +103,8 @@ qt_add_executable(LiveMixStudio
     src/core/Logger.cpp
     src/core/MediaUtils.h
     src/core/MediaUtils.cpp
+    src/core/NotificationSound.h
+    src/core/NotificationSound.cpp
     src/core/ServiceEndpoints.h
     src/core/ServiceEndpoints.cpp
 

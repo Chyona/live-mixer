@@ -1,6 +1,7 @@
 #include "MixcutPage.h"
 
 #include "../core/AppConfig.h"
+#include "../core/NotificationSound.h"
 #include "../mixcut/MixcutPipelineService.h"
 #include "../mixcut/MixcutTypes.h"
 #include "../oral/OralDraftDownloadTask.h"
@@ -4101,6 +4102,7 @@ void MixcutPage::onPipelineFinished(bool success, const QString &message,
         m_pipelineThread = nullptr;
     }
     emit taskStatusChanged(QString(), false);
+    NotificationSound::playIfEnabled(m_config);
 
     if (!success) {
         m_run.done = true;
@@ -4306,6 +4308,7 @@ void MixcutPage::onDraftFinished(bool success, const QString &localPath,
         m_draftThread = nullptr;
     }
     m_draftTask = nullptr;
+    NotificationSound::playIfEnabled(m_config);
     if (!success) {
         m_draftState = 0;
         if (m_resultDraftButton) {

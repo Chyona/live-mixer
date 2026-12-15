@@ -4,6 +4,7 @@
 #include "DigitalPageWidgets.h"
 
 #include "../core/AppConfig.h"
+#include "../core/NotificationSound.h"
 #include "../digital/DigitalVoiceCloneTask.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
@@ -820,6 +821,7 @@ void DigitalPage::openCloneVoiceDialog()
                                 state->cloneThread = nullptr;
                             }
                             state->cloneTask = nullptr;
+                            NotificationSound::playIfEnabled(m_config);
                             if (!success) {
                                 state->progress = 0;
                                 state->step = CloneState::Step::Form;
