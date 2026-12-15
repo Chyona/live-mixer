@@ -53,6 +53,11 @@ AsrClient::AsrClient(HttpClient *http)
 {
 }
 
+QString AsrClient::modelName()
+{
+    return QString::fromLatin1(kModel);
+}
+
 bool AsrClient::transcribe(const QString &audioUrl, const QString &gatewayBaseUrl,
                            const QString &apiKey, AsrTranscript *transcript,
                            QString *error)

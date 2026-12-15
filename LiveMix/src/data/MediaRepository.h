@@ -41,6 +41,14 @@ public:
     bool saveAsrResult(qint64 sourceId, const QString &fingerprint,
                        const AsrTranscript &transcript, QString *error = nullptr);
 
+    // 分片级 ASR 缓存：长直播按分片识别后逐片缓存，任务重跑/失败恢复时
+    // 只重做未完成分片，避免重复计费。cacheKey 含源指纹、样本区间与模型名。
+    bool loadCachedAsrChunk(qint64 sourceId, const QString &cacheKey,
+                            AsrTranscript *transcript, bool *found,
+                            QString *error = nullptr) const;
+    bool saveAsrChunk(qint64 sourceId, const QString &cacheKey,
+                      const AsrTranscript &transcript, QString *error = nullptr);
+
     // 剪映草稿记录（一条切片对应一条草稿）。
     qint64 addClipDraft(const ClipDraft &draft, QString *error = nullptr);
     QVector<ClipDraft> clipDrafts(qint64 sourceId = -1,

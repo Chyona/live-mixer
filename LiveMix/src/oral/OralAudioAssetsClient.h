@@ -13,8 +13,9 @@ namespace Oral {
 
 struct BgmTrack
 {
+    QString resourceId; // 素材服务全局资源 ID（可能为空）
     QString name;
-    QString url; // 带签名的对象存储地址
+    QString url; // 带签名的对象存储地址（仅本次使用，不能跨任务复用）
     qint64 durationMs = 0;
 };
 

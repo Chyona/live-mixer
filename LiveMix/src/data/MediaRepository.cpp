@@ -16,7 +16,7 @@
 
 namespace {
 
-constexpr int kSchemaVersion = 5;
+constexpr int kSchemaVersion = 6;
 
 // SQLite NOT NULL TEXT columns reject a null QString, but Qt's default
 // constructed QString is null. Normalize empty user-facing text to "".
@@ -359,6 +359,15 @@ bool MediaRepository::ensureSchema(QString *error)
             "data_json TEXT NOT NULL,"
             "created_at_ms INTEGER NOT NULL"
             ")"),
+        // 分片级 ASR 缓存：长直播分段识别时逐片落库，支持失败恢复与断点续跑。
+        QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS asr_chunks ("
+            "source_id INTEGER NOT NULL REFERENCES media_sources(id) ON DELETE CASCADE,"
+            "cache_key TEXT NOT NULL,"
+            "data_json TEXT NOT NULL,"
+            "created_at_ms INTEGER NOT NULL,"
+            "PRIMARY KEY (source_id, cache_key)"
+            ")"),
         // 每条切片生成的剪映草稿；下载到本地后记录 downloaded_path。
         QStringLiteral(
             "CREATE TABLE IF NOT EXISTS clip_drafts ("
@@ -454,7 +463,7 @@ bool MediaRepository::ensureSchema(QString *error)
     }
 
     QString versionError;
-    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 5"), &versionError)) {
+    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 6"), &versionError)) {
         m_db.rollback();
         if (error) {
             *error = QStringLiteral("写入数据库版本失败：%1").arg(versionError);
@@ -985,6 +994,77 @@ bool MediaRepository::saveAsrResult(qint64 sourceId, const QString &fingerprint,
     if (!query.exec()) {
         if (error) {
             *error = QStringLiteral("保存 ASR 缓存失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool MediaRepository::loadCachedAsrChunk(qint64 sourceId, const QString &cacheKey,
+                                         AsrTranscript *transcript, bool *found,
+                                         QString *error) const
+{
+    if (found) {
+        *found = false;
+    }
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "SELECT data_json FROM asr_chunks WHERE source_id = ? AND cache_key = ?"));
+    query.addBindValue(sourceId);
+    query.addBindValue(cacheKey);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("读取分片 ASR 缓存失败：%1")
+                         .arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (!query.next()) {
+        return true;
+    }
+    const QJsonObject data =
+        QJsonDocument::fromJson(query.value(0).toString().toUtf8()).object();
+    if (data.isEmpty()) {
+        return true;
+    }
+    if (transcript) {
+        *transcript = AsrTranscript::fromJson(data, nullptr);
+    }
+    if (found) {
+        *found = true;
+    }
+    return true;
+}
+
+bool MediaRepository::saveAsrChunk(qint64 sourceId, const QString &cacheKey,
+                                   const AsrTranscript &transcript, QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO asr_chunks"
+        " (source_id, cache_key, data_json, created_at_ms)"
+        " VALUES (?, ?, ?, ?)"));
+    query.addBindValue(sourceId);
+    query.addBindValue(cacheKey);
+    query.addBindValue(
+        QString::fromUtf8(QJsonDocument(transcript.toJson()).toJson(QJsonDocument::Compact)));
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("保存分片 ASR 缓存失败：%1")
+                         .arg(query.lastError().text());
         }
         return false;
     }

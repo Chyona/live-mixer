@@ -21,6 +21,9 @@ public:
     bool transcribe(const QString &audioUrl, const QString &gatewayBaseUrl,
                     const QString &apiKey, AsrTranscript *transcript, QString *error);
 
+    // 当前使用的 ASR 模型名（同时参与分片缓存键，避免模型切换后误用旧结果）。
+    static QString modelName();
+
 private:
     HttpClient *m_http = nullptr;
 };

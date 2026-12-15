@@ -116,7 +116,13 @@ def random_bgm() -> Dict[str, Any]:
         duration_ms = int(float(item.get("duration_ms", 0) or 0))
     except (TypeError, ValueError):
         duration_ms = 0
-    return {"url": file_url, "name": name, "durationMs": duration_ms}
+    resource_id = str(item.get("resource_id", "") or "").strip()
+    return {
+        "resourceId": resource_id,
+        "url": file_url,
+        "name": name,
+        "durationMs": duration_ms,
+    }
 
 
 def list_sfx() -> List[Dict[str, Any]]:
@@ -143,3 +149,20 @@ def list_sfx() -> List[Dict[str, Any]]:
                 "durationMs": duration_ms,
             })
     return assets
+
+
+def resource_url(resource_id: str) -> str:
+    """按全局资源 ID 实时换取带签名的下载地址（AK/SK 签名）。
+
+    素材服务签名 URL 只有 24 小时有效期，写草稿前必须实时重新获取，
+    不能复用上一次成片/计划文件里保存的旧 URL。
+    """
+    rid = str(resource_id or "").strip()
+    if not rid:
+        raise AssetsError("素材资源 ID 为空。")
+    endpoint = "resources/" + urllib.parse.quote(rid, safe="")
+    data = _signed_get(_service_url(endpoint))
+    file_url = str(data.get("file_url", "") or "").strip()
+    if not file_url:
+        raise AssetsError("素材服务返回的资源缺少文件地址。")
+    return file_url

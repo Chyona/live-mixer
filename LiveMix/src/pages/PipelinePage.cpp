@@ -3563,6 +3563,9 @@ public:
         m_finalElapsedMs = 0;
         m_summaryMode = false;
         m_summaryPercent = 0;
+        m_chunkIndex = 0;
+        m_chunkCount = 0;
+        m_chunkPercent = -1;
         m_recognizeClock.invalidate();
         m_resultClock.invalidate();
         m_asrClock.start();
@@ -3621,10 +3624,41 @@ public:
         }
         m_submitStartMs = m_extractDoneMs;
         m_submitDoneMs = elapsedMs();
+        m_chunkIndex = 0;
+        m_chunkCount = 0;
+        m_chunkPercent = -1;
         m_phase = AsrPhase::Recognize;
         m_recognizeClock.start();
         refreshPhase();
         m_audioCard->setInfo(m_durationMs, m_jobId);
+        updateWaitingUi();
+        notifyChanged();
+    }
+
+    void handleChunkProgress(const PipelineUi::Event &event)
+    {
+        m_chunkIndex = qMax(0, event.index);
+        m_chunkCount = qMax(0, event.count);
+        m_chunkPercent = qBound(0, event.percent, 95);
+        if (!event.text.isEmpty()) {
+            m_prepareNote = event.text;
+        }
+        if (m_phase == AsrPhase::Prepare) {
+            m_phase = AsrPhase::Recognize;
+            if (!m_recognizeClock.isValid()) {
+                m_recognizeClock.start();
+            }
+        }
+        if (m_phase == AsrPhase::Recognize) {
+            m_progress = m_chunkPercent;
+            m_subTitle->setText(m_prepareNote);
+            if (m_chunkCount > 0) {
+                m_headerChip->setText(
+                    QStringLiteral("分段识别 %1/%2")
+                        .arg(m_chunkIndex)
+                        .arg(m_chunkCount));
+            }
+        }
         updateWaitingUi();
         notifyChanged();
     }
@@ -3812,7 +3846,9 @@ private:
             return;
         }
         if (!m_summaryMode) {
-            m_progress = computePercent();
+            m_progress = (m_chunkPercent >= 0 && m_phase == AsrPhase::Recognize)
+                ? m_chunkPercent
+                : computePercent();
         } else {
             m_progress = m_summaryPercent;
         }
@@ -3843,9 +3879,13 @@ private:
             m_headerMeta->setText(
                 QStringLiteral("已等待 %1").arg(formatElapsedValue(totalElapsed)));
         }
-        m_footerLeft->setText(QStringLiteral("任务 %1 · 整片识别")
+        const QString mode = m_chunkCount > 0
+            ? QStringLiteral("分段识别 %1/%2").arg(m_chunkIndex).arg(m_chunkCount)
+            : QStringLiteral("整片识别");
+        m_footerLeft->setText(QStringLiteral("任务 %1 · %2")
                                   .arg(m_jobId.isEmpty() ? QStringLiteral("—")
-                                                         : m_jobId));
+                                                         : m_jobId,
+                                       mode));
         updateEventLog();
     }
 
@@ -4014,14 +4054,20 @@ private:
             m_headerMark->setMode(StatusMark::Mode::Dot);
             m_headerMark->setColor(Theme::Primary);
             m_headerTitle->setText(QStringLiteral("ASR 转写"));
-            m_headerChip->setText(QStringLiteral("整片识别"));
+            m_headerChip->setText(m_chunkCount > 0
+                                      ? QStringLiteral("分段识别 %1/%2")
+                                            .arg(m_chunkIndex)
+                                            .arg(m_chunkCount)
+                                      : QStringLiteral("整片识别"));
             m_headerChip->setStyle(Theme::Text3, Qt::transparent, Theme::Border);
             m_subMark->setMode(PhaseMark::Mode::Bolt, Theme::Ai);
             m_subTitle->setText(
-                m_summaryMode && !m_prepareNote.isEmpty()
+                (m_summaryMode || m_chunkPercent >= 0) && !m_prepareNote.isEmpty()
                     ? m_prepareNote
                     : QStringLiteral("同步接口整片返回，完成前无逐句结果"));
-            m_subRight->setText(QStringLiteral("每 2 秒查询状态"));
+            m_subRight->setText(m_chunkPercent >= 0
+                                    ? QStringLiteral("分段同步识别")
+                                    : QStringLiteral("每 2 秒查询状态"));
             m_bodyStack->setCurrentIndex(0);
             m_footerRight->setText(QStringLiteral("可切到其他页面，完成后通知你"));
         } else if (m_phase == AsrPhase::Result) {
@@ -4111,6 +4157,9 @@ private:
     qint64 m_finalElapsedMs = 0;
     bool m_summaryMode = false;
     int m_summaryPercent = 0;
+    int m_chunkIndex = 0;
+    int m_chunkCount = 0;
+    int m_chunkPercent = -1;
 
     QElapsedTimer m_asrClock;
     QElapsedTimer m_recognizeClock;
@@ -5637,6 +5686,17 @@ void PipelinePage::handleEvent(const PipelineUi::Event &event)
 
     case PipelineUi::EventType::AsrSubmitted:
         m_asrPanel->handleSubmitted(event.jobId, event.durationMs);
+        if (event.durationMs > 0) {
+            m_sourceDurationMs = qMax(m_sourceDurationMs, event.durationMs);
+        }
+        if (m_stageStatus[0] != PipelineUi::StageStatus::Done) {
+            m_stageStatus[0] = PipelineUi::StageStatus::Running;
+        }
+        updateSummary();
+        break;
+
+    case PipelineUi::EventType::AsrProgress:
+        m_asrPanel->handleChunkProgress(event);
         if (event.durationMs > 0) {
             m_sourceDurationMs = qMax(m_sourceDurationMs, event.durationMs);
         }

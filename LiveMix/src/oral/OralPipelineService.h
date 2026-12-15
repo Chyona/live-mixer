@@ -140,7 +140,7 @@ private:
                        HttpClient *http);
     bool addSubtitleTracks(const EditPlan &plan, CapCutClient *capcut,
                            const CapCutDraft &draft, QString *error);
-    bool addAudioTracks(const EditPlan &plan, CapCutClient *capcut,
+    bool addAudioTracks(EditPlan *plan, CapCutClient *capcut, HttpClient *http,
                         const CapCutDraft &draft, QString *error);
     bool renderAndDownload(const EditPlan &plan, CapCutClient *capcut,
                            const CapCutDraft &draft, const QString &outputPath,

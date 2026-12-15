@@ -697,6 +697,7 @@ QJsonObject AudioCue::toJson() const
     object.insert(QStringLiteral("kind"),
                   kind == AudioKind::Bgm ? QStringLiteral("bgm")
                                          : QStringLiteral("sfx"));
+    object.insert(QStringLiteral("resourceId"), resourceId);
     object.insert(QStringLiteral("name"), name);
     object.insert(QStringLiteral("url"), url);
     object.insert(QStringLiteral("startMs"), startMs);
@@ -713,6 +714,7 @@ AudioCue AudioCue::fromJson(const QJsonObject &object)
     cue.kind = readString(object, QStringLiteral("kind")) == QLatin1String("bgm")
         ? AudioKind::Bgm
         : AudioKind::Sfx;
+    cue.resourceId = readString(object, QStringLiteral("resourceId"));
     cue.name = readString(object, QStringLiteral("name"));
     cue.url = readString(object, QStringLiteral("url"));
     cue.startMs = readMs(object, QStringLiteral("startMs"));

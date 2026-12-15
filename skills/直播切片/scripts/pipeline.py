@@ -413,6 +413,7 @@ def build_sfx_categories(sfx_assets: Sequence[Dict[str, Any]]) -> List[Dict[str,
             continue
         name = str(asset.get("name", "")).strip() or catalog_name
         categories.append({
+            "resource_id": resource_id,
             "name": name,
             "url": asset.get("url", ""),
             "duration_ms": int(asset.get("duration_ms", 0)),
@@ -1034,8 +1035,24 @@ def create_draft_for_project(
                 end_us = start_us + duration_us
                 if start_us < 0 or end_us > timeline_end_us:
                     continue
+                # 素材服务签名 URL 只有 24 小时有效期：写入草稿前按
+                # resource_id 实时重新通过 AK/SK 获取最新地址。
+                resource_id = str(category.get("resource_id", "") or "").strip()
+                fresh_url = ""
+                if resource_id:
+                    try:
+                        fresh_url = assets.resource_url(resource_id)
+                    except assets.AssetsError as error:
+                        notify(
+                            f"音效「{category.get('name', '')}」地址重新获取失败，已跳过：{error}"
+                        )
+                        continue
+                else:
+                    fresh_url = str(category.get("url", "") or "")
+                if not fresh_url:
+                    continue
                 sfx_infos.append({
-                    "url": category["url"],
+                    "url": fresh_url,
                     "start_us": start_us,
                     "end_us": end_us,
                     "volume": SFX_VOLUME,
@@ -1074,6 +1091,14 @@ def create_draft_for_project(
             notify(f"背景音乐未获取：{error}")
             bgm_note = "背景音乐未获取"
         if track is not None:
+            resource_id = str(track.get("resourceId", "") or "").strip()
+            if resource_id:
+                try:
+                    refreshed = assets.resource_url(resource_id)
+                    if refreshed:
+                        track["url"] = refreshed
+                except assets.AssetsError as error:
+                    notify(f"背景音乐地址重新获取失败：{error}")
             bgm_ms = int(track.get("duration_ms", 0))
             if bgm_ms <= 0:
                 bgm_ms = probe.media_duration_ms(

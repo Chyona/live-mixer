@@ -35,6 +35,7 @@ def resolve_sfx(assets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not asset:
             continue
         result.append({
+            "resourceId": resource_id,
             "name": str(asset.get("name") or name),
             "url": str(asset.get("url", "")),
             "durationMs": int(asset.get("durationMs", 0) or 0),

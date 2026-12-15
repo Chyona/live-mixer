@@ -1094,6 +1094,7 @@ class MixcutPipeline:
                 if url:
                     audio["bgm"] = {
                         "kind": "bgm",
+                        "resourceId": str(track.get("resourceId", "") or ""),
                         "name": str(track.get("name", "")).strip() or "背景音乐",
                         "url": url,
                         "startMs": 0,
@@ -1185,6 +1186,7 @@ class MixcutPipeline:
                 continue
             audio["sfx"].append({
                 "kind": "sfx",
+                "resourceId": str(sfx.get("resourceId", "") or ""),
                 "name": str(sfx.get("name", "")),
                 "url": str(sfx.get("url", "")),
                 "startMs": start,
@@ -1764,13 +1766,39 @@ class MixcutPipeline:
         )
 
         audio_plan = plan["audio"]
+        # 素材服务签名 URL 只有 24 小时有效期：写轨前按 resourceId 实时重新
+        # 通过 AK/SK 获取最新地址，禁止复用旧计划/上一轮成片保存的 URL。
         if audio_plan.get("sfxEnabled") and audio_plan.get("sfx"):
             sfx: List[Dict[str, Any]] = []
+            fresh_catalog: Optional[List[Dict[str, Any]]] = None
             for cue in audio_plan["sfx"]:
-                if not cue.get("url") or int(cue["endMs"]) <= int(cue["startMs"]):
+                if int(cue["endMs"]) <= int(cue["startMs"]):
                     continue
+                rid = str(cue.get("resourceId", "") or "").strip()
+                fresh_url = ""
+                try:
+                    if rid:
+                        fresh_url = assets.resource_url(rid)
+                    else:
+                        if fresh_catalog is None:
+                            fresh_catalog = assets.list_sfx()
+                        for item in fresh_catalog:
+                            if item.get("name") == cue.get("name"):
+                                fresh_url = str(item.get("url", "") or "")
+                                cue["resourceId"] = str(item.get("resourceId", "") or "")
+                                break
+                        if not fresh_url:
+                            raise assets.AssetsError("音效目录中找不到同名资源")
+                except Exception as error:
+                    self._log(
+                        STAGE_RENDER,
+                        "音效「%s」地址重新获取失败，已跳过：%s"
+                        % (cue.get("name", ""), error), "muted",
+                    )
+                    continue
+                cue["url"] = fresh_url
                 sfx.append({
-                    "url": str(cue["url"]),
+                    "url": fresh_url,
                     "startUs": int(cue["startMs"]) * 1000,
                     "endUs": int(cue["endMs"]) * 1000,
                     "durationUs": max(0, int(cue.get("durationMs", 0) or 0)) * 1000,
@@ -1791,48 +1819,71 @@ class MixcutPipeline:
                     )
 
         bgm = audio_plan.get("bgm") or {}
-        if audio_plan.get("bgmEnabled") and bgm.get("url"):
-            track_ms = int(bgm.get("durationMs", 0) or 0)
-            bgm_audios: List[Dict[str, Any]] = []
-            if track_ms <= 0:
-                bgm_audios.append({
-                    "url": str(bgm["url"]),
-                    "startUs": 0,
-                    "endUs": int(plan["durationMs"]) * 1000,
-                    "volume": float(bgm.get("volume", BGM_VOLUME)),
-                })
+        has_bgm = bool(bgm.get("resourceId") or bgm.get("url") or bgm.get("name"))
+        if audio_plan.get("bgmEnabled") and has_bgm:
+            fresh_url = ""
+            rid = str(bgm.get("resourceId", "") or "").strip()
+            try:
+                if rid:
+                    fresh_url = assets.resource_url(rid)
+                else:
+                    track = assets.random_bgm()
+                    fresh_url = str(track.get("url", "") or "").strip()
+                    if not fresh_url:
+                        raise assets.AssetsError("素材服务返回空地址")
+                    bgm["resourceId"] = str(track.get("resourceId", "") or "")
+                    if track.get("name"):
+                        bgm["name"] = track.get("name")
+                    if int(track.get("durationMs", 0) or 0) > 0:
+                        bgm["durationMs"] = int(track.get("durationMs", 0) or 0)
+            except Exception as error:
+                self._log(
+                    STAGE_RENDER,
+                    "BGM 地址重新获取失败，已跳过：%s" % error, "muted",
+                )
             else:
-                # BGM 短于成片时循环铺满；每段首尾相接，避免同一批音频重叠。
-                cursor = 0
-                while cursor < int(plan["durationMs"]):
-                    end = min(int(plan["durationMs"]), cursor + track_ms)
+                bgm["url"] = fresh_url
+                track_ms = int(bgm.get("durationMs", 0) or 0)
+                bgm_audios: List[Dict[str, Any]] = []
+                if track_ms <= 0:
                     bgm_audios.append({
-                        "url": str(bgm["url"]),
-                        "startUs": cursor * 1000,
-                        "endUs": end * 1000,
-                        "durationUs": (end - cursor) * 1000,
+                        "url": fresh_url,
+                        "startUs": 0,
+                        "endUs": int(plan["durationMs"]) * 1000,
                         "volume": float(bgm.get("volume", BGM_VOLUME)),
                     })
-                    cursor = end
-            if bgm_audios:
-                try:
-                    capcut.add_audios(draft_url, bgm_audios)
-                except Exception as error:
-                    self._log(
-                        STAGE_RENDER,
-                        "BGM 写入失败，已跳过：%s" % error, "muted",
-                    )
                 else:
-                    self._log(
-                        STAGE_RENDER,
-                        "BGM 轨：%d 段 · 音量 %d"
-                        % (
-                            len(bgm_audios),
-                            util.qt_round(
-                                float(bgm.get("volume", BGM_VOLUME)) * 100
+                    # BGM 短于成片时循环铺满；每段首尾相接，避免同一批音频重叠。
+                    cursor = 0
+                    while cursor < int(plan["durationMs"]):
+                        end = min(int(plan["durationMs"]), cursor + track_ms)
+                        bgm_audios.append({
+                            "url": fresh_url,
+                            "startUs": cursor * 1000,
+                            "endUs": end * 1000,
+                            "durationUs": (end - cursor) * 1000,
+                            "volume": float(bgm.get("volume", BGM_VOLUME)),
+                        })
+                        cursor = end
+                if bgm_audios:
+                    try:
+                        capcut.add_audios(draft_url, bgm_audios)
+                    except Exception as error:
+                        self._log(
+                            STAGE_RENDER,
+                            "BGM 写入失败，已跳过：%s" % error, "muted",
+                        )
+                    else:
+                        self._log(
+                            STAGE_RENDER,
+                            "BGM 轨：%d 段 · 音量 %d"
+                            % (
+                                len(bgm_audios),
+                                util.qt_round(
+                                    float(bgm.get("volume", BGM_VOLUME)) * 100
+                                ),
                             ),
-                        ),
-                    )
+                        )
 
     def _add_effect_tracks(self) -> None:
         plan = self.plan

@@ -95,7 +95,6 @@
 ├── covers/cover_<sha1>.jpg       # 每次成片重新生成的封面
 ├── trim/trim_<sha1>.mp4          # 剪气口结果（+ .trim.json 统计）
 ├── denoise/denoise_<sha1>.mp4    # 降噪结果
-├── source_upload.json            # 口播视频上传地址（6 天有效）
 ├── previews/                     # 成片 0 秒帧预览
 └── work_<runId>_<ms>/            # 临时工作目录（默认成功后清理）
 ```

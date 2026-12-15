@@ -105,6 +105,25 @@ QUrl serviceUrl(const QString &endpoint)
     return url;
 }
 
+QString readResourceId(const QJsonObject &item)
+{
+    for (const char *key : {"resource_id", "resourceId"}) {
+        const QJsonValue value = item.value(QLatin1String(key));
+        if (value.isString()) {
+            const QString id = value.toString().trimmed();
+            if (!id.isEmpty()) {
+                return id;
+            }
+        } else if (value.isDouble()) {
+            const qint64 id = qint64(value.toDouble());
+            if (id > 0) {
+                return QString::number(id);
+            }
+        }
+    }
+    return QString();
+}
+
 // 校验素材服务统一响应：网络 / HTTP / 业务 code，成功后取出 data 对象。
 bool checkResponse(const HttpResponse &response, QJsonObject *data, QString *error)
 {
@@ -201,6 +220,7 @@ bool AssetsClient::randomBgm(BgmTrack *track, QString *error)
     }
 
     if (track) {
+        track->resourceId = readResourceId(item);
         track->url = fileUrl;
         track->name = item.value(QStringLiteral("name")).toString().trimmed();
         if (track->name.isEmpty()) {
@@ -252,7 +272,7 @@ bool AssetsClient::randomImages(int limit, const QString &tags,
             if (fileUrl.isEmpty()) {
                 continue;
             }
-            images->append({fileUrl,
+            images->append({readResourceId(item), fileUrl,
                             item.value(QStringLiteral("width")).toInt(),
                             item.value(QStringLiteral("height")).toInt()});
         }
@@ -305,6 +325,46 @@ bool AssetsClient::listSfx(QVector<SfxAsset> *assets, QString *error)
             }
             assets->append({resourceId, name, fileUrl, durationMs});
         }
+    }
+    return true;
+}
+
+bool AssetsClient::resourceUrl(const QString &resourceId, QString *url,
+                               QString *error)
+{
+    if (!m_http) {
+        if (error) {
+            *error = QStringLiteral("HTTP 客户端不可用。");
+        }
+        return false;
+    }
+    const QString id = resourceId.trimmed();
+    if (id.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("素材资源 ID 为空。");
+        }
+        return false;
+    }
+    const QUrl requestUrl = serviceUrl(QStringLiteral("resources/") + id);
+    const HttpResponse response = m_http->getWithHeaders(
+        requestUrl, signedHeaders(QString::fromLatin1(kAssetsAccessKey),
+                                  QString::fromLatin1(kAssetsSecretKey),
+                                  requestUrl),
+        15000);
+    QJsonObject data;
+    if (!checkResponse(response, &data, error)) {
+        return false;
+    }
+    const QString fileUrl =
+        data.value(QStringLiteral("file_url")).toString().trimmed();
+    if (fileUrl.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("素材服务返回的资源缺少文件地址。");
+        }
+        return false;
+    }
+    if (url) {
+        *url = fileUrl;
     }
     return true;
 }

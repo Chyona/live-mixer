@@ -248,8 +248,9 @@ enum class AudioKind { Bgm, Sfx };
 struct AudioCue
 {
     AudioKind kind = AudioKind::Sfx;
+    QString resourceId; // 素材服务资源 ID；写草稿前重新换取签名 URL
     QString name;
-    QString url;
+    QString url; // 仅本次运行参考，不得跨成片复用（24 小时有效）
     qint64 startMs = 0;
     qint64 endMs = 0;
     qint64 durationMs = 0;

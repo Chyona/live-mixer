@@ -105,7 +105,7 @@ private:
     bool savePlan(const EditPlan &plan, QString *error);
 
     // 6. 合成。
-    bool composeDraft(EditPlan *plan, CapCutClient *capcut,
+    bool composeDraft(EditPlan *plan, CapCutClient *capcut, HttpClient *http,
                       const QString &workDir, CapCutDraft *draft,
                       QString *error);
     bool addMainTracks(EditPlan *plan, CapCutClient *capcut,
@@ -116,7 +116,7 @@ private:
                           QString *error);
     bool addSubtitleTracks(const EditPlan &plan, CapCutClient *capcut,
                            const CapCutDraft &draft, QString *error);
-    bool addAudioTracks(const EditPlan &plan, CapCutClient *capcut,
+    bool addAudioTracks(EditPlan *plan, CapCutClient *capcut, HttpClient *http,
                         const CapCutDraft &draft, QString *error);
     bool addEffectTracks(const EditPlan &plan, CapCutClient *capcut,
                          const CapCutDraft &draft, QString *error);

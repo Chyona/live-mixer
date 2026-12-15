@@ -274,8 +274,9 @@ struct SubtitlePlan
 struct AudioCue
 {
     AudioKind kind = AudioKind::Sfx;
+    QString resourceId; // 素材服务资源 ID；每次写草稿前用它重新换取签名 URL
     QString name;
-    QString url;
+    QString url; // 仅本次运行参考，不得跨成片复用（24 小时有效）
     qint64 startMs = 0;
     qint64 endMs = 0;
     qint64 durationMs = 0; // 素材本身时长；BGM 循环时用于铺轨

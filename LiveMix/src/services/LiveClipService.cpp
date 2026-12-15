@@ -15,6 +15,7 @@
 #include "../api/LlmClient.h"
 #include "../core/MediaUtils.h"
 #include "../data/MediaRepository.h"
+#include "../media/AsrAudioChunker.h"
 #include "../media/FfmpegUtils.h"
 #include "CaptionTiming.h"
 
@@ -29,12 +30,14 @@
 #include <QRandomGenerator>
 #include <QSet>
 #include <QSize>
+#include <QStringList>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 
 namespace {
 
@@ -116,12 +119,138 @@ int transcriptCharCount(const AsrTranscript &transcript)
     return chars;
 }
 
-// 过程页展示的整片识别任务 ID；由本次运行随机生成，缓存命中时也保持一致。
+// 过程页展示的 ASR 识别任务 ID；由本次运行随机生成，缓存命中时也保持一致。
 QString makeAsrJobId()
 {
     const QString suffix =
         QString::number(QRandomGenerator::global()->generate(), 16).toUpper().right(6);
     return QStringLiteral("job_asr_%1").arg(suffix.rightJustified(6, QLatin1Char('0')));
+}
+
+bool containsAnyInsensitive(const QString &message,
+                            std::initializer_list<const char *> needles)
+{
+    const QString lower = message.toLower();
+    for (const char *needle : needles) {
+        if (lower.contains(QString::fromLatin1(needle))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 厂商/网关因单次音频过长、过大或识别超时而拒识：把分片二分后重试。
+bool isSplitWorthyAsrError(const QString &message)
+{
+    return containsAnyInsensitive(message,
+                                  {"45000132", "45000001", "45000002", "512",
+                                   "5小时", "5 小时", "too long", "too large",
+                                   "过长", "过大", "太大", "时长", "duration",
+                                   "length", "413", "音频超过", "音频文件",
+                                   "size limit", "audio size", "超时", "timeout",
+                                   "timed out"});
+}
+
+// 网络类瞬时错误：同一分片重试一次；不触发二分。
+bool isTransientAsrError(const QString &message)
+{
+    return containsAnyInsensitive(message,
+                                  {"连接", "网络", "connection", "network",
+                                   "502", "503", "504", "429", "rate limit",
+                                   "限流", "繁忙", "busy", "temporarily",
+                                   "http 5"});
+}
+
+bool validateChunkTranscript(const AsrTranscript &chunk, const AsrAudioSlice &slice,
+                             QString *error)
+{
+    const qint64 durationMs = qRound64(
+        double(slice.audioEndSample - slice.audioStartSample) * 1000.0
+        / double(kAsrChunkSampleRate));
+    constexpr qint64 kToleranceMs = 3000;
+    for (const AsrUtterance &utterance : chunk.utterances) {
+        if (utterance.endMs <= utterance.startMs) {
+            if (error) {
+                *error = QStringLiteral("ASR 返回的句段起止时间无效。");
+            }
+            return false;
+        }
+        if (utterance.startMs < 0 || utterance.endMs > durationMs + kToleranceMs) {
+            if (error) {
+                *error = QStringLiteral("ASR 返回的时间戳越界（%1–%2ms，分片时长 %3ms）。")
+                             .arg(utterance.startMs)
+                             .arg(utterance.endMs)
+                             .arg(durationMs);
+            }
+            return false;
+        }
+        for (const AsrWord &word : utterance.words) {
+            if (word.startMs < 0 || word.endMs > durationMs + kToleranceMs) {
+                if (error) {
+                    *error = QStringLiteral("ASR 返回的逐词时间戳越界。");
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+QString transcriptTextFromUtterances(const QVector<AsrUtterance> &utterances)
+{
+    QStringList texts;
+    texts.reserve(utterances.size());
+    for (const AsrUtterance &utterance : utterances) {
+        texts.append(utterance.text);
+    }
+    return texts.join(QString());
+}
+
+QString normalizeUtteranceText(const QString &text)
+{
+    QString normalized;
+    normalized.reserve(text.size());
+    for (const QChar ch : text) {
+        if (ch.isLetterOrNumber()) {
+            normalized.append(ch.toLower());
+        }
+    }
+    return normalized;
+}
+
+// 相邻分片在切点两侧有重叠上下文；ASR 对重叠区的切句可能略有差异，
+// 或时间戳有几十毫秒抖动。这里在合并时做一次保守去重：时间明显重叠且
+// 文本相同/包含（或几乎完全重叠）的两句只保留信息更完整的一条。
+void appendMergedUtterance(QVector<AsrUtterance> &merged,
+                           const AsrUtterance &utterance)
+{
+    const QString newNorm = normalizeUtteranceText(utterance.text);
+    const int checkStart = qMax(0, int(merged.size()) - 100);
+    for (int i = int(merged.size()) - 1; i >= checkStart; --i) {
+        const AsrUtterance &prev = merged.at(i);
+        const qint64 overlap =
+            qMin(prev.endMs, utterance.endMs) - qMax(prev.startMs, utterance.startMs);
+        if (overlap <= 0) {
+            continue;
+        }
+        const qint64 prevDur = qMax<qint64>(1, prev.endMs - prev.startMs);
+        const qint64 newDur = qMax<qint64>(1, utterance.endMs - utterance.startMs);
+        const qint64 minDur = qMin(prevDur, newDur);
+        const QString prevNorm = normalizeUtteranceText(prev.text);
+        const bool related = !newNorm.isEmpty() && !prevNorm.isEmpty()
+            && (newNorm == prevNorm || prevNorm.contains(newNorm)
+                || newNorm.contains(prevNorm));
+        const bool duplicate = (related && overlap * 2 >= minDur)
+            || overlap * 10 >= minDur * 9;
+        if (!duplicate) {
+            continue;
+        }
+        if (newNorm.size() > prevNorm.size()) {
+            merged[i] = utterance;
+        }
+        return;
+    }
+    merged.append(utterance);
 }
 
 PipelineUi::Candidate candidateFromProject(const SelectedProject &project, int index,
@@ -422,7 +551,7 @@ QVector<SfxCategory> buildSfxCategories(const QVector<SfxAsset> &assets)
                        << entry.resourceId;
             continue;
         }
-        categories.append({it->name, it->url, it->durationMs,
+        categories.append({it->name, it->resourceId, it->url, it->durationMs,
                            sfxUsageHintForName(it->name)});
     }
     return categories;
@@ -544,7 +673,8 @@ const QString kDedupImageTag = QStringLiteral("去重");
 // 单张去重图片的落点：时间窗 + 位置。
 struct DedupImagePlacement
 {
-    QString url;
+    QString resourceId;
+    QString url; // 仅作为参考；写入草稿前优先用 resourceId 重新获取
     qint64 startUs = 0;
     qint64 endUs = 0;
     int transformX = 0;
@@ -588,6 +718,7 @@ QVector<DedupImagePlacement> buildDedupPlacements(const QVector<ImageAsset> &ima
             continue;
         }
         DedupImagePlacement placement;
+        placement.resourceId = image.resourceId;
         placement.url = image.url;
         placement.startUs = randomDedupStartUs(totalUs, durationUs);
         placement.endUs = placement.startUs + durationUs;
@@ -1167,21 +1298,6 @@ void LiveClipService::run()
     }
     emit pipelineEvent(draftPlan);
 
-    // 自动音效：一次拉取素材服务音效目录，再按内置音效目录的资源 ID 对齐。
-    // 目录不可用时只跳过音效，不阻断草稿生成。
-    QVector<SfxCategory> sfxCategories;
-    if (m_request.sfx) {
-        AssetsClient assets(&http);
-        QVector<SfxAsset> sfxAssets;
-        QString sfxError;
-        if (assets.listSfx(&sfxAssets, &sfxError)) {
-            sfxCategories = buildSfxCategories(sfxAssets);
-            qInfo() << "SFX catalog ready:" << sfxCategories.size();
-        } else {
-            qWarning() << "SFX catalog unavailable:" << sfxError;
-        }
-    }
-
     for (int i = 0; i < projects.size(); ++i) {
         const SelectedProject &project = projects.at(i);
         const QString displayTitle =
@@ -1208,7 +1324,7 @@ void LiveClipService::run()
         qInfo() << "Draft" << i + 1 << "playback speed:" << speed
                 << "auto:" << m_request.speedAuto;
         if (!createDraftForProject(&repository, &capcut, &llm, &http, draftInputPath,
-                                   project, i, speed, sfxCategories, &error)) {
+                                   project, i, speed, &error)) {
             emit finished(false, QStringLiteral("第 %1 条草稿生成失败：%2")
                                       .arg(i + 1)
                                       .arg(error));
@@ -1284,72 +1400,323 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *
         return true;
     }
 
-    // 1. 视频转 MP3；整段音频只提交一个识别任务，不做分段，
-    //    避免拆段破坏上下文和说话人分离。
-    emitPrepared(0, m_sourceDurationMs, false, QStringLiteral("正在提取 MP3 音频…"));
-    emit progress(0, QStringLiteral("正在提取 MP3 音频…"), 5);
-    const QString audioPath = QDir(m_workDir).filePath(QStringLiteral("audio.mp3"));
-    if (!FfmpegUtils::extractMp3(mediaPath, audioPath, error)) {
+    // 全局时间轴以本次实际裁剪的本地 MP4 为准，与后续 cutClip 使用同一时间基准。
+    qint64 timelineDurationMs = 0;
+    if (!FfmpegUtils::mediaDurationMs(mediaPath, &timelineDurationMs)
+        || timelineDurationMs <= 0) {
+        timelineDurationMs = m_sourceDurationMs;
+    }
+    if (timelineDurationMs <= 0) {
+        if (error) {
+            *error = QStringLiteral("无法读取源视频时长，无法对齐字幕时间轴。");
+        }
         return false;
     }
+    const qint64 totalSamples =
+        timelineDurationMs * kAsrChunkSampleRate / 1000;
 
-    // 2. 上传整段音频，取得 ASR 标准版要求的公网 URL。
-    emitPrepared(1, m_sourceDurationMs, false,
-                 QStringLiteral("音频已提取，正在上传整片音频…"));
-    emit progress(0, QStringLiteral("正在上传整片音频…"), 10);
-    QString audioUrl;
-    if (!capcut->uploadFile(audioPath, m_request.apiKey, &audioUrl, error)) {
-        return false;
-    }
-    emitPrepared(1, m_sourceDurationMs, false,
-                 QStringLiteral("整片音频已上传，正在提交识别任务…"));
+    // 本地样本级分片：每片 30 分钟目标、静音优先切点、两侧上下文重叠，
+    // 彻底消除厂商单次 ≤5 小时 / <512MB 限制，也避免整片同步请求超时。
+    emitPrepared(0, m_sourceDurationMs, false,
+                 QStringLiteral("正在提取对齐音频并规划分片…"));
+    emit progress(0, QStringLiteral("正在提取对齐音频并规划分片…"), 5);
+    emitPrepared(1, m_sourceDurationMs, false, QStringLiteral("正在准备分段识别…"));
+    emit progress(0, QStringLiteral("正在准备分段识别…"), 10);
 
-    // 3. 提交整片识别任务。网关是同步接口，请求返回时一次性拿到完整转写稿；
-    //    等待期间由过程页按音频时长估算进度，并以任务状态心跳维持反馈。
     PipelineUi::Event submitted;
     submitted.type = PipelineUi::EventType::AsrSubmitted;
     submitted.jobId = jobId;
     submitted.durationMs = m_sourceDurationMs;
-    submitted.text = QStringLiteral("整片识别任务已提交");
+    submitted.text = QStringLiteral("分段识别任务已提交");
     emit pipelineEvent(submitted);
-    emit progress(0, QStringLiteral("正在整片识别…"), 15);
+    emit progress(0, QStringLiteral("正在分段识别…"), 15);
 
     AsrClient asr(http);
-    AsrTranscript result;
+    AsrAudioChunkOptions options;
+    options.targetDurationMs = 30LL * 60 * 1000;
+    options.silenceSearchMs = 10LL * 1000;
+    options.contextMs = 15LL * 1000;
+    options.minSplitDurationMs = 60LL * 1000;
+    const qint64 targetSamples =
+        options.targetDurationMs * kAsrChunkSampleRate / 1000;
+    const int estimatedTotalChunks = int(qMax<qint64>(
+        1, (totalSamples + targetSamples - 1) / qMax<qint64>(1, targetSamples)));
 
-    // 网关同步返回，过程页用本地估算曲线展示进度；任务中心也需要持续前进，
-    // 因此每 5 秒上报一次估算进度（等待期间由 HttpClient 的嵌套事件循环驱动）。
-    QElapsedTimer recognizeClock;
-    recognizeClock.start();
-    const qint64 estimatedRecognizeMs =
-        PipelineUi::estimateAsrRecognizeMs(m_sourceDurationMs);
-    QTimer taskProgressTimer;
-    taskProgressTimer.setInterval(5000);
-    QObject::connect(&taskProgressTimer, &QTimer::timeout, this,
-                     [this, &recognizeClock, estimatedRecognizeMs] {
-                         const qreal ratio =
-                             recognizeClock.elapsed() / qreal(qMax<qint64>(
-                                 1, estimatedRecognizeMs));
-                         const int percent =
-                             20 + int((1.0 - std::exp(-3.0 * ratio)) * 70.0);
-                         emit progress(0, QStringLiteral("正在整片识别…"),
-                                       qBound(20, percent, 90));
-                     });
-    taskProgressTimer.start();
+    QVector<AsrUtterance> mergedUtterances;
+    int completedChunks = 0;
+    int chunkFileSerial = 0;
 
-    const bool transcribed =
-        asr.transcribe(audioUrl, m_request.gatewayBaseUrl, m_request.apiKey, &result,
-                       error);
-    taskProgressTimer.stop();
-    if (!transcribed) {
+    const auto emitChunkProgress = [&](int index, int total, int percent,
+                                       qint64 startMs, qint64 endMs,
+                                       const QString &text) {
+        const int boundedPercent = qBound(0, percent, 95);
+        emit progress(0, text, boundedPercent);
+        PipelineUi::Event event;
+        event.type = PipelineUi::EventType::AsrProgress;
+        event.jobId = jobId;
+        event.index = index;
+        event.count = total;
+        event.percent = boundedPercent;
+        event.durationMs = m_sourceDurationMs;
+        event.startMs = startMs;
+        event.endMs = endMs;
+        event.text = text;
+        emit pipelineEvent(event);
+    };
+
+    const auto handleChunk = [&](const AsrAudioSlice &slice, const QByteArray &pcm,
+                                 QString *chunkError) -> AsrAudioChunkAction {
+        const qint64 ownedStartMs =
+            qRound64(double(slice.ownedStartSample) * 1000.0
+                     / double(kAsrChunkSampleRate));
+        const qint64 ownedEndMs =
+            qRound64(double(slice.ownedEndSample) * 1000.0
+                     / double(kAsrChunkSampleRate));
+        const int displayIndex = completedChunks + 1;
+        const int displayTotal = qMax(estimatedTotalChunks, displayIndex);
+        const int startPercent = 15 + int(
+            qBound<qint64>(0, slice.ownedStartSample, totalSamples) * 75
+            / qMax<qint64>(1, totalSamples));
+        const int endPercent = 15 + int(
+            qBound<qint64>(0, slice.ownedEndSample, totalSamples) * 75
+            / qMax<qint64>(1, totalSamples));
+        const QString chunkLabel = QStringLiteral("第 %1/%2 段（%3–%4）")
+                                       .arg(displayIndex)
+                                       .arg(displayTotal)
+                                       .arg(PipelineUi::formatClock(ownedStartMs),
+                                            PipelineUi::formatClock(ownedEndMs));
+        emitChunkProgress(displayIndex, displayTotal, startPercent, ownedStartMs,
+                          ownedEndMs,
+                          QStringLiteral("正在识别%1…").arg(chunkLabel));
+
+        // 缓存键包含源指纹、归属样本区间、实际音频窗口与模型名；
+        // 切点/窗口任何变化都会生成新键，不会误用旧分片。
+        const QString cacheKey = QStringLiteral("asr-v3|%1|%2|%3|%4|%5|%6")
+                                     .arg(fingerprint)
+                                     .arg(slice.ownedStartSample)
+                                     .arg(slice.ownedEndSample)
+                                     .arg(slice.audioStartSample)
+                                     .arg(slice.audioEndSample)
+                                     .arg(AsrClient::modelName());
+
+        AsrTranscript ownedChunk;
+        bool cacheFound = false;
+        AsrTranscript cachedChunk;
+        QString cacheError;
+        if (!repository->loadCachedAsrChunk(m_request.sourceId, cacheKey,
+                                           &cachedChunk, &cacheFound, &cacheError)) {
+            qWarning() << "读取分片 ASR 缓存失败，忽略缓存:" << cacheError;
+            cacheFound = false;
+        }
+
+        if (cacheFound) {
+            ownedChunk = cachedChunk;
+        } else {
+            const QString wavPath = QDir(m_workDir).filePath(
+                QStringLiteral("asr_chunk_%1.wav").arg(++chunkFileSerial));
+            if (!writeAsrChunkWav(wavPath, pcm, chunkError)) {
+                return AsrAudioChunkAction::Abort;
+            }
+
+            QString audioUrl;
+            QString localError;
+            bool uploadOk = false;
+            for (int attempt = 0; attempt < 2 && !uploadOk; ++attempt) {
+                if (capcut->uploadFile(wavPath, m_request.apiKey, &audioUrl,
+                                       &localError)) {
+                    uploadOk = true;
+                } else if (attempt == 0) {
+                    QThread::msleep(1500);
+                }
+            }
+            if (!uploadOk) {
+                QFile::remove(wavPath);
+                *chunkError = localError;
+                if (isSplitWorthyAsrError(localError)) {
+                    qInfo() << "ASR 分片上传被拒（可能过大），二分重试:" << chunkLabel
+                            << localError;
+                    return AsrAudioChunkAction::Split;
+                }
+                return AsrAudioChunkAction::Abort;
+            }
+
+            const qint64 chunkAudioMs = qRound64(
+                double(slice.audioEndSample - slice.audioStartSample) * 1000.0
+                / double(kAsrChunkSampleRate));
+            const qint64 estimatedChunkMs =
+                PipelineUi::estimateAsrRecognizeMs(chunkAudioMs);
+            const int percentBase = startPercent;
+            const int percentSpan = qMax(1, endPercent - startPercent);
+            QElapsedTimer chunkClock;
+            chunkClock.start();
+            QTimer chunkProgressTimer;
+            chunkProgressTimer.setInterval(5000);
+            QObject::connect(
+                &chunkProgressTimer, &QTimer::timeout, this,
+                [&emitChunkProgress, &chunkClock, estimatedChunkMs, percentBase,
+                 percentSpan, displayIndex, displayTotal, ownedStartMs, ownedEndMs,
+                 chunkLabel] {
+                    const qreal ratio =
+                        chunkClock.elapsed()
+                        / qreal(qMax<qint64>(1, estimatedChunkMs));
+                    const int percent =
+                        percentBase
+                        + int((1.0 - std::exp(-3.0 * ratio)) * percentSpan);
+                    emitChunkProgress(displayIndex, displayTotal, percent,
+                                      ownedStartMs, ownedEndMs,
+                                      QStringLiteral("正在识别%1…").arg(chunkLabel));
+                });
+            chunkProgressTimer.start();
+
+            AsrTranscript localTranscript;
+            QString transcribeError;
+            bool transcribed = false;
+            bool validationRetryAvailable = true;
+            int attemptsLeft = 2;
+            while (attemptsLeft > 0) {
+                --attemptsLeft;
+                QString attemptError;
+                AsrTranscript candidate;
+                if (asr.transcribe(audioUrl, m_request.gatewayBaseUrl,
+                                   m_request.apiKey, &candidate, &attemptError)) {
+                    QString validationError;
+                    if (validateChunkTranscript(candidate, slice,
+                                                &validationError)) {
+                        localTranscript = candidate;
+                        transcribed = true;
+                        break;
+                    }
+                    transcribeError = validationError;
+                    if (validationRetryAvailable) {
+                        validationRetryAvailable = false;
+                        attemptsLeft = qMax(attemptsLeft, 1);
+                        continue;
+                    }
+                    chunkProgressTimer.stop();
+                    QFile::remove(wavPath);
+                    qWarning() << "ASR 分片时间戳校验失败，二分重试:" << chunkLabel
+                               << validationError;
+                    *chunkError = validationError;
+                    return AsrAudioChunkAction::Split;
+                }
+
+                transcribeError = attemptError;
+                if (isSplitWorthyAsrError(attemptError)) {
+                    chunkProgressTimer.stop();
+                    QFile::remove(wavPath);
+                    qInfo() << "ASR 分片被拒识，二分重试:" << chunkLabel
+                            << attemptError;
+                    *chunkError = attemptError;
+                    return AsrAudioChunkAction::Split;
+                }
+                if (attemptsLeft > 0 && isTransientAsrError(attemptError)) {
+                    QThread::msleep(1500);
+                    continue;
+                }
+                break;
+            }
+            chunkProgressTimer.stop();
+            QFile::remove(wavPath);
+            if (!transcribed) {
+                *chunkError = transcribeError.isEmpty()
+                    ? QStringLiteral("ASR 识别失败。")
+                    : transcribeError;
+                return AsrAudioChunkAction::Abort;
+            }
+
+            const qint64 offsetMs =
+                qRound64(double(slice.audioStartSample) * 1000.0
+                         / double(kAsrChunkSampleRate));
+            const bool leftCut = slice.audioStartSample > 0;
+            const bool rightCut = slice.audioEndSample < slice.totalSamples;
+            const qint64 localDurationMs = qRound64(
+                double(slice.audioEndSample - slice.audioStartSample) * 1000.0
+                / double(kAsrChunkSampleRate));
+            constexpr qint64 kEdgeToleranceMs = 150;
+            QVector<AsrUtterance> kept;
+            for (AsrUtterance utterance : localTranscript.utterances) {
+                // 贴在内部窗口边缘的句段可能被截断：丢弃，由相邻重叠分片完整拥有。
+                if (leftCut && utterance.startMs <= kEdgeToleranceMs) {
+                    continue;
+                }
+                if (rightCut
+                    && utterance.endMs >= localDurationMs - kEdgeToleranceMs) {
+                    continue;
+                }
+                utterance.startMs += offsetMs;
+                utterance.endMs += offsetMs;
+                for (AsrWord &word : utterance.words) {
+                    word.startMs += offsetMs;
+                    word.endMs += offsetMs;
+                }
+                const qint64 midMs =
+                    utterance.startMs + (utterance.endMs - utterance.startMs) / 2;
+                const qint64 midSample = midMs * kAsrChunkSampleRate / 1000;
+                if (midSample < slice.ownedStartSample
+                    || midSample >= slice.ownedEndSample) {
+                    continue;
+                }
+                kept.append(utterance);
+            }
+            std::stable_sort(kept.begin(), kept.end(),
+                             [](const AsrUtterance &a, const AsrUtterance &b) {
+                                 return a.startMs < b.startMs;
+                             });
+            ownedChunk.utterances = kept;
+            ownedChunk.text = transcriptTextFromUtterances(kept);
+
+            QString saveError;
+            if (!repository->saveAsrChunk(m_request.sourceId, cacheKey, ownedChunk,
+                                          &saveError)) {
+                qWarning() << "保存分片 ASR 缓存失败:" << saveError;
+            }
+        }
+
+        for (const AsrUtterance &utterance : ownedChunk.utterances) {
+            appendMergedUtterance(mergedUtterances, utterance);
+        }
+        ++completedChunks;
+        const int completedPercent = 15 + int(
+            qBound<qint64>(0, slice.ownedEndSample, totalSamples) * 75
+            / qMax<qint64>(1, totalSamples));
+        const QString doneText = cacheFound
+            ? QStringLiteral("第 %1 段命中缓存（%2–%3）")
+                  .arg(completedChunks)
+                  .arg(PipelineUi::formatClock(ownedStartMs),
+                       PipelineUi::formatClock(ownedEndMs))
+            : QStringLiteral("第 %1/%2 段识别完成（%3–%4）")
+                  .arg(completedChunks)
+                  .arg(qMax(estimatedTotalChunks, completedChunks))
+                  .arg(PipelineUi::formatClock(ownedStartMs),
+                       PipelineUi::formatClock(ownedEndMs));
+        emitChunkProgress(completedChunks,
+                          qMax(estimatedTotalChunks, completedChunks),
+                          completedPercent, ownedStartMs, ownedEndMs, doneText);
+        return AsrAudioChunkAction::Accept;
+    };
+
+    QString decodeError;
+    if (!streamAlignedPcmChunks(mediaPath, timelineDurationMs, options, handleChunk,
+                                &decodeError)) {
+        if (error) {
+            *error = decodeError.isEmpty() ? QStringLiteral("音频分片识别失败。")
+                                           : decodeError;
+        }
         return false;
     }
-    if (result.isEmpty()) {
+    if (mergedUtterances.isEmpty()) {
         if (error) {
             *error = QStringLiteral("ASR 未识别到语音内容。");
         }
         return false;
     }
+    std::stable_sort(mergedUtterances.begin(), mergedUtterances.end(),
+                     [](const AsrUtterance &a, const AsrUtterance &b) {
+                         return a.startMs < b.startMs;
+                     });
+    AsrTranscript result;
+    result.utterances = mergedUtterances;
+    result.text = transcriptTextFromUtterances(mergedUtterances);
 
     int utterancesWithWords = 0;
     for (const AsrUtterance &utterance : result.utterances) {
@@ -1367,8 +1734,8 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *
                 << result.utterances.size() << "utterances";
     }
 
-    // 4. 结果返回后进入“解析结果”阶段：先把完整转写稿写入 SQLite，
-    //    再让该阶段至少可见约 900ms，与交互设计保持一致。
+    // 结果返回后进入“解析结果”阶段：先把完整转写稿写入 SQLite，
+    // 再让该阶段至少可见约 900ms，与交互设计保持一致。
     QElapsedTimer resultPhaseClock;
     resultPhaseClock.start();
 
@@ -1394,8 +1761,6 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *
     if (remainingMs > 0) {
         QThread::msleep(static_cast<unsigned long>(remainingMs));
     }
-
-    QFile::remove(audioPath);
 
     PipelineUi::Event done;
     done.type = PipelineUi::EventType::AsrFinished;
@@ -1602,9 +1967,7 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
                                             CapCutMateClient *capcut, LlmClient *llm,
                                             HttpClient *http, const QString &inputPath,
                                             const SelectedProject &project, int index,
-                                            double speed,
-                                            const QVector<SfxCategory> &sfxCategories,
-                                            QString *error)
+                                            double speed, QString *error)
 {
     const double boundedSpeed = qBound(0.5, speed, 2.0);
     if (project.ranges.isEmpty()) {
@@ -1971,10 +2334,24 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
                 buildDedupPlacements(images, offsetMs * 1000);
             int applied = 0;
             for (const DedupImagePlacement &placement : placements) {
+                // 去重图片链接同样只有 24 小时有效期：如果素材服务返回了
+                // resource_id，就在真正写轨前通过 AK/SK 再取一次最新签名地址。
+                QString freshUrl = placement.url;
+                if (!placement.resourceId.isEmpty()) {
+                    QString resolveError;
+                    QString resolved;
+                    if (assets.resourceUrl(placement.resourceId, &resolved,
+                                           &resolveError)) {
+                        freshUrl = resolved;
+                    } else {
+                        qWarning() << "Dedup image refresh failed:" << resolveError;
+                        continue;
+                    }
+                }
                 // alpha / scale / transform 是请求级参数，每张坐标不同，
                 // 只能一张一组逐次调用 add_images。
                 const QVector<CapCutImageInfo> imageInfos = {
-                    {placement.url, placement.startUs, placement.endUs},
+                    {freshUrl, placement.startUs, placement.endUs},
                 };
                 QString addError;
                 if (capcut->addImages(draft.draftUrl, imageInfos,
@@ -2019,10 +2396,26 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
     // 选点或写轨失败都不阻断草稿，只在「添加字幕」步骤详情提示。
     int sfxCount = 0;
     QString sfxNote;
-    if (m_request.sfx && !captions.isEmpty() && !sfxCategories.isEmpty()) {
-        if (!llm) {
-            sfxNote = QStringLiteral("音效服务不可用");
+    if (m_request.sfx && captions.isEmpty()) {
+        sfxNote = QStringLiteral("没有可配音效的字幕");
+    } else if (m_request.sfx) {
+        // 音效目录与 URL 只在本次草稿写入前实时获取：素材服务签名链接
+        // 只有 24 小时有效期，不能复用上一轮/上一条草稿的地址。
+        AssetsClient assets(http);
+        QVector<SfxAsset> sfxAssets;
+        QString sfxCatalogError;
+        QVector<SfxCategory> sfxCategories;
+        if (assets.listSfx(&sfxAssets, &sfxCatalogError)) {
+            sfxCategories = buildSfxCategories(sfxAssets);
+            qInfo() << "SFX catalog ready:" << sfxCategories.size();
         } else {
+            qWarning() << "SFX catalog unavailable:" << sfxCatalogError;
+            sfxNote = QStringLiteral("音效素材不可用");
+        }
+
+        if (!sfxCategories.isEmpty() && !llm) {
+            sfxNote = QStringLiteral("音效服务不可用");
+        } else if (!sfxCategories.isEmpty()) {
             emitStep(4, PipelineUi::StepStatus::Running, 30,
                      QStringLiteral("正在挑选字幕音效"));
             LlmSfxRequest sfxRequest;
@@ -2078,8 +2471,19 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
                     if (startUs < 0 || endUs > timelineEndUs) {
                         continue;
                     }
+                    // 真正写入草稿前按 resource_id 重新换取最新签名地址。
+                    QString freshUrl;
+                    QString resolveError;
+                    if (category.resourceId.isEmpty()
+                        || !assets.resourceUrl(category.resourceId, &freshUrl,
+                                               &resolveError)) {
+                        qWarning() << "SFX resource refresh failed:"
+                                   << category.name << category.resourceId
+                                   << resolveError;
+                        continue;
+                    }
                     CapCutAudioInfo info;
-                    info.url = category.url;
+                    info.url = freshUrl;
                     info.startUs = startUs;
                     info.endUs = endUs;
                     info.volume = kSfxVolume;
@@ -2116,11 +2520,9 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
                                           : QStringLiteral("音效未写入");
                 }
             }
+        } else if (sfxNote.isEmpty()) {
+            sfxNote = QStringLiteral("音效素材不可用");
         }
-    } else if (m_request.sfx && captions.isEmpty()) {
-        sfxNote = QStringLiteral("没有可配音效的字幕");
-    } else if (m_request.sfx && sfxCategories.isEmpty()) {
-        sfxNote = QStringLiteral("音效素材不可用");
     }
 
     // 自动 BGM：按「先音效、后 BGM」的顺序写入，保证音效轨在 BGM 轨之前。
@@ -2134,6 +2536,17 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
         BgmTrack track;
         QString bgmError;
         if (assets.randomBgm(&track, &bgmError)) {
+            // 随机接口返回的链接仅在本次使用；若带 resource_id 再刷新一次，
+            // 确保写入草稿的是刚刚通过 AK/SK 获取的新签名地址。
+            if (!track.resourceId.isEmpty()) {
+                QString freshUrl;
+                QString resolveError;
+                if (assets.resourceUrl(track.resourceId, &freshUrl, &resolveError)) {
+                    track.url = freshUrl;
+                } else {
+                    qWarning() << "BGM resource refresh failed:" << resolveError;
+                }
+            }
             qint64 bgmMs = track.durationMs;
             // 素材服务通常带 duration_ms；缺失时用 ffprobe 兜底探测签名 URL。
             if (bgmMs <= 0 && !FfmpegUtils::mediaDurationMs(track.url, &bgmMs)) {
@@ -2334,7 +2747,7 @@ QString LiveClipService::sourceFingerprint(const QString &inputPath) const
     // 版本号参与指纹：字幕改用词级时间线后，旧缓存里的 utterances 没有 words，
     // 必须让它失效并重新识别一次，否则成片仍会按字符占比分摊时间。
     const QFileInfo info(inputPath);
-    const QString cacheVersion = QStringLiteral("asr-v2");
+    const QString cacheVersion = QStringLiteral("asr-v3");
     return QStringLiteral("%1:%2:%3")
         .arg(cacheVersion)
         .arg(info.size())

@@ -35,10 +35,11 @@ enum class StepStatus {
 
 enum class EventType {
     RunStarted,        // 源视频、提示词与总时长
-    AsrPrepared,       // 整片识别准备：step 0=提取音轨，1=上传音频；flag=命中缓存
-    AsrSubmitted,      // 整片识别任务已提交，开始等待服务返回
+    AsrPrepared,       // 识别准备：step 0=提取音轨，1=准备分片识别；flag=命中缓存
+    AsrSubmitted,      // 识别任务已提交，开始等待服务返回
+    AsrProgress,       // 分段识别进度：index=当前段（1-based），count=预计总段数
     AsrResult,         // 识别结果已返回，正在解析逐句时间轴
-    AsrFinished,       // 整片转写完成，一次性携带完整转写稿
+    AsrFinished,       // 转写完成，一次性携带完整转写稿
     SelectPlanned,     // 分段方案确定，预建候选卡片
     SelectBatchStarted,
     SelectThought,     // 模型流式思考增量
@@ -93,7 +94,7 @@ struct Event
     int sentenceCount = 0;
     int charCount = 0;
     int captionCount = 0;
-    // ASR 整片识别任务 ID；缓存命中时同样生成一个展示 ID。
+    // ASR 识别任务 ID；缓存命中时同样生成一个展示 ID。
     QString jobId;
     // 句级平均置信度（0–100）与说话人数；服务未返回时为 -1 / 0。
     double confidence = -1.0;

@@ -94,6 +94,25 @@ QUrl serviceUrl(const QString &endpoint)
     return url;
 }
 
+QString readResourceId(const QJsonObject &item)
+{
+    for (const char *key : {"resource_id", "resourceId"}) {
+        const QJsonValue value = item.value(QLatin1String(key));
+        if (value.isString()) {
+            const QString id = value.toString().trimmed();
+            if (!id.isEmpty()) {
+                return id;
+            }
+        } else if (value.isDouble()) {
+            const qint64 id = qint64(value.toDouble());
+            if (id > 0) {
+                return QString::number(id);
+            }
+        }
+    }
+    return QString();
+}
+
 bool checkResponse(const HttpResponse &response, QJsonObject *data, QString *error)
 {
     if (!response.networkOk) {
@@ -178,6 +197,7 @@ bool AudioAssetsClient::randomBgm(BgmTrack *track, QString *error)
         return false;
     }
     if (track) {
+        track->resourceId = readResourceId(item);
         track->url = fileUrl;
         track->name = item.value(QStringLiteral("name")).toString().trimmed();
         if (track->name.isEmpty()) {

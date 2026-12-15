@@ -468,7 +468,7 @@ void PipelineService::run()
 
     // 6. 合成：落轨 → 云渲染 → 下载成片与剪映草稿。
     CapCutDraft draft;
-    if (!composeDraft(&plan, &capcut, m_workDir, &draft, &error)) {
+    if (!composeDraft(&plan, &capcut, &http, m_workDir, &draft, &error)) {
         addLog(StudioData::MixcutStage::Render, error, StudioData::Tone::Muted);
         emit finished(false, error, StudioData::MixcutResult());
         return;
@@ -1313,6 +1313,7 @@ bool PipelineService::buildAudioPlan(HttpClient *http, LlmClient *llm,
             && !track.url.trimmed().isEmpty()) {
             AudioCue cue;
             cue.kind = AudioKind::Bgm;
+            cue.resourceId = track.resourceId;
             cue.name = track.name.isEmpty() ? QStringLiteral("背景音乐")
                                             : track.name;
             cue.url = track.url;
@@ -1398,6 +1399,7 @@ bool PipelineService::buildAudioPlan(HttpClient *http, LlmClient *llm,
         const ResolvedSfx &sfx = resolved.at(category);
         AudioCue audio;
         audio.kind = AudioKind::Sfx;
+        audio.resourceId = sfx.resourceId;
         audio.name = sfx.name;
         audio.url = sfx.url;
         audio.startMs = qMax<qint64>(0, cue.startMs + 30);
@@ -1555,8 +1557,8 @@ bool PipelineService::savePlan(const EditPlan &plan, QString *error)
 /* ------------------------------------------------------------------ */
 
 bool PipelineService::composeDraft(EditPlan *plan, CapCutClient *capcut,
-                                   const QString &workDir, CapCutDraft *draft,
-                                   QString *error)
+                                   HttpClient *http, const QString &workDir,
+                                   CapCutDraft *draft, QString *error)
 {
     if (!plan || !capcut || !draft) {
         if (error) {
@@ -1607,7 +1609,7 @@ bool PipelineService::composeDraft(EditPlan *plan, CapCutClient *capcut,
     setStage(StudioData::MixcutStage::Render,
              StudioData::StageStatus::Running, 82,
              QStringLiteral("写入配音、音效与 BGM"));
-    if (!addAudioTracks(*plan, capcut, *draft, error)) {
+    if (!addAudioTracks(plan, capcut, http, *draft, error)) {
         return false;
     }
     setStage(StudioData::MixcutStage::Render,
@@ -2039,42 +2041,81 @@ bool PipelineService::addSubtitleTracks(const EditPlan &plan,
     return true;
 }
 
-bool PipelineService::addAudioTracks(const EditPlan &plan,
-                                     CapCutClient *capcut,
-                                     const CapCutDraft &draft, QString *error)
+bool PipelineService::addAudioTracks(EditPlan *plan, CapCutClient *capcut,
+                                     HttpClient *http, const CapCutDraft &draft,
+                                     QString *error)
 {
-    if (plan.ttsPath.isEmpty() || !QFileInfo::exists(plan.ttsPath)) {
+    if (!plan || !capcut || plan->ttsPath.isEmpty()
+        || !QFileInfo::exists(plan->ttsPath)) {
         if (error) {
             *error = QStringLiteral("配音文件不存在，无法写入音频轨。");
         }
         return false;
     }
     QString voiceUrl;
-    if (!capcut->uploadFile(plan.ttsPath, m_request.apiKey, &voiceUrl, error)) {
+    if (!capcut->uploadFile(plan->ttsPath, m_request.apiKey, &voiceUrl, error)) {
         return false;
     }
     CapCutAudio voice;
     voice.url = voiceUrl;
     voice.startUs = 0;
-    voice.endUs = plan.durationMs * 1000;
-    voice.durationUs = plan.durationMs * 1000;
+    voice.endUs = plan->durationMs * 1000;
+    voice.durationUs = plan->durationMs * 1000;
     voice.volume = 1.0;
     if (!capcut->addAudios(draft, {voice}, error)) {
         return false;
     }
     addLog(StudioData::MixcutStage::Render,
            QStringLiteral("配音轨已写入 · %1")
-               .arg(StudioData::formatElapsed(plan.durationMs)),
+               .arg(StudioData::formatElapsed(plan->durationMs)),
            StudioData::Tone::Ok);
 
-    if (plan.audio.sfxEnabled && !plan.audio.sfx.isEmpty()) {
+    // 素材服务签名链接只有 24 小时有效期：写轨前按资源 ID 重新通过 AK/SK
+    // 获取最新地址，禁止复用计划 JSON 或上一轮成片留下的 URL。
+    AssetsClient assets(http);
+
+    if (plan->audio.sfxEnabled && !plan->audio.sfx.isEmpty()) {
         QVector<CapCutAudio> sfx;
-        for (const AudioCue &cue : plan.audio.sfx) {
-            if (cue.url.isEmpty() || cue.endMs <= cue.startMs) {
+        QVector<SfxAsset> freshCatalog;
+        bool catalogLoaded = false;
+        for (AudioCue &cue : plan->audio.sfx) {
+            if (cue.endMs <= cue.startMs) {
                 continue;
             }
+            QString freshUrl;
+            QString resolveError;
+            bool resolved = false;
+            if (!cue.resourceId.isEmpty()) {
+                resolved = assets.resourceUrl(cue.resourceId, &freshUrl,
+                                              &resolveError);
+            } else {
+                if (!catalogLoaded) {
+                    catalogLoaded = assets.listSfx(&freshCatalog, &resolveError);
+                }
+                if (catalogLoaded) {
+                    for (const SfxAsset &asset : freshCatalog) {
+                        if (asset.name == cue.name) {
+                            freshUrl = asset.url;
+                            cue.resourceId = asset.resourceId;
+                            resolved = true;
+                            break;
+                        }
+                    }
+                    if (!resolved) {
+                        resolveError = QStringLiteral("音效目录中找不到同名资源");
+                    }
+                }
+            }
+            if (!resolved) {
+                addLog(StudioData::MixcutStage::Render,
+                       QStringLiteral("音效「%1」地址重新获取失败，已跳过：%2")
+                           .arg(cue.name, resolveError),
+                       StudioData::Tone::Muted);
+                continue;
+            }
+            cue.url = freshUrl;
             CapCutAudio audio;
-            audio.url = cue.url;
+            audio.url = freshUrl;
             audio.startUs = cue.startMs * 1000;
             audio.endUs = cue.endMs * 1000;
             audio.durationUs = qMax<qint64>(0, cue.durationMs) * 1000;
@@ -2095,42 +2136,75 @@ bool PipelineService::addAudioTracks(const EditPlan &plan,
         }
     }
 
-    if (plan.audio.bgmEnabled && !plan.audio.bgm.url.isEmpty()) {
-        QVector<CapCutAudio> bgm;
-        const qint64 trackMs = plan.audio.bgm.durationMs;
-        if (trackMs <= 0) {
-            CapCutAudio audio;
-            audio.url = plan.audio.bgm.url;
-            audio.startUs = 0;
-            audio.endUs = plan.durationMs * 1000;
-            audio.volume = plan.audio.bgm.volume;
-            bgm.append(audio);
-        } else {
-            // BGM 短于成片时循环铺满；每段首尾相接，避免同一批音频重叠。
-            qint64 cursor = 0;
-            while (cursor < plan.durationMs) {
-                const qint64 end = qMin(plan.durationMs, cursor + trackMs);
-                CapCutAudio audio;
-                audio.url = plan.audio.bgm.url;
-                audio.startUs = cursor * 1000;
-                audio.endUs = end * 1000;
-                audio.durationUs = (end - cursor) * 1000;
-                audio.volume = plan.audio.bgm.volume;
-                bgm.append(audio);
-                cursor = end;
+    if (plan->audio.bgmEnabled) {
+        AudioCue &bgm = plan->audio.bgm;
+        const bool hadBgm = !bgm.resourceId.isEmpty() || !bgm.url.isEmpty()
+            || !bgm.name.isEmpty();
+        if (hadBgm) {
+            QString freshUrl;
+            QString resolveError;
+            bool resolved = false;
+            if (!bgm.resourceId.isEmpty()) {
+                resolved = assets.resourceUrl(bgm.resourceId, &freshUrl,
+                                              &resolveError);
+            } else {
+                BgmTrack freshTrack;
+                if (assets.randomBgm(&freshTrack, &resolveError)) {
+                    freshUrl = freshTrack.url;
+                    if (!freshTrack.name.isEmpty()) {
+                        bgm.name = freshTrack.name;
+                    }
+                    if (freshTrack.durationMs > 0) {
+                        bgm.durationMs = freshTrack.durationMs;
+                    }
+                    bgm.resourceId = freshTrack.resourceId;
+                    resolved = true;
+                }
             }
-        }
-        QString bgmError;
-        if (!bgm.isEmpty() && capcut->addAudios(draft, bgm, &bgmError)) {
-            addLog(StudioData::MixcutStage::Render,
-                   QStringLiteral("BGM 轨：%1 段 · 音量 %2")
-                       .arg(bgm.size())
-                       .arg(qRound(plan.audio.bgm.volume * 100)),
-                   StudioData::Tone::Info);
-        } else if (!bgm.isEmpty()) {
-            addLog(StudioData::MixcutStage::Render,
-                   QStringLiteral("BGM 写入失败，已跳过：%1").arg(bgmError),
-                   StudioData::Tone::Muted);
+            if (!resolved) {
+                addLog(StudioData::MixcutStage::Render,
+                       QStringLiteral("BGM 地址重新获取失败，已跳过：%1")
+                           .arg(resolveError),
+                       StudioData::Tone::Muted);
+            } else {
+                bgm.url = freshUrl;
+                QVector<CapCutAudio> bgmAudios;
+                const qint64 trackMs = bgm.durationMs;
+                if (trackMs <= 0) {
+                    CapCutAudio audio;
+                    audio.url = freshUrl;
+                    audio.startUs = 0;
+                    audio.endUs = plan->durationMs * 1000;
+                    audio.volume = bgm.volume;
+                    bgmAudios.append(audio);
+                } else {
+                    qint64 cursor = 0;
+                    while (cursor < plan->durationMs) {
+                        const qint64 end = qMin(plan->durationMs, cursor + trackMs);
+                        CapCutAudio audio;
+                        audio.url = freshUrl;
+                        audio.startUs = cursor * 1000;
+                        audio.endUs = end * 1000;
+                        audio.durationUs = (end - cursor) * 1000;
+                        audio.volume = bgm.volume;
+                        bgmAudios.append(audio);
+                        cursor = end;
+                    }
+                }
+                QString bgmError;
+                if (!bgmAudios.isEmpty()
+                    && capcut->addAudios(draft, bgmAudios, &bgmError)) {
+                    addLog(StudioData::MixcutStage::Render,
+                           QStringLiteral("BGM 轨：%1 段 · 音量 %2")
+                               .arg(bgmAudios.size())
+                               .arg(qRound(bgm.volume * 100)),
+                           StudioData::Tone::Info);
+                } else if (!bgmAudios.isEmpty()) {
+                    addLog(StudioData::MixcutStage::Render,
+                           QStringLiteral("BGM 写入失败，已跳过：%1").arg(bgmError),
+                           StudioData::Tone::Muted);
+                }
+            }
         }
     }
     return true;

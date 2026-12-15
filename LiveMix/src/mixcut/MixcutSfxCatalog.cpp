@@ -54,7 +54,8 @@ QVector<ResolvedSfx> resolveSfx(const QVector<SfxAsset> &assets)
         if (it == byResourceId.constEnd()) {
             continue;
         }
-        result.append({it->name, it->url, it->durationMs, entry.usageHint});
+        result.append({it->resourceId, it->name, it->url, it->durationMs,
+                       entry.usageHint});
     }
     return result;
 }

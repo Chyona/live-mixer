@@ -317,59 +317,6 @@ QString materialPreparedName(const QString &id, const QString &suffix)
     return MediaUtils::sanitizeFileComponent(id, 40) + suffix;
 }
 
-// 口播视频上传缓存：同一源文件在 6 天内重新包装时复用对象存储地址，
-// 避免重复上传。URL 失效时 add_videos 会失败，调用方会重新上传并覆盖缓存。
-constexpr qint64 kUploadCacheTtlMs = 6LL * 24 * 60 * 60 * 1000;
-
-QString sourceUploadCachePath(const QString &cacheDir)
-{
-    return QDir(cacheDir).filePath(QStringLiteral("source_upload.json"));
-}
-
-bool readSourceUploadCache(const QString &cacheDir, const QString &fingerprint,
-                           QString *url)
-{
-    QFile file(sourceUploadCachePath(cacheDir));
-    if (!file.open(QIODevice::ReadOnly)) {
-        return false;
-    }
-    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-    if (root.value(QStringLiteral("fingerprint")).toString() != fingerprint) {
-        return false;
-    }
-    const qint64 savedAt =
-        qint64(root.value(QStringLiteral("savedAt")).toDouble());
-    if (savedAt <= 0
-        || QDateTime::currentMSecsSinceEpoch() - savedAt > kUploadCacheTtlMs) {
-        return false;
-    }
-    const QString cached = root.value(QStringLiteral("url")).toString();
-    if (cached.isEmpty()) {
-        return false;
-    }
-    if (url) {
-        *url = cached;
-    }
-    return true;
-}
-
-void writeSourceUploadCache(const QString &cacheDir, const QString &fingerprint,
-                            const QString &url)
-{
-    QJsonObject root;
-    root.insert(QStringLiteral("fingerprint"), fingerprint);
-    root.insert(QStringLiteral("url"), url);
-    root.insert(QStringLiteral("savedAt"),
-                double(QDateTime::currentMSecsSinceEpoch()));
-    QSaveFile file(sourceUploadCachePath(cacheDir));
-    if (!file.open(QIODevice::WriteOnly)) {
-        return;
-    }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-    file.commit();
-}
-
-
 // 按参考草稿的源区间裁剪音效；speed > 1 时用 atempo 烘焙变速。
 bool trimAdmissionsAudio(const QString &inputPath, qint64 sourceStartUs,
                          qint64 sourceDurationUs, double speed,
@@ -2076,6 +2023,7 @@ bool PipelineService::buildAudioPlan(const EditPlan &plan, AudioPlan *audio,
             }
             if (durationMs > 0) {
                 audio->bgm.kind = AudioKind::Bgm;
+                audio->bgm.resourceId = track.resourceId;
                 audio->bgm.name = track.name;
                 audio->bgm.url = track.url;
                 audio->bgm.durationMs = durationMs;
@@ -2139,6 +2087,7 @@ bool PipelineService::buildAudioPlan(const EditPlan &plan, AudioPlan *audio,
                         const ResolvedSfx &sfx = resolved.at(category);
                         AudioCue cue;
                         cue.kind = AudioKind::Sfx;
+                        cue.resourceId = sfx.resourceId;
                         cue.name = sfx.name;
                         cue.url = sfx.url;
                         cue.startMs = plan.subtitles.cues.at(index).startMs;
@@ -2180,6 +2129,7 @@ bool PipelineService::buildAudioPlan(const EditPlan &plan, AudioPlan *audio,
                         }
                         AudioCue item;
                         item.kind = AudioKind::Sfx;
+                        item.resourceId = accent.resourceId;
                         item.name = accent.name;
                         item.url = accent.url;
                         item.startMs = cue.startMs;
@@ -2201,6 +2151,7 @@ bool PipelineService::buildAudioPlan(const EditPlan &plan, AudioPlan *audio,
                     if (!intro.url.isEmpty() && plan.durationMs > 1500) {
                         AudioCue item;
                         item.kind = AudioKind::Sfx;
+                        item.resourceId = intro.resourceId;
                         item.name = intro.name;
                         item.url = intro.url;
                         item.startMs = 300;
@@ -2253,26 +2204,17 @@ bool PipelineService::composeDraft(EditPlan *plan, CapCutClient *capcut,
            StudioData::Tone::Info);
 
     // 口播视频：整段放在 V1，保留原声；B-Roll 覆盖在其上方。
+    // 上传后的临时地址同样有时效，每次成片都重新上传，不跨任务复用旧 URL。
     setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
              28, QStringLiteral("上传口播视频"));
-    const QString sourceFingerprint = fileFingerprint(plan->sourcePath);
+    addLog(StudioData::OralStage::Compose,
+           QStringLiteral("正在上传口播视频（%1）…")
+               .arg(formatFileSize(QFileInfo(plan->sourcePath).size())),
+           StudioData::Tone::Info);
     QString sourceUrl;
-    bool sourceFromCache =
-        readSourceUploadCache(m_request.cacheDir, sourceFingerprint, &sourceUrl);
-    if (sourceFromCache) {
-        addLog(StudioData::OralStage::Compose,
-               QStringLiteral("复用 6 天内已上传的口播视频，跳过重复上传"),
-               StudioData::Tone::Ok);
-    } else {
-        addLog(StudioData::OralStage::Compose,
-               QStringLiteral("正在上传口播视频（%1）…")
-                   .arg(formatFileSize(
-                       QFileInfo(plan->sourcePath).size())),
-               StudioData::Tone::Info);
-        if (!capcut->uploadFile(plan->sourcePath, m_request.apiKey, &sourceUrl,
-                                error)) {
-            return false;
-        }
+    if (!capcut->uploadFile(plan->sourcePath, m_request.apiKey, &sourceUrl,
+                            error)) {
+        return false;
     }
     CapCutVideo sourceVideo;
     sourceVideo.url = sourceUrl;
@@ -2286,27 +2228,9 @@ bool PipelineService::composeDraft(EditPlan *plan, CapCutClient *capcut,
                         plan->canvas.width, plan->canvas.height),
         5.0);
     QStringList sourceSegments;
-    bool sourceAdded = capcut->addVideos(*draft, {sourceVideo}, scale, scale,
-                                         1.0, 0, 0, &sourceSegments, error);
-    if (!sourceAdded && sourceFromCache) {
-        // 缓存 URL 可能已过期：重新上传一次再落轨。
-        addLog(StudioData::OralStage::Compose,
-               QStringLiteral("缓存的口播视频地址已失效，正在重新上传…"),
-               StudioData::Tone::Muted);
-        sourceFromCache = false;
-        if (!capcut->uploadFile(plan->sourcePath, m_request.apiKey, &sourceUrl,
-                                error)) {
-            return false;
-        }
-        sourceVideo.url = sourceUrl;
-        sourceAdded = capcut->addVideos(*draft, {sourceVideo}, scale, scale,
-                                        1.0, 0, 0, &sourceSegments, error);
-    }
-    if (!sourceAdded) {
+    if (!capcut->addVideos(*draft, {sourceVideo}, scale, scale, 1.0, 0, 0,
+                           &sourceSegments, error)) {
         return false;
-    }
-    if (!sourceFromCache) {
-        writeSourceUploadCache(m_request.cacheDir, sourceFingerprint, sourceUrl);
     }
     addLog(StudioData::OralStage::Compose,
            QStringLiteral("口播视频已写入 V1 轨"), StudioData::Tone::Ok);
@@ -2331,7 +2255,7 @@ bool PipelineService::composeDraft(EditPlan *plan, CapCutClient *capcut,
     // 音频：先音效后 BGM，保证口播、音效、BGM 三层清晰。
     setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running,
              84, QStringLiteral("写入音频轨道"));
-    addAudioTracks(*plan, capcut, *draft, error);
+    addAudioTracks(plan, capcut, http, *draft, error);
     return true;
 }
 
@@ -3511,62 +3435,143 @@ bool PipelineService::addSubtitleTracks(const EditPlan &plan,
     return true;
 }
 
-bool PipelineService::addAudioTracks(const EditPlan &plan,
-                                     CapCutClient *capcut,
-                                     const CapCutDraft &draft, QString *error)
+bool PipelineService::addAudioTracks(EditPlan *plan, CapCutClient *capcut,
+                                     HttpClient *http, const CapCutDraft &draft,
+                                     QString *error)
 {
+    if (!plan || !capcut) {
+        if (error) {
+            *error = QStringLiteral("音频轨道参数无效。");
+        }
+        return false;
+    }
+    // 素材服务返回的签名链接只有 24 小时有效期：真正的写轨前必须重新用
+    // AK/SK 按资源 ID 获取最新地址，绝不使用计划文件或上一轮留下的旧 URL。
+    AudioAssetsClient assets(http);
+
     // 先音效：贴字幕起点，音量 0.1。
-    if (plan.audio.sfxEnabled && !plan.audio.sfx.isEmpty()) {
+    if (plan->audio.sfxEnabled && !plan->audio.sfx.isEmpty()) {
         QVector<CapCutAudio> sfx;
-        for (const AudioCue &cue : plan.audio.sfx) {
+        QVector<SfxAsset> freshCatalog;
+        bool catalogLoaded = false;
+        for (AudioCue &cue : plan->audio.sfx) {
+            QString freshUrl;
+            QString resolveError;
+            bool resolved = false;
+            if (!cue.resourceId.isEmpty()) {
+                resolved = assets.resourceUrl(cue.resourceId, &freshUrl,
+                                              &resolveError);
+            } else {
+                // 兼容旧计划没有 resourceId 的情况：实时重新拉取目录按名称匹配。
+                if (!catalogLoaded) {
+                    catalogLoaded = assets.listSfx(&freshCatalog, &resolveError);
+                }
+                if (catalogLoaded) {
+                    for (const SfxAsset &asset : freshCatalog) {
+                        if (asset.name == cue.name) {
+                            freshUrl = asset.url;
+                            cue.resourceId = asset.resourceId;
+                            resolved = true;
+                            break;
+                        }
+                    }
+                    if (!resolved) {
+                        resolveError = QStringLiteral("音效目录中找不到同名资源");
+                    }
+                }
+            }
+            if (!resolved) {
+                addLog(StudioData::OralStage::Compose,
+                       QStringLiteral("音效「%1」地址重新获取失败，已跳过：%2")
+                           .arg(cue.name, resolveError),
+                       StudioData::Tone::Muted);
+                continue;
+            }
+            cue.url = freshUrl;
             CapCutAudio audio;
-            audio.url = cue.url;
+            audio.url = freshUrl;
             audio.startUs = cue.startMs * 1000;
             audio.endUs = cue.endMs * 1000;
             audio.durationUs = qMax<qint64>(0, cue.durationMs) * 1000;
             audio.volume = cue.volume;
             sfx.append(audio);
         }
-        QString sfxError;
-        if (capcut->addAudios(draft, sfx, &sfxError)) {
-            addLog(StudioData::OralStage::Compose,
-                   QStringLiteral("已写入 %1 处音效").arg(sfx.size()),
-                   StudioData::Tone::Info);
-        } else {
-            addLog(StudioData::OralStage::Compose,
-                   QStringLiteral("音效写入失败，已跳过：%1").arg(sfxError),
-                   StudioData::Tone::Muted);
+        if (!sfx.isEmpty()) {
+            QString sfxError;
+            if (capcut->addAudios(draft, sfx, &sfxError)) {
+                addLog(StudioData::OralStage::Compose,
+                       QStringLiteral("已写入 %1 处音效").arg(sfx.size()),
+                       StudioData::Tone::Info);
+            } else {
+                addLog(StudioData::OralStage::Compose,
+                       QStringLiteral("音效写入失败，已跳过：%1").arg(sfxError),
+                       StudioData::Tone::Muted);
+            }
         }
     }
 
     // 再 BGM：短于成片时循环铺满，音量 0.12。
-    if (plan.audio.bgmEnabled && !plan.audio.bgm.url.isEmpty()) {
-        const QVector<AudioCue> segments =
-            buildBgmSegments(plan.audio.bgm, plan.durationMs);
-        QVector<CapCutAudio> audios;
-        for (const AudioCue &cue : segments) {
-            CapCutAudio audio;
-            audio.url = cue.url;
-            audio.startUs = cue.startMs * 1000;
-            audio.endUs = cue.endMs * 1000;
-            audio.durationUs = cue.durationMs * 1000;
-            audio.volume = cue.volume;
-            audios.append(audio);
-        }
-        QString bgmError;
-        if (capcut->addAudios(draft, audios, &bgmError)) {
-            addLog(StudioData::OralStage::Compose,
-                   QStringLiteral("已写入 BGM「%1」%2")
-                       .arg(plan.audio.bgm.name)
-                       .arg(segments.size() > 1
-                                ? QStringLiteral(" · 循环 %1 段")
-                                      .arg(segments.size())
-                                : QString()),
-                   StudioData::Tone::Info);
-        } else {
-            addLog(StudioData::OralStage::Compose,
-                   QStringLiteral("BGM 写入失败，已跳过：%1").arg(bgmError),
-                   StudioData::Tone::Muted);
+    if (plan->audio.bgmEnabled) {
+        AudioCue &bgm = plan->audio.bgm;
+        const bool hadBgm = !bgm.resourceId.isEmpty() || !bgm.url.isEmpty()
+            || !bgm.name.isEmpty();
+        if (hadBgm) {
+            QString freshUrl;
+            QString resolveError;
+            bool resolved = false;
+            if (!bgm.resourceId.isEmpty()) {
+                resolved = assets.resourceUrl(bgm.resourceId, &freshUrl,
+                                              &resolveError);
+            } else {
+                // 随机接口不返回 resource_id 时，重新随机取一首以获得最新签名地址。
+                BgmTrack freshTrack;
+                if (assets.randomBgm(&freshTrack, &resolveError)) {
+                    freshUrl = freshTrack.url;
+                    if (!freshTrack.name.isEmpty()) {
+                        bgm.name = freshTrack.name;
+                    }
+                    if (freshTrack.durationMs > 0) {
+                        bgm.durationMs = freshTrack.durationMs;
+                    }
+                    bgm.resourceId = freshTrack.resourceId;
+                    resolved = true;
+                }
+            }
+            if (!resolved) {
+                addLog(StudioData::OralStage::Compose,
+                       QStringLiteral("背景音乐地址重新获取失败，已跳过：%1")
+                           .arg(resolveError),
+                       StudioData::Tone::Muted);
+            } else {
+                bgm.url = freshUrl;
+                const QVector<AudioCue> segments =
+                    buildBgmSegments(bgm, plan->durationMs);
+                QVector<CapCutAudio> audios;
+                for (const AudioCue &cue : segments) {
+                    CapCutAudio audio;
+                    audio.url = cue.url;
+                    audio.startUs = cue.startMs * 1000;
+                    audio.endUs = cue.endMs * 1000;
+                    audio.durationUs = cue.durationMs * 1000;
+                    audio.volume = cue.volume;
+                    audios.append(audio);
+                }
+                QString bgmError;
+                if (capcut->addAudios(draft, audios, &bgmError)) {
+                    addLog(StudioData::OralStage::Compose,
+                           QStringLiteral("已写入 BGM「%1」%2")
+                               .arg(bgm.name)
+                               .arg(segments.size() > 1
+                                        ? QStringLiteral(" · 循环 %1 段")
+                                              .arg(segments.size())
+                                        : QString()),
+                           StudioData::Tone::Info);
+                } else {
+                    addLog(StudioData::OralStage::Compose,
+                           QStringLiteral("BGM 写入失败，已跳过：%1").arg(bgmError),
+                           StudioData::Tone::Muted);
+                }
+            }
         }
     }
     Q_UNUSED(error);

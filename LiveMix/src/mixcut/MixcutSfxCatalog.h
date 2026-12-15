@@ -20,8 +20,9 @@ struct SfxCatalogEntry
 
 struct ResolvedSfx
 {
+    QString resourceId;
     QString name;
-    QString url;
+    QString url; // 参考地址；写草稿前必须按 resourceId 重新通过 AK/SK 获取
     qint64 durationMs = 0;
     QString usageHint;
 };

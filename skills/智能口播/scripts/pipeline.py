@@ -45,7 +45,6 @@ MAX_SFX_COUNT = 8
 RENDER_POLL_SECONDS = 4
 RENDER_TIMEOUT_SECONDS = 30 * 60
 COVER_END_MS = 10
-UPLOAD_CACHE_TTL_MS = 6 * 24 * 60 * 60 * 1000
 ANALYSIS_CACHE_VERSION = 1
 
 
@@ -1217,6 +1216,7 @@ class OralPipeline:
                     ) or 0
                 if duration_ms > 0:
                     audio["bgm"].update({
+                        "resourceId": str(track.get("resourceId", "") or ""),
                         "name": track.get("name", ""),
                         "url": track.get("url", ""),
                         "durationMs": duration_ms,
@@ -1286,6 +1286,7 @@ class OralPipeline:
                         sfx = resolved[category]
                         cue = {
                             "kind": "sfx",
+                            "resourceId": str(sfx.get("resourceId", "") or ""),
                             "name": sfx["name"],
                             "url": sfx["url"],
                             "startMs": int(cues[index].get("startMs", 0)),
@@ -1316,6 +1317,7 @@ class OralPipeline:
                                     continue
                                 item = {
                                     "kind": "sfx",
+                                    "resourceId": str(accent.get("resourceId", "") or ""),
                                     "name": accent["name"],
                                     "url": accent["url"],
                                     "startMs": int(cue.get("startMs", 0)),
@@ -1341,6 +1343,7 @@ class OralPipeline:
                         ):
                             audio["sfx"].append({
                                 "kind": "sfx",
+                                "resourceId": str(intro.get("resourceId", "") or ""),
                                 "name": intro["name"],
                                 "url": intro["url"],
                                 "startMs": 300,
@@ -1381,35 +1384,6 @@ class OralPipeline:
         except OSError as error:
             raise PipelineError(f"无法写入剪辑计划：{error}")
 
-    def _source_upload_cache_path(self) -> str:
-        return os.path.join(self.options.cache_dir, "source_upload.json")
-
-    def _read_source_upload_cache(self, fingerprint: str) -> str:
-        payload = util.read_json(self._source_upload_cache_path())
-        if not isinstance(payload, dict):
-            return ""
-        if str(payload.get("fingerprint", "")) != fingerprint:
-            return ""
-        saved_at = util.optional_int(payload.get("savedAt"), 0)
-        if saved_at <= 0 or util.current_ms() - saved_at > UPLOAD_CACHE_TTL_MS:
-            return ""
-        return str(payload.get("url", "")).strip()
-
-    def _write_source_upload_cache(self, fingerprint: str, url: str) -> None:
-        try:
-            util.write_json_atomic(
-                self._source_upload_cache_path(),
-                {
-                    "fingerprint": fingerprint,
-                    "url": url,
-                    "savedAt": util.current_ms(),
-                },
-                indent=4,
-                sort_keys=True,
-            )
-        except OSError:
-            pass
-
     def _compose(self, edit_plan: Dict[str, Any]) -> None:
         canvas = edit_plan["canvas"]
         self._log(STAGE_COMPOSE, "正在创建剪映草稿…", "info")
@@ -1422,26 +1396,17 @@ class OralPipeline:
             "info",
         )
 
-        # 口播视频：整段放在 V1，保留原声。
-        fingerprint = util.file_fingerprint(edit_plan["sourcePath"])
-        source_url = self._read_source_upload_cache(fingerprint)
-        from_cache = bool(source_url)
-        if from_cache:
-            self._log(
-                STAGE_COMPOSE,
-                "复用 6 天内已上传的口播视频，跳过重复上传",
-                "ok",
-            )
-        else:
-            self._log(
-                STAGE_COMPOSE,
-                "正在上传口播视频（%s）…"
-                % util.format_file_size(os.path.getsize(edit_plan["sourcePath"])),
-                "info",
-            )
-            source_url = capcut.upload_file(
-                edit_plan["sourcePath"], self.options.api_key
-            )
+        # 口播视频：整段放在 V1，保留原声。上传后的临时地址有时效，
+        # 每次成片都重新上传，不跨任务复用旧 URL。
+        self._log(
+            STAGE_COMPOSE,
+            "正在上传口播视频（%s）…"
+            % util.format_file_size(os.path.getsize(edit_plan["sourcePath"])),
+            "info",
+        )
+        source_url = capcut.upload_file(
+            edit_plan["sourcePath"], self.options.api_key
+        )
         source_video = {
             "url": source_url,
             "width": edit_plan["sourceWidth"],
@@ -1466,27 +1431,8 @@ class OralPipeline:
             capcut.add_videos(
                 draft["url"], [source_video], scale, scale, 1.0, 0, 0
             )
-            added = True
-        except capcut.CapCutError:
-            added = False
-        if not added and from_cache:
-            self._log(
-                STAGE_COMPOSE,
-                "缓存的口播视频地址已失效，正在重新上传…",
-                "muted",
-            )
-            from_cache = False
-            source_url = capcut.upload_file(
-                edit_plan["sourcePath"], self.options.api_key
-            )
-            source_video["url"] = source_url
-            capcut.add_videos(
-                draft["url"], [source_video], scale, scale, 1.0, 0, 0
-            )
-        elif not added:
-            raise PipelineError("口播视频写入失败。")
-        if not from_cache:
-            self._write_source_upload_cache(fingerprint, source_url)
+        except capcut.CapCutError as error:
+            raise PipelineError(f"口播视频写入失败：{error}")
         self._log(STAGE_COMPOSE, "口播视频已写入 V1 轨", "ok")
 
         self._log(STAGE_COMPOSE, "正在预处理并写入 B-Roll…", "info")
@@ -2127,57 +2073,113 @@ class OralPipeline:
     def _add_audio_tracks(self, edit_plan: Dict[str, Any],
                           draft: Dict[str, str]) -> None:
         audio = edit_plan["audio"]
+        # 素材服务签名 URL 只有 24 小时有效期：写轨前按 resourceId 实时重新
+        # 通过 AK/SK 获取最新地址，绝不使用旧计划/上一轮成片保存的 URL。
         if audio.get("sfxEnabled") and audio.get("sfx"):
-            sfx_infos = [{
-                "url": cue["url"],
-                "startUs": int(cue["startMs"]) * 1000,
-                "endUs": int(cue["endMs"]) * 1000,
-                "durationUs": max(0, int(cue.get("durationMs", 0))) * 1000,
-                "volume": float(cue.get("volume", SFX_VOLUME)),
-            } for cue in audio["sfx"]]
-            try:
-                capcut.add_audios(draft["url"], sfx_infos)
-                self._log(
-                    STAGE_COMPOSE,
-                    f"已写入 {len(sfx_infos)} 处音效",
-                    "info",
-                )
-            except Exception as error:
-                self._log(
-                    STAGE_COMPOSE,
-                    f"音效写入失败，已跳过：{error}",
-                    "muted",
-                )
+            sfx_infos: List[Dict[str, Any]] = []
+            fresh_catalog: Optional[List[Dict[str, Any]]] = None
+            for cue in audio["sfx"]:
+                rid = str(cue.get("resourceId", "") or "").strip()
+                fresh_url = ""
+                try:
+                    if rid:
+                        fresh_url = assets.resource_url(rid)
+                    else:
+                        if fresh_catalog is None:
+                            fresh_catalog = assets.list_sfx()
+                        for item in fresh_catalog:
+                            if item.get("name") == cue.get("name"):
+                                fresh_url = str(item.get("url", "") or "")
+                                cue["resourceId"] = str(item.get("resourceId", "") or "")
+                                break
+                        if not fresh_url:
+                            raise assets.AssetsError("音效目录中找不到同名资源")
+                except Exception as error:
+                    self._log(
+                        STAGE_COMPOSE,
+                        f"音效「{cue.get('name', '')}」地址重新获取失败，已跳过：{error}",
+                        "muted",
+                    )
+                    continue
+                cue["url"] = fresh_url
+                sfx_infos.append({
+                    "url": fresh_url,
+                    "startUs": int(cue["startMs"]) * 1000,
+                    "endUs": int(cue["endMs"]) * 1000,
+                    "durationUs": max(0, int(cue.get("durationMs", 0))) * 1000,
+                    "volume": float(cue.get("volume", SFX_VOLUME)),
+                })
+            if sfx_infos:
+                try:
+                    capcut.add_audios(draft["url"], sfx_infos)
+                    self._log(
+                        STAGE_COMPOSE,
+                        f"已写入 {len(sfx_infos)} 处音效",
+                        "info",
+                    )
+                except Exception as error:
+                    self._log(
+                        STAGE_COMPOSE,
+                        f"音效写入失败，已跳过：{error}",
+                        "muted",
+                    )
 
         bgm = audio.get("bgm") or {}
-        if audio.get("bgmEnabled") and bgm.get("url"):
-            segments = self._build_bgm_segments(
-                bgm, int(edit_plan["durationMs"])
-            )
-            bgm_infos = [{
-                "url": cue["url"],
-                "startUs": int(cue["startMs"]) * 1000,
-                "endUs": int(cue["endMs"]) * 1000,
-                "durationUs": int(cue.get("durationMs", 0)) * 1000,
-                "volume": float(cue.get("volume", BGM_VOLUME)),
-            } for cue in segments]
+        has_bgm = bool(
+            bgm.get("resourceId") or bgm.get("url") or bgm.get("name")
+        )
+        if audio.get("bgmEnabled") and has_bgm:
+            fresh_url = ""
+            rid = str(bgm.get("resourceId", "") or "").strip()
             try:
-                capcut.add_audios(draft["url"], bgm_infos)
-                self._log(
-                    STAGE_COMPOSE,
-                    "已写入 BGM「%s」%s"
-                    % (
-                        bgm.get("name", ""),
-                        f" · 循环 {len(segments)} 段" if len(segments) > 1 else "",
-                    ),
-                    "info",
-                )
+                if rid:
+                    fresh_url = assets.resource_url(rid)
+                else:
+                    track = assets.random_bgm()
+                    fresh_url = str(track.get("url", "") or "").strip()
+                    if not fresh_url:
+                        raise assets.AssetsError("素材服务返回空地址")
+                    bgm["resourceId"] = str(track.get("resourceId", "") or "")
+                    if track.get("name"):
+                        bgm["name"] = track.get("name")
+                    if int(track.get("durationMs", 0) or 0) > 0:
+                        bgm["durationMs"] = int(track.get("durationMs", 0) or 0)
             except Exception as error:
                 self._log(
                     STAGE_COMPOSE,
-                    f"BGM 写入失败，已跳过：{error}",
+                    f"背景音乐地址重新获取失败，已跳过：{error}",
                     "muted",
                 )
+            if fresh_url:
+                bgm["url"] = fresh_url
+                segments = self._build_bgm_segments(
+                    bgm, int(edit_plan["durationMs"])
+                )
+                bgm_infos = [{
+                    "url": cue["url"],
+                    "startUs": int(cue["startMs"]) * 1000,
+                    "endUs": int(cue["endMs"]) * 1000,
+                    "durationUs": int(cue.get("durationMs", 0)) * 1000,
+                    "volume": float(cue.get("volume", BGM_VOLUME)),
+                } for cue in segments]
+                try:
+                    capcut.add_audios(draft["url"], bgm_infos)
+                    self._log(
+                        STAGE_COMPOSE,
+                        "已写入 BGM「%s」%s"
+                        % (
+                            bgm.get("name", ""),
+                            f" · 循环 {len(segments)} 段"
+                            if len(segments) > 1 else "",
+                        ),
+                        "info",
+                    )
+                except Exception as error:
+                    self._log(
+                        STAGE_COMPOSE,
+                        f"BGM 写入失败，已跳过：{error}",
+                        "muted",
+                    )
 
     # ------------------------------------------------------------------
     # 渲染与结果

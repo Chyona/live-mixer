@@ -1,11 +1,12 @@
 #pragma once
 
 // 文件作用：直播切片流水线（工作线程任务）。
-// 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 从 MP4 提取 MP3 →
-// 整片提交一次 ASR（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
+// 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 流式抽取对齐 PCM 并按样本
+// 分片（每片 30 分钟、两侧上下文重叠、静音优先切点）→ 逐片提交 ASR（分片级
+// 缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间合并为
+// 全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
 // 30 分钟的若干段调用 LLM 选片（返回句段索引）→ 合并相邻句段 →
 // ffmpeg 裁剪 → 拼接到同一条剪映草稿。
-// ASR 不再拆段；网关同步返回完整转写稿，等待过程由过程页按阶段与估算进度展示。
 // 该对象会被移动到独立 QThread 中执行，通过信号把进度传回界面线程。
 
 #include "../api/CapCutMateClient.h"
@@ -60,7 +61,8 @@ struct LiveClipRequest
 struct SfxCategory
 {
     QString name;
-    QString url;
+    QString resourceId;
+    QString url; // 仅作为参考；写入草稿前必须用 resourceId 重新通过 AK/SK 获取
     qint64 durationMs = 0;
     QString usageHint;
 };
@@ -121,8 +123,7 @@ private:
                                LlmClient *llm, HttpClient *http,
                                const QString &inputPath,
                                const SelectedProject &project, int index,
-                               double speed, const QVector<SfxCategory> &sfxCategories,
-                               QString *error);
+                               double speed, QString *error);
 
     // 裁剪统一使用本地 MP4：HLS 录像优先复用已有 MP4，必要时无损转封装。
     QString resolveDraftInputPath(const MediaSource &source, QString *error);

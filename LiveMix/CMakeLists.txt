@@ -131,6 +131,8 @@ qt_add_executable(LiveMixStudio
 
     src/media/AudioDenoiser.h
     src/media/AudioDenoiser.cpp
+    src/media/AsrAudioChunker.h
+    src/media/AsrAudioChunker.cpp
     src/media/FfmpegLocator.h
     src/media/FfmpegLocator.cpp
     src/media/FfmpegUtils.h
