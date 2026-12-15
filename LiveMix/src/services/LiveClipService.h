@@ -6,7 +6,7 @@
 // （分片级缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间
 // 合并为全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
 // 30 分钟的若干段，最多 3 段并发调用 LLM 选片（返回句段索引）→ 合并相邻句段 →
-// ffmpeg 裁剪 → 拼接到同一条剪映草稿。
+// ffmpeg 裁剪 → 最多 3 条并发上传并生成剪映草稿，落库统一在服务线程完成。
 // 该对象会被移动到独立 QThread 中执行，通过信号把进度传回界面线程。
 
 #include "../api/CapCutMateClient.h"
@@ -116,13 +116,14 @@ private:
     QString sanitizeDescription(const QString &raw) const;
     QStringList sanitizeTopics(const QStringList &raw) const;
 
-    // llm 用于「中英文双字幕」时按需翻译字幕，可为空（为空时跳过英文轨）。
-    // http 复用任务级连接，供素材服务随机 BGM 使用。
-    bool createDraftForProject(MediaRepository *repository, CapCutMateClient *capcut,
-                               LlmClient *llm, HttpClient *http,
-                               const QString &inputPath,
+    // 可在独立工作线程并发调用；每路传入各自线程创建的 capcut / llm / http，
+    // 步骤事件通过队列投递回服务线程，返回待落库的草稿记录；落库与 draftCreated
+    // 由服务线程统一完成。
+    bool createDraftForProject(CapCutMateClient *capcut, LlmClient *llm,
+                               HttpClient *http, const QString &inputPath,
                                const SelectedProject &project, int index,
-                               double speed, QString *error);
+                               double speed, ClipDraft *draftRecord,
+                               QString *error);
 
     // 裁剪统一使用本地 MP4：HLS 录像优先复用已有 MP4，必要时无损转封装。
     QString resolveDraftInputPath(const MediaSource &source, QString *error);

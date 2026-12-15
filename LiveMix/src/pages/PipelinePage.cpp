@@ -4774,12 +4774,12 @@ public:
         auto *stripLayout = new QHBoxLayout(strip);
         stripLayout->setContentsMargins(kSidePadding, 0, kSidePadding, 0);
         stripLayout->setSpacing(7);
-        m_headerTitle = Ui::label(QStringLiteral("0 条切片依次生成"), 12, 500,
+        m_headerTitle = Ui::label(QStringLiteral("0 条切片并行生成"), 12, 500,
                                   Theme::Text2, strip);
         stripLayout->addWidget(m_headerTitle);
         auto *dot1 = Ui::label(QStringLiteral("·"), 11, 400, Theme::BorderStrong, strip);
         stripLayout->addWidget(dot1);
-        m_concurrency = Ui::label(QStringLiteral("逐条执行"), 10, 400, Theme::Text3,
+        m_concurrency = Ui::label(QStringLiteral("最多 3 条并行"), 10, 400, Theme::Text3,
                                   strip);
         stripLayout->addWidget(m_concurrency);
         auto *dot2 = Ui::label(QStringLiteral("·"), 11, 400, Theme::BorderStrong, strip);
@@ -4882,7 +4882,7 @@ public:
         detailTop->addWidget(m_detailTitle, 1);
         detailTitleLayout->addLayout(detailTop);
         m_detailMeta = monoLabel(
-            QStringLiteral("AI 选片完成后，会在这里逐条生成剪映草稿。"), 9,
+            QStringLiteral("AI 选片完成后，会在这里最多 3 条并行生成剪映草稿。"), 9,
             Theme::Text3, detailHeader);
         detailTitleLayout->addWidget(m_detailMeta);
         detailHeaderLayout->addLayout(detailTitleLayout, 1);
@@ -5220,7 +5220,7 @@ private:
     {
         const int done = doneCount();
         const int saved = savedCount();
-        m_headerTitle->setText(QStringLiteral("%1 条切片依次生成").arg(m_count));
+        m_headerTitle->setText(QStringLiteral("%1 条切片并行生成").arg(m_count));
         m_doneValue->setText(QStringLiteral("%1/%2").arg(done).arg(m_count));
         m_savedValue->setText(QStringLiteral("%1/%2").arg(saved).arg(m_count));
         m_readyLabel->setText(QStringLiteral("%1 / %2 条就绪").arg(done).arg(m_count));
@@ -5237,7 +5237,7 @@ private:
             m_detailIndex->setText(QStringLiteral("01 / 01"));
             m_detailTitle->setText(QStringLiteral("等待生成剪映草稿"));
             m_detailMeta->setText(
-                QStringLiteral("AI 选片完成后，会在这里逐条生成剪映草稿。"));
+                QStringLiteral("AI 选片完成后，会在这里最多 3 条并行生成剪映草稿。"));
             m_detailTag->setText(QStringLiteral("排队中"));
             m_detailTag->setStyle(Theme::Text3, Qt::transparent, Theme::Border);
             m_detailProgress->setValue(0);
@@ -5879,8 +5879,9 @@ void PipelinePage::handleEvent(const PipelineUi::Event &event)
             } else if (failedStage == PipelineUi::StageKey::Select) {
                 m_selectPanel->setFailed(m_errorMessage);
             } else {
-                m_draftPanel->setFailed(m_draftPanel->activeIndex() + 1,
-                                        m_errorMessage);
+                // 并发创建时失败行已由 DraftStep Failed 事件标记，不再按当前
+                // 选中行重复标记，避免标错其他仍在生成中的草稿。
+                m_draftPanel->setFailed(0, m_errorMessage);
             }
             m_savedDrafts = m_draftPanel->savedCount();
             setFocusStage(int(failedStage));
@@ -6206,10 +6207,10 @@ QString PipelinePage::footerText() const
                    : QStringLiteral("正在读稿并建立候选池");
     }
     if (m_finishedDrafts > 0) {
-        return QStringLiteral("%1 条草稿已就绪，其余依次生成中")
+        return QStringLiteral("%1 条草稿已就绪，其余并行生成中")
             .arg(m_finishedDrafts);
     }
-    return QStringLiteral("%1 条草稿依次生成，保存到本地草稿库")
+    return QStringLiteral("%1 条草稿并行生成，保存到本地草稿库")
         .arg(m_draftPanel->total());
 }
 

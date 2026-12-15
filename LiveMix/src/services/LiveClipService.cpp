@@ -4,7 +4,7 @@
 // 选片策略：指定成片数量 N 时，把素材按 N 均分为等长时间窗，每个窗口生成
 // 一条成片（窗口时长 = 总时长 / N，条数范围保证其落在 5–30 分钟）；自动模式
 // 按每条最多 30 分钟素材取最少条数。切点尽量落在句号上。
-// ASR 分片 2 小时、最多 5 段并发提交；LLM 选片最多 3 段并发提交；
+// ASR 分片 2 小时、最多 5 段并发提交；LLM 选片与草稿创建各最多 3 路并发；
 // 遇到服务端限流（429 / 限流文案）时按指数退避 + 抖动重试。
 // 模型返回句段索引与标题/描述/话题，再把选中句段合并、裁剪并拼成一条草稿。
 // 平台去重开启时，主轨每段随机放大，并在主视频与字幕之间叠低透明度随机图片。
@@ -62,6 +62,8 @@ constexpr qint64 kAsrChunkTargetDurationMs = 2LL * 60 * 60 * 1000;
 constexpr int kMaxConcurrentAsrChunks = 5;
 // LLM 选片（按成片窗口）并发提交上限。
 constexpr int kMaxConcurrentLlmSelections = 3;
+// 选片完成后，并发裁剪、上传并创建剪映草稿的上限。
+constexpr int kMaxConcurrentDraftBuilds = 3;
 
 // 限流/瞬时错误退避：指数增长 + 抖动，服务端返回 Retry-After 时优先遵守。
 constexpr int kAsrMaxTransientAttempts = 5;
@@ -1512,9 +1514,6 @@ void LiveClipService::run()
         return;
     }
 
-    HttpClient http;
-    CapCutMateClient capcut(&http);
-
     // ---- 第一步：ASR 转写（命中缓存时不重复计费） --------------------------
     // 音频从本地 MP4 提取；缓存指纹仍使用录制源，重新合成 MP4 不会触发重新识别。
     AsrTranscript transcript;
@@ -1594,7 +1593,6 @@ void LiveClipService::run()
     emit pipelineEvent(selectPlan);
 
     // ---- 第二步：最多 3 段并发调用 LLM；每段不超过 30 分钟，长转写按总时长均衡切分 ----
-    LlmClient llm(&http);
     QVector<SelectedProject> projects;
     projects.reserve(targetTotal);
     qint64 totalCompletionTokens = 0;
@@ -2016,61 +2014,247 @@ void LiveClipService::run()
     selectFinished.text = QStringLiteral("已锁定 %1 条切片").arg(projects.size());
     emit pipelineEvent(selectFinished);
 
-    // ---- 第三步：裁剪、上传并生成剪映草稿 -----------------------------------
+    // ---- 第三步：最多 3 条并发裁剪、上传并生成剪映草稿 -----------------------
+    const int draftCount = projects.size();
     PipelineUi::Event draftPlan;
     draftPlan.type = PipelineUi::EventType::DraftPlan;
-    draftPlan.count = projects.size();
-    draftPlan.candidates.reserve(projects.size());
-    for (int i = 0; i < projects.size(); ++i) {
+    draftPlan.count = draftCount;
+    draftPlan.candidates.reserve(draftCount);
+    for (int i = 0; i < draftCount; ++i) {
         draftPlan.candidates.append(candidateFromProject(projects.at(i), i + 1));
     }
     emit pipelineEvent(draftPlan);
 
-    for (int i = 0; i < projects.size(); ++i) {
-        const SelectedProject &project = projects.at(i);
-        const QString displayTitle =
-            project.title.isEmpty() ? QStringLiteral("直播切片") : project.title;
-
-        PipelineUi::Event draftStarted;
-        draftStarted.type = PipelineUi::EventType::DraftStarted;
-        draftStarted.index = i + 1;
-        draftStarted.count = projects.size();
-        draftStarted.candidates.append(candidateFromProject(project, i + 1));
-        emit pipelineEvent(draftStarted);
-
-        emit progress(2,
-                      QStringLiteral("正在生成第 %1/%2 条草稿：%3")
-                          .arg(i + 1)
-                          .arg(projects.size())
-                          .arg(displayTitle),
-                      100 * i / projects.size());
+    struct DraftTaskState
+    {
+        int index = 0; // projects 下标（0-based）
+        double speed = 1.0;
+        bool started = false;
+        bool completed = false;
+        bool ok = false;
+        QString error;
+        ClipDraft record;
+        QThread *thread = nullptr;
+    };
+    QVector<DraftTaskState> draftStates;
+    draftStates.resize(draftCount);
+    for (int i = 0; i < draftCount; ++i) {
+        draftStates[i].index = i;
         // 成片倍速：自动模式下每条成片在 1.0×–1.5× 内独立随机。
         // 跳过 1.00×，避免抽到原速让「自动倍速」看起来没有生效。
         const double speed = m_request.speedAuto
             ? 1.05 + 0.01 * QRandomGenerator::global()->bounded(46)
             : qBound(0.5, m_request.fixedSpeed, 2.0);
+        draftStates[i].speed = speed;
         qInfo() << "Draft" << i + 1 << "playback speed:" << speed
                 << "auto:" << m_request.speedAuto;
-        if (!createDraftForProject(&repository, &capcut, &llm, &http, draftInputPath,
-                                   project, i, speed, &error)) {
-            emit finished(false, QStringLiteral("第 %1 条草稿生成失败：%2")
-                                      .arg(i + 1)
-                                      .arg(error));
+    }
+
+    QVector<QThread *> draftThreads;
+    int nextDraftToStart = 0;
+    int activeDraftTasks = 0;
+    int completedDraftCount = 0;
+    bool draftFailed = false;
+    QString draftError;
+    int failedDraftIndex = -1;
+    int lastDraftPercent = 0;
+
+    const auto emitDraftProgress = [&](int percent, const QString &message) {
+        lastDraftPercent = qBound(0, qMax(lastDraftPercent, percent), 100);
+        emit progress(2, message, lastDraftPercent);
+    };
+
+    const auto emitDraftStep = [this](int draftIndex, int step,
+                                      PipelineUi::StepStatus status, int percent,
+                                      const QString &detail, qint64 durationMs) {
+        PipelineUi::Event event;
+        event.type = PipelineUi::EventType::DraftStep;
+        event.index = draftIndex + 1;
+        event.step = step;
+        event.status = static_cast<int>(status);
+        event.percent = qBound(0, percent, 100);
+        event.detail = detail;
+        event.durationMs = durationMs;
+        emit pipelineEvent(event);
+    };
+
+    std::function<void(int)> startDraftTask;
+    std::function<void(int, bool, QString, ClipDraft)> handleDraftOutcome;
+    const auto postDraftOutcome =
+        [this, &handleDraftOutcome](int taskIndex, bool ok, QString error,
+                                    ClipDraft record) {
+        QMetaObject::invokeMethod(
+            this,
+            [&handleDraftOutcome, taskIndex, ok, error = std::move(error),
+             record = std::move(record)]() mutable {
+                handleDraftOutcome(taskIndex, ok, std::move(error),
+                                   std::move(record));
+            },
+            Qt::QueuedConnection);
+    };
+
+    startDraftTask = [&](int taskIndex) {
+        DraftTaskState &state = draftStates[taskIndex];
+        if (state.started || draftFailed) {
             return;
         }
+        state.started = true;
+        ++activeDraftTasks;
+        const int index = state.index;
+        const double speed = state.speed;
+        const SelectedProject &project = projects.at(index);
+        const QString displayTitle =
+            project.title.isEmpty() ? QStringLiteral("直播切片") : project.title;
 
-        PipelineUi::Event draftFinished;
-        draftFinished.type = PipelineUi::EventType::DraftFinished;
-        draftFinished.index = i + 1;
-        draftFinished.count = projects.size();
-        emit pipelineEvent(draftFinished);
+        PipelineUi::Event draftStarted;
+        draftStarted.type = PipelineUi::EventType::DraftStarted;
+        draftStarted.index = index + 1;
+        draftStarted.count = draftCount;
+        draftStarted.candidates.append(candidateFromProject(project, index + 1));
+        emit pipelineEvent(draftStarted);
+        emitDraftProgress(100 * completedDraftCount / qMax(1, draftCount),
+                          QStringLiteral("正在生成第 %1/%2 条草稿：%3")
+                              .arg(index + 1)
+                              .arg(draftCount)
+                              .arg(displayTitle));
 
-        emit progress(2,
-                      QStringLiteral("第 %1/%2 条草稿已生成：%3")
-                          .arg(i + 1)
-                          .arg(projects.size())
-                          .arg(displayTitle),
-                      100 * (i + 1) / projects.size());
+        const SelectedProject *projectPtr = &project;
+        const QString inputPathCopy = draftInputPath;
+        QThread *thread = QThread::create(
+            [this, taskIndex, index, speed, projectPtr, inputPathCopy,
+             &postDraftOutcome]() {
+                // 每条草稿使用独立网络客户端，避免跨线程共享 QNetworkAccessManager。
+                HttpClient workerHttp;
+                CapCutMateClient workerCapcut(&workerHttp);
+                LlmClient workerLlm(&workerHttp);
+                ClipDraft record;
+                QString error;
+                const bool ok = createDraftForProject(
+                    &workerCapcut, &workerLlm, &workerHttp, inputPathCopy,
+                    *projectPtr, index, speed, &record, &error);
+                postDraftOutcome(taskIndex, ok, error, record);
+            });
+        state.thread = thread;
+        draftThreads.append(thread);
+        thread->start();
+    };
+
+    handleDraftOutcome = [&](int taskIndex, bool ok, QString error,
+                             ClipDraft record) {
+        DraftTaskState &state = draftStates[taskIndex];
+        if (state.completed) {
+            return;
+        }
+        state.completed = true;
+        --activeDraftTasks;
+        const int index = state.index;
+        const SelectedProject &project = projects.at(index);
+        const QString displayTitle =
+            project.title.isEmpty() ? QStringLiteral("直播切片") : project.title;
+
+        if (ok) {
+            // 第 5 步「保存草稿记录」在服务线程执行，数据库连接不跨线程。
+            emitDraftStep(index, 5, PipelineUi::StepStatus::Running, 0,
+                          QStringLiteral("保存草稿记录"), 0);
+            QElapsedTimer saveClock;
+            saveClock.start();
+            record.createdAtMs = QDateTime::currentMSecsSinceEpoch();
+            QString saveError;
+            const qint64 rowId = repository.addClipDraft(record, &saveError);
+            if (rowId < 0) {
+                const QString detail = saveError.isEmpty()
+                    ? QStringLiteral("保存草稿记录失败")
+                    : saveError;
+                emitDraftStep(index, 5, PipelineUi::StepStatus::Failed, 0, detail,
+                              saveClock.elapsed());
+                state.ok = false;
+                state.error = detail;
+                if (!draftFailed) {
+                    draftFailed = true;
+                    draftError = detail;
+                    failedDraftIndex = index;
+                }
+            } else {
+                emitDraftStep(index, 5, PipelineUi::StepStatus::Done, 100,
+                              QStringLiteral("草稿已保存 · 可在成片结果中打开"),
+                              saveClock.elapsed());
+                state.ok = true;
+                state.record = record;
+                emit draftCreated(rowId);
+                ++completedDraftCount;
+                PipelineUi::Event draftFinished;
+                draftFinished.type = PipelineUi::EventType::DraftFinished;
+                draftFinished.index = index + 1;
+                draftFinished.count = draftCount;
+                emit pipelineEvent(draftFinished);
+                emitDraftProgress(
+                    100 * completedDraftCount / qMax(1, draftCount),
+                    QStringLiteral("第 %1/%2 条草稿已生成：%3")
+                        .arg(index + 1)
+                        .arg(draftCount)
+                        .arg(displayTitle));
+            }
+        } else {
+            state.ok = false;
+            state.error = error.isEmpty() ? QStringLiteral("草稿生成失败") : error;
+            if (!draftFailed) {
+                draftFailed = true;
+                draftError = state.error;
+                failedDraftIndex = index;
+            }
+            qWarning() << "Draft creation failed:" << index + 1 << state.error;
+        }
+
+        // 任一条失败后不再启动排队中的草稿；已在途的草稿完成后仍正常保存。
+        if (!draftFailed) {
+            while (nextDraftToStart < draftStates.size()
+                   && activeDraftTasks < kMaxConcurrentDraftBuilds) {
+                startDraftTask(nextDraftToStart);
+                ++nextDraftToStart;
+            }
+        }
+    };
+
+    while (nextDraftToStart < draftStates.size()
+           && activeDraftTasks < kMaxConcurrentDraftBuilds) {
+        startDraftTask(nextDraftToStart);
+        ++nextDraftToStart;
+    }
+
+    const auto allDraftsDone = [&]() {
+        if (activeDraftTasks > 0) {
+            return false;
+        }
+        return draftFailed || nextDraftToStart >= draftStates.size();
+    };
+    if (!allDraftsDone()) {
+        QEventLoop loop;
+        QTimer poll;
+        poll.setInterval(50);
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (allDraftsDone()) {
+                loop.quit();
+            }
+        });
+        poll.start();
+        loop.exec();
+    }
+    for (QThread *thread : draftThreads) {
+        if (!thread) {
+            continue;
+        }
+        thread->wait();
+        delete thread;
+    }
+    draftThreads.clear();
+
+    if (draftFailed) {
+        const int safeIndex = qBound(0, failedDraftIndex, int(projects.size()) - 1);
+        emit finished(false,
+                      QStringLiteral("第 %1 条草稿生成失败：%2")
+                          .arg(safeIndex + 1)
+                          .arg(draftError));
+        return;
     }
 
     qInfo() << "Live clip job finished, drafts:" << projects.size();
@@ -2791,17 +2975,50 @@ QString LiveClipService::resolveDraftInputPath(const MediaSource &source,
     return mp4Path;
 }
 
-bool LiveClipService::createDraftForProject(MediaRepository *repository,
-                                            CapCutMateClient *capcut, LlmClient *llm,
-                                            HttpClient *http, const QString &inputPath,
+bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
+                                            LlmClient *llm, HttpClient *http,
+                                            const QString &inputPath,
                                             const SelectedProject &project, int index,
-                                            double speed, QString *error)
+                                            double speed, ClipDraft *draftRecord,
+                                            QString *error)
 {
     const double boundedSpeed = qBound(0.5, speed, 2.0);
+
+    // 草稿生成的过程页按真实执行顺序拆成 6 步；每步开始/结束时上报，
+    // 单次接口调用没有内部进度，用 0/100 表示开始与完成。
+    // 本函数可在工作线程并发执行：步骤事件通过队列投递回服务线程再发射。
+    QElapsedTimer stepClock;
+    auto emitStep = [this, index, &stepClock](int step, PipelineUi::StepStatus status,
+                                              int percent, const QString &detail) {
+        PipelineUi::Event event;
+        event.type = PipelineUi::EventType::DraftStep;
+        event.index = index + 1;
+        event.step = step;
+        event.status = static_cast<int>(status);
+        event.percent = qBound(0, percent, 100);
+        event.detail = detail;
+        event.durationMs = stepClock.isValid() ? stepClock.elapsed() : 0;
+        QMetaObject::invokeMethod(
+            this, [this, event]() { emit pipelineEvent(event); },
+            Qt::QueuedConnection);
+    };
+    auto emitFailure = [&](int step, const QString &fallback) {
+        emitStep(step, PipelineUi::StepStatus::Failed, 0,
+                 (error && !error->isEmpty()) ? *error : fallback);
+    };
+
     if (project.ranges.isEmpty()) {
         if (error) {
             *error = QStringLiteral("成片没有可用的视频片段。");
         }
+        emitFailure(0, QStringLiteral("视频裁剪失败"));
+        return false;
+    }
+    if (!draftRecord) {
+        if (error) {
+            *error = QStringLiteral("草稿记录输出为空。");
+        }
+        emitFailure(5, QStringLiteral("保存草稿记录失败"));
         return false;
     }
 
@@ -2816,26 +3033,6 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
     int canvasWidth = kLandscapeCanvasWidth;
     int canvasHeight = kLandscapeCanvasHeight;
     bool hasCanvasSize = false;
-
-    // 草稿生成的过程页按真实执行顺序拆成 6 步；每步开始/结束时上报，
-    // 单次接口调用没有内部进度，用 0/100 表示开始与完成。
-    QElapsedTimer stepClock;
-    auto emitStep = [this, index, &stepClock](int step, PipelineUi::StepStatus status,
-                                              int percent, const QString &detail) {
-        PipelineUi::Event event;
-        event.type = PipelineUi::EventType::DraftStep;
-        event.index = index + 1;
-        event.step = step;
-        event.status = static_cast<int>(status);
-        event.percent = qBound(0, percent, 100);
-        event.detail = detail;
-        event.durationMs = stepClock.isValid() ? stepClock.elapsed() : 0;
-        emit pipelineEvent(event);
-    };
-    auto emitFailure = [&](int step, const QString &fallback) {
-        emitStep(step, PipelineUi::StepStatus::Failed, 0,
-                 (error && !error->isEmpty()) ? *error : fallback);
-    };
 
     // 字幕先按标点断句，并优先用 ASR 词级时间线得到每条字幕的绝对时间。
     QVector<TimedCaption> timedCaptions;
@@ -3564,9 +3761,8 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
     }
     emitStep(4, PipelineUi::StepStatus::Done, 100, captionDetail);
 
-    // 5. 只落库草稿信息；用户点击「打开草稿文件夹」时才下载草稿文件。
-    stepClock.restart();
-    emitStep(5, PipelineUi::StepStatus::Running, 0, QStringLiteral("保存草稿记录"));
+    // 5. 组装草稿记录；落库与 draftCreated 由服务线程统一完成，避免多个
+    //    工作线程共用或并发打开同一数据库连接。临时切片在构建完成后清理。
     ClipDraft record;
     record.sourceId = m_request.sourceId;
     record.draftId = draft.draftId;
@@ -3580,16 +3776,7 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
     record.sourceStartMs = project.ranges.first().startMs;
     record.sourceEndMs = project.ranges.last().endMs;
     record.durationMs = offsetMs;
-    record.createdAtMs = QDateTime::currentMSecsSinceEpoch();
-
-    const qint64 rowId = repository->addClipDraft(record, error);
-    if (rowId < 0) {
-        emitFailure(5, QStringLiteral("保存草稿记录失败"));
-        return false;
-    }
-    emitStep(5, PipelineUi::StepStatus::Done, 100,
-             QStringLiteral("草稿已保存 · 可在成片结果中打开"));
-    emit draftCreated(rowId);
+    *draftRecord = record;
 
     for (const QString &clipPath : clipPaths) {
         QFile::remove(clipPath);
