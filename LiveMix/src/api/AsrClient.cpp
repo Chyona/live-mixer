@@ -60,8 +60,15 @@ QString AsrClient::modelName()
 
 bool AsrClient::transcribe(const QString &audioUrl, const QString &gatewayBaseUrl,
                            const QString &apiKey, AsrTranscript *transcript,
-                           QString *error)
+                           QString *error, int *httpStatus, int *retryAfterMs,
+                           const std::function<bool()> &shouldAbort)
 {
+    if (httpStatus) {
+        *httpStatus = 0;
+    }
+    if (retryAfterMs) {
+        *retryAfterMs = 0;
+    }
     if (!m_http || !transcript) {
         if (error) {
             *error = QStringLiteral("ASR 客户端未初始化。");
@@ -95,7 +102,14 @@ bool AsrClient::transcribe(const QString &audioUrl, const QString &gatewayBaseUr
             {QStringLiteral("response_format"), QStringLiteral("verbose_json")},
             {QStringLiteral("timestamp_granularities[]"), QStringLiteral("word")},
         },
-        QString(), QString(), QByteArray("Bearer ") + apiKey.toUtf8(), kAsrTimeoutMs);
+        QString(), QString(), QByteArray("Bearer ") + apiKey.toUtf8(), kAsrTimeoutMs,
+        shouldAbort);
+    if (httpStatus) {
+        *httpStatus = response.httpStatus;
+    }
+    if (retryAfterMs) {
+        *retryAfterMs = response.retryAfterMs();
+    }
 
     if (!response.isHttpOk() || response.json.contains(QStringLiteral("error"))) {
         if (error) {

@@ -1,6 +1,7 @@
 // 文件作用：同步 HTTP 客户端实现（GET / JSON POST / 文件上传 / 文件下载）。
 #include "HttpClient.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -49,10 +50,34 @@ QJsonObject HttpClient::parseJsonObject(const QByteArray &body)
     return document.object();
 }
 
+int HttpResponse::retryAfterMs(int maxMs) const
+{
+    const QByteArray raw = headers.value(QByteArrayLiteral("retry-after")).trimmed();
+    if (raw.isEmpty()) {
+        return 0;
+    }
+    bool ok = false;
+    const int seconds = raw.toInt(&ok);
+    if (ok) {
+        return qBound(0, seconds * 1000, maxMs);
+    }
+    const QDateTime date =
+        QDateTime::fromString(QString::fromLatin1(raw), Qt::RFC2822Date);
+    if (date.isValid()) {
+        const qint64 waitMs =
+            QDateTime::currentDateTimeUtc().msecsTo(date.toUTC());
+        if (waitMs > 0) {
+            return int(qMin<qint64>(waitMs, maxMs));
+        }
+    }
+    return 0;
+}
+
 HttpResponse HttpClient::waitForReply(QNetworkReply *reply, int timeoutMs,
                                       const std::function<bool()> &shouldAbort)
 {
     HttpResponse response;
+    // 保持既有语义：调用方用 isHttpOk 判断成功，响应头仅作为附加信息。
     QEventLoop loop;
     QTimer timer;
     QTimer abortTimer;
@@ -88,6 +113,10 @@ HttpResponse HttpClient::waitForReply(QNetworkReply *reply, int timeoutMs,
     response.networkOk = reply->error() == QNetworkReply::NoError;
     response.body = reply->readAll();
     response.json = parseJsonObject(response.body);
+    const QList<QByteArray> headerNames = reply->rawHeaderList();
+    for (const QByteArray &name : headerNames) {
+        response.headers.insert(name.toLower(), reply->rawHeader(name));
+    }
     if (!response.networkOk) {
         response.error = timedOut ? QStringLiteral("请求超时（%1 秒）").arg(timeoutMs / 1000)
                                   : reply->errorString();
@@ -118,7 +147,8 @@ HttpResponse HttpClient::getWithHeaders(
 }
 
 HttpResponse HttpClient::postJson(const QUrl &url, const QJsonObject &payload,
-                                  const QByteArray &authorization, int timeoutMs)
+                                  const QByteArray &authorization, int timeoutMs,
+                                  const std::function<bool()> &shouldAbort)
 {
     QNetworkRequest request(url);
     // ContentTypeHeader 只接受 QByteArray；传 QString 会被 Qt 6 忽略并打印
@@ -131,12 +161,13 @@ HttpResponse HttpClient::postJson(const QUrl &url, const QJsonObject &payload,
     applyCommonHeaders(&request);
 
     const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    return waitForReply(m_manager.post(request, body), timeoutMs);
+    return waitForReply(m_manager.post(request, body), timeoutMs, shouldAbort);
 }
 
 HttpResponse HttpClient::postJsonStream(
     const QUrl &url, const QJsonObject &payload, const QByteArray &authorization,
-    int idleTimeoutMs, const std::function<bool(const QByteArray &)> &onChunk)
+    int idleTimeoutMs, const std::function<bool(const QByteArray &)> &onChunk,
+    const std::function<bool()> &shouldAbort)
 {
     HttpResponse response;
 
@@ -154,7 +185,9 @@ HttpResponse HttpClient::postJsonStream(
 
     QEventLoop loop;
     QTimer timer;
+    QTimer abortTimer;
     bool timedOut = false;
+    bool aborted = false;
     bool stoppedAtDone = false;
 
     const auto consume = [&] {
@@ -179,13 +212,26 @@ HttpResponse HttpClient::postJsonStream(
         timedOut = true;
         reply->abort();
     });
+    if (shouldAbort) {
+        abortTimer.setInterval(120);
+        QObject::connect(&abortTimer, &QTimer::timeout, reply, [&] {
+            if (shouldAbort()) {
+                aborted = true;
+                reply->abort();
+            }
+        });
+    }
 
     timer.setSingleShot(true);
     timer.start(idleTimeoutMs);
+    if (shouldAbort) {
+        abortTimer.start();
+    }
     if (!reply->isFinished()) {
         loop.exec();
     }
     timer.stop();
+    abortTimer.stop();
     if (!stoppedAtDone) {
         consume();
     }
@@ -194,11 +240,16 @@ HttpResponse HttpClient::postJsonStream(
         reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     response.networkOk = reply->error() == QNetworkReply::NoError;
     response.json = parseJsonObject(response.body);
+    const QList<QByteArray> headerNames = reply->rawHeaderList();
+    for (const QByteArray &name : headerNames) {
+        response.headers.insert(name.toLower(), reply->rawHeader(name));
+    }
     if (!response.networkOk) {
         response.error = timedOut
                              ? QStringLiteral("请求超时（%1 秒未收到数据）")
                                    .arg(idleTimeoutMs / 1000)
-                             : reply->errorString();
+                             : (aborted ? QStringLiteral("请求已取消")
+                                        : reply->errorString());
     }
 
     reply->deleteLater();
@@ -208,7 +259,8 @@ HttpResponse HttpClient::postJsonStream(
 HttpResponse HttpClient::postMultipart(
     const QUrl &url, const QVector<QPair<QString, QString>> &fields,
     const QString &filePath, const QString &fileMimeType,
-    const QByteArray &authorization, int timeoutMs)
+    const QByteArray &authorization, int timeoutMs,
+    const std::function<bool()> &shouldAbort)
 {
     HttpResponse response;
 
@@ -257,7 +309,7 @@ HttpResponse HttpClient::postMultipart(
     QNetworkReply *reply = m_manager.post(request, multiPart);
     multiPart->setParent(reply); // 请求结束后释放文件与表单
 
-    response = waitForReply(reply, timeoutMs);
+    response = waitForReply(reply, timeoutMs, shouldAbort);
     return response;
 }
 

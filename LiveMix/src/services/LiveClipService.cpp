@@ -4,6 +4,8 @@
 // 选片策略：指定成片数量 N 时，把素材按 N 均分为等长时间窗，每个窗口生成
 // 一条成片（窗口时长 = 总时长 / N，条数范围保证其落在 5–30 分钟）；自动模式
 // 按每条最多 30 分钟素材取最少条数。切点尽量落在句号上。
+// ASR 分片 2 小时、最多 5 段并发提交；LLM 选片最多 3 段并发提交；
+// 遇到服务端限流（429 / 限流文案）时按指数退避 + 抖动重试。
 // 模型返回句段索引与标题/描述/话题，再把选中句段合并、裁剪并拼成一条草稿。
 // 平台去重开启时，主轨每段随机放大，并在主视频与字幕之间叠低透明度随机图片。
 #include "LiveClipService.h"
@@ -23,10 +25,12 @@
 #include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QMap>
+#include <QMutex>
 #include <QRandomGenerator>
 #include <QSet>
 #include <QSize>
@@ -36,7 +40,9 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <functional>
 #include <initializer_list>
 
 namespace {
@@ -50,6 +56,17 @@ constexpr qint64 kRangeMergeGapMs = 500;
 // 整片识别返回后，至少让“解析结果”阶段可见约 900ms，
 // 与过程页的解析动画保持一致；期间完成 SQLite 缓存写入。
 constexpr int kAsrResultMinDisplayMs = 900;
+
+// ASR 分片目标时长与并发提交上限。
+constexpr qint64 kAsrChunkTargetDurationMs = 2LL * 60 * 60 * 1000;
+constexpr int kMaxConcurrentAsrChunks = 5;
+// LLM 选片（按成片窗口）并发提交上限。
+constexpr int kMaxConcurrentLlmSelections = 3;
+
+// 限流/瞬时错误退避：指数增长 + 抖动，服务端返回 Retry-After 时优先遵守。
+constexpr int kAsrMaxTransientAttempts = 5;
+constexpr int kAsrBackoffBaseMs = 1500;
+constexpr int kAsrBackoffMaxMs = 20000;
 
 // 草稿画布固定为横屏 / 竖屏两档，按源视频宽高比选择最接近的一档。
 constexpr int kLandscapeCanvasWidth = 1920;
@@ -151,14 +168,505 @@ bool isSplitWorthyAsrError(const QString &message)
                                    "timed out"});
 }
 
-// 网络类瞬时错误：同一分片重试一次；不触发二分。
-bool isTransientAsrError(const QString &message)
+bool isRateLimitError(int httpStatus, const QString &message)
 {
+    if (httpStatus == 429) {
+        return true;
+    }
+    return containsAnyInsensitive(message,
+                                  {"429", "rate limit", "too many requests",
+                                   "限流", "请求过于频繁", "访问频繁", "频率限制"});
+}
+
+bool isTransientServerError(int httpStatus, const QString &message)
+{
+    if (httpStatus == 429 || (httpStatus >= 500 && httpStatus < 600)) {
+        return true;
+    }
     return containsAnyInsensitive(message,
                                   {"连接", "网络", "connection", "network",
                                    "502", "503", "504", "429", "rate limit",
                                    "限流", "繁忙", "busy", "temporarily",
-                                   "http 5"});
+                                   "http 5", "请求过于频繁", "访问频繁"});
+}
+
+int computeBackoffDelayMs(int attempt, int baseMs, int maxMs,
+                          int retryAfterMs = 0)
+{
+    if (retryAfterMs > 0) {
+        return qBound(500, retryAfterMs, 60000);
+    }
+    const qint64 exponential = qint64(baseMs) << qMin(attempt, 10);
+    const int capped = int(qMin<qint64>(maxMs, exponential));
+    const int spread = qMax(1, capped / 4);
+    return qMax(200, capped - spread
+                         + QRandomGenerator::global()->bounded(spread * 2 + 1));
+}
+
+bool sleepInterruptible(int milliseconds, const std::atomic<bool> *abortFlag)
+{
+    int remaining = milliseconds;
+    while (remaining > 0) {
+        if (abortFlag && abortFlag->load()) {
+            return false;
+        }
+        const int slice = qMin(remaining, 100);
+        QThread::msleep(static_cast<unsigned long>(slice));
+        remaining -= slice;
+    }
+    return !(abortFlag && abortFlag->load());
+}
+
+bool isRetryableOperationError(const QString &message)
+{
+    if (isTransientServerError(0, message)) {
+        return true;
+    }
+    return containsAnyInsensitive(message,
+                                  {"超时", "timeout", "timed out", "temporarily",
+                                   "服务器暂时不可用"});
+}
+
+template <typename Fn>
+bool runWithBackoff(const Fn &operation, QString *error, int maxAttempts = 4)
+{
+    QString lastError;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        QString attemptError;
+        if (operation(&attemptError)) {
+            return true;
+        }
+        lastError = attemptError;
+        if (attempt + 1 >= maxAttempts
+            || !isRetryableOperationError(attemptError)) {
+            break;
+        }
+        const int delayMs = computeBackoffDelayMs(attempt, 1000, 10000);
+        qInfo() << "Live clip request rate-limited/transient; retry in"
+                << delayMs << "ms:" << attemptError;
+        QThread::msleep(static_cast<unsigned long>(delayMs));
+    }
+    if (error) {
+        *error = lastError;
+    }
+    return false;
+}
+
+QString asrChunkCacheKey(const QString &fingerprint, const AsrAudioSlice &slice)
+{
+    return QStringLiteral("asr-v3|%1|%2|%3|%4|%5|%6")
+        .arg(fingerprint)
+        .arg(slice.ownedStartSample)
+        .arg(slice.ownedEndSample)
+        .arg(slice.audioStartSample)
+        .arg(slice.audioEndSample)
+        .arg(AsrClient::modelName());
+}
+
+QVector<AsrUtterance> trimmedOwnedUtterances(const AsrTranscript &localTranscript,
+                                             const AsrAudioSlice &slice)
+{
+    const qint64 offsetMs =
+        qRound64(double(slice.audioStartSample) * 1000.0
+                 / double(kAsrChunkSampleRate));
+    const bool leftCut = slice.audioStartSample > 0;
+    const bool rightCut = slice.audioEndSample < slice.totalSamples;
+    const qint64 localDurationMs = qRound64(
+        double(slice.audioEndSample - slice.audioStartSample) * 1000.0
+        / double(kAsrChunkSampleRate));
+    constexpr qint64 kEdgeToleranceMs = 150;
+    QVector<AsrUtterance> kept;
+    for (AsrUtterance utterance : localTranscript.utterances) {
+        // 贴在内部窗口边缘的句段可能被截断：丢弃，由相邻重叠分片完整拥有。
+        if (leftCut && utterance.startMs <= kEdgeToleranceMs) {
+            continue;
+        }
+        if (rightCut && utterance.endMs >= localDurationMs - kEdgeToleranceMs) {
+            continue;
+        }
+        utterance.startMs += offsetMs;
+        utterance.endMs += offsetMs;
+        for (AsrWord &word : utterance.words) {
+            word.startMs += offsetMs;
+            word.endMs += offsetMs;
+        }
+        const qint64 midMs =
+            utterance.startMs + (utterance.endMs - utterance.startMs) / 2;
+        const qint64 midSample = midMs * kAsrChunkSampleRate / 1000;
+        if (midSample < slice.ownedStartSample
+            || midSample >= slice.ownedEndSample) {
+            continue;
+        }
+        kept.append(utterance);
+    }
+    std::stable_sort(kept.begin(), kept.end(),
+                     [](const AsrUtterance &a, const AsrUtterance &b) {
+                         return a.startMs < b.startMs;
+                     });
+    return kept;
+}
+
+bool readPcmFromWavFile(const QString &path, QByteArray *pcm, QString *error)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) {
+            *error = QStringLiteral("无法读取 WAV 分片：%1").arg(file.errorString());
+        }
+        return false;
+    }
+    const QByteArray data = file.readAll();
+    if (data.size() < 44 || !data.startsWith("RIFF")
+        || data.mid(8, 4) != "WAVE") {
+        if (error) {
+            *error = QStringLiteral("WAV 分片格式无效。");
+        }
+        return false;
+    }
+    *pcm = data.mid(44);
+    return true;
+}
+
+bool validateChunkTranscript(const AsrTranscript &chunk, const AsrAudioSlice &slice,
+                             QString *error);
+QString transcriptTextFromUtterances(const QVector<AsrUtterance> &utterances);
+
+struct AsrChunkJobInput
+{
+    int serial = 0;
+    int ordinal = 0;
+    QString wavPath;
+    QString databasePath;
+    QString gatewayBaseUrl;
+    QString apiKey;
+    QString fingerprint;
+    qint64 sourceId = -1;
+    AsrAudioSlice slice;
+    AsrAudioChunkOptions options;
+};
+
+struct AsrChunkJobResult
+{
+    int ordinal = 0;
+    bool ok = false;
+    bool cached = false;
+    QString error;
+    QVector<AsrUtterance> utterances;
+    qint64 ownedStartMs = 0;
+    qint64 ownedEndMs = 0;
+};
+
+// 每个 ASR 分片在独立工作线程中执行：使用线程内独立的 HttpClient 与 SQLite
+// 连接；缓存命中时跳过上传与识别；失败时二分重试；限流时退避重试。
+AsrChunkJobResult executeAsrChunkJob(
+    const AsrChunkJobInput &input, std::atomic<bool> *abortFlag, QMutex *dbMutex,
+    const std::function<void(const QString &)> &onStatus)
+{
+    AsrChunkJobResult result;
+    result.ordinal = input.ordinal;
+    result.ownedStartMs =
+        qRound64(double(input.slice.ownedStartSample) * 1000.0
+                 / double(kAsrChunkSampleRate));
+    result.ownedEndMs =
+        qRound64(double(input.slice.ownedEndSample) * 1000.0
+                 / double(kAsrChunkSampleRate));
+
+    const auto aborted = [abortFlag] {
+        return abortFlag && abortFlag->load();
+    };
+    const auto setError = [&result](const QString &message) {
+        result.ok = false;
+        result.error = message;
+    };
+
+    MediaRepository repository(input.databasePath);
+    QString repoError;
+    {
+        QMutexLocker locker(dbMutex);
+        if (!repository.open(&repoError)) {
+            setError(QStringLiteral("本地数据库不可用：%1").arg(repoError));
+            return result;
+        }
+    }
+
+    HttpClient http;
+    CapCutMateClient capcut(&http);
+    AsrClient asr(&http);
+
+    std::function<bool(const AsrAudioSlice &, const QString &, int,
+                       QVector<AsrUtterance> *, bool *)>
+        processSlice;
+
+    processSlice = [&](const AsrAudioSlice &slice, const QString &wavPath,
+                       int depth, QVector<AsrUtterance> *ownedOut,
+                       bool *cacheHit) -> bool {
+        *cacheHit = false;
+        if (aborted()) {
+            setError(QStringLiteral("已取消"));
+            return false;
+        }
+
+        const QString cacheKey = asrChunkCacheKey(input.fingerprint, slice);
+        const qint64 ownedLength = slice.ownedEndSample - slice.ownedStartSample;
+        const qint64 minSplitSamples =
+            qMax<qint64>(1, input.options.minSplitDurationMs)
+            * (kAsrChunkSampleRate / 1000);
+        const bool canSplit =
+            ownedLength > minSplitSamples && depth < 20;
+
+        // 校验缓存：命中则直接返回，不再上传。
+        AsrTranscript cachedChunk;
+        bool cacheFound = false;
+        QString cacheError;
+        {
+            QMutexLocker locker(dbMutex);
+            if (!repository.loadCachedAsrChunk(input.sourceId, cacheKey,
+                                               &cachedChunk, &cacheFound,
+                                               &cacheError)) {
+                qWarning() << "读取分片 ASR 缓存失败，忽略缓存:" << cacheError;
+                cacheFound = false;
+            }
+        }
+        if (cacheFound) {
+            *ownedOut = cachedChunk.utterances;
+            *cacheHit = true;
+            return true;
+        }
+
+        const auto splitAndProcess = [&](const QString &reason) -> bool {
+            if (!canSplit) {
+                setError(reason);
+                return false;
+            }
+            QByteArray parentPcm;
+            QString readError;
+            if (!readPcmFromWavFile(wavPath, &parentPcm, &readError)) {
+                setError(readError);
+                return false;
+            }
+            const qint64 mid = slice.ownedStartSample + ownedLength / 2;
+            const qint64 contextSamples =
+                qMax<qint64>(0, input.options.contextMs)
+                * (kAsrChunkSampleRate / 1000);
+            const qint64 totalSamples = slice.totalSamples;
+            const auto makeChild = [&](qint64 childOwnedStart,
+                                       qint64 childOwnedEnd) {
+                AsrAudioSlice child;
+                child.ownedStartSample = childOwnedStart;
+                child.ownedEndSample = childOwnedEnd;
+                child.audioStartSample =
+                    qMax<qint64>(0, childOwnedStart - contextSamples);
+                child.audioEndSample =
+                    qMin(totalSamples, childOwnedEnd + contextSamples);
+                child.totalSamples = totalSamples;
+                return child;
+            };
+            const AsrAudioSlice leftSlice =
+                makeChild(slice.ownedStartSample, mid);
+            const AsrAudioSlice rightSlice =
+                makeChild(mid, slice.ownedEndSample);
+            const auto extractChildPcm =
+                [&](const AsrAudioSlice &child) -> QByteArray {
+                const qint64 startByte =
+                    (child.audioStartSample - slice.audioStartSample) * 2;
+                const qint64 byteLength =
+                    (child.audioEndSample - child.audioStartSample) * 2;
+                if (startByte < 0 || byteLength <= 0
+                    || startByte + byteLength > parentPcm.size()) {
+                    return QByteArray();
+                }
+                return parentPcm.mid(qsizetype(startByte),
+                                     qsizetype(byteLength));
+            };
+            const QByteArray leftPcm = extractChildPcm(leftSlice);
+            const QByteArray rightPcm = extractChildPcm(rightSlice);
+            if (leftPcm.isEmpty() || rightPcm.isEmpty()) {
+                setError(QStringLiteral("拆分 ASR 分片失败：音频范围无效。"));
+                return false;
+            }
+            const QString base =
+                wavPath.endsWith(QLatin1String(".wav"), Qt::CaseInsensitive)
+                    ? wavPath.left(wavPath.size() - 4)
+                    : wavPath;
+            const QString leftPath =
+                QStringLiteral("%1_s%2_l.wav").arg(base).arg(depth + 1);
+            const QString rightPath =
+                QStringLiteral("%1_s%2_r.wav").arg(base).arg(depth + 1);
+            QString writeError;
+            if (!writeAsrChunkWav(leftPath, leftPcm, &writeError)
+                || !writeAsrChunkWav(rightPath, rightPcm, &writeError)) {
+                QFile::remove(leftPath);
+                QFile::remove(rightPath);
+                setError(writeError);
+                return false;
+            }
+            qInfo() << "ASR 分片二分重试:" << reason << "ordinal:"
+                    << input.ordinal << "owned:" << slice.ownedStartSample
+                    << slice.ownedEndSample;
+            QVector<AsrUtterance> leftOwned;
+            QVector<AsrUtterance> rightOwned;
+            bool leftCached = false;
+            bool rightCached = false;
+            const bool leftOk =
+                processSlice(leftSlice, leftPath, depth + 1, &leftOwned,
+                             &leftCached);
+            QFile::remove(leftPath);
+            if (!leftOk) {
+                QFile::remove(rightPath);
+                return false;
+            }
+            if (aborted()) {
+                QFile::remove(rightPath);
+                setError(QStringLiteral("已取消"));
+                return false;
+            }
+            const bool rightOk =
+                processSlice(rightSlice, rightPath, depth + 1, &rightOwned,
+                             &rightCached);
+            QFile::remove(rightPath);
+            if (!rightOk) {
+                return false;
+            }
+            ownedOut->clear();
+            ownedOut->reserve(leftOwned.size() + rightOwned.size());
+            ownedOut->append(leftOwned);
+            ownedOut->append(rightOwned);
+            std::stable_sort(ownedOut->begin(), ownedOut->end(),
+                             [](const AsrUtterance &a, const AsrUtterance &b) {
+                                 return a.startMs < b.startMs;
+                             });
+            return true;
+        };
+
+        // 上传分片音频；CapCutMateClient 内部对限流/瞬时错误做退避重试。
+        QString audioUrl;
+        QString uploadError;
+        const bool uploadOk = capcut.uploadFile(
+            wavPath, input.apiKey, &audioUrl, &uploadError,
+            [&] { return aborted(); });
+        if (!uploadOk) {
+            if (aborted()) {
+                setError(QStringLiteral("已取消"));
+                return false;
+            }
+            if (isSplitWorthyAsrError(uploadError)) {
+                return splitAndProcess(uploadError);
+            }
+            setError(uploadError.isEmpty()
+                         ? QStringLiteral("音频分片上传失败。")
+                         : uploadError);
+            return false;
+        }
+
+        AsrTranscript localTranscript;
+        QString transcribeError;
+        bool transcribed = false;
+        bool validationRetryAvailable = true;
+        int transientAttempts = 0;
+        while (true) {
+            if (aborted()) {
+                setError(QStringLiteral("已取消"));
+                return false;
+            }
+            int httpStatus = 0;
+            int retryAfterMs = 0;
+            AsrTranscript candidate;
+            QString attemptError;
+            if (asr.transcribe(
+                    audioUrl, input.gatewayBaseUrl, input.apiKey, &candidate,
+                    &attemptError, &httpStatus, &retryAfterMs,
+                    [&] { return aborted(); })) {
+                QString validationError;
+                if (validateChunkTranscript(candidate, slice,
+                                            &validationError)) {
+                    localTranscript = candidate;
+                    transcribed = true;
+                    break;
+                }
+                transcribeError = validationError;
+                if (validationRetryAvailable) {
+                    validationRetryAvailable = false;
+                    continue;
+                }
+                return splitAndProcess(validationError);
+            }
+            if (aborted()) {
+                setError(QStringLiteral("已取消"));
+                return false;
+            }
+            transcribeError = attemptError;
+            const bool rateLimited =
+                isRateLimitError(httpStatus, attemptError);
+            if (!rateLimited && isSplitWorthyAsrError(attemptError)) {
+                return splitAndProcess(attemptError);
+            }
+            if (rateLimited || isTransientServerError(httpStatus, attemptError)) {
+                if (transientAttempts + 1 < kAsrMaxTransientAttempts) {
+                    const int delayMs = computeBackoffDelayMs(
+                        transientAttempts, kAsrBackoffBaseMs,
+                        kAsrBackoffMaxMs, retryAfterMs);
+                    ++transientAttempts;
+                    if (onStatus) {
+                        onStatus(QStringLiteral("%1，%2 秒后重试（%3/%4）…")
+                                     .arg(rateLimited
+                                              ? QStringLiteral("服务限流")
+                                              : QStringLiteral("请求波动"))
+                                     .arg(qMax(1, (delayMs + 999) / 1000))
+                                     .arg(transientAttempts + 1)
+                                     .arg(kAsrMaxTransientAttempts));
+                    }
+                    if (!sleepInterruptible(delayMs, abortFlag)) {
+                        setError(QStringLiteral("已取消"));
+                        return false;
+                    }
+                    continue;
+                }
+                break;
+            }
+            break;
+        }
+        if (!transcribed) {
+            setError(transcribeError.isEmpty()
+                         ? QStringLiteral("ASR 识别失败。")
+                         : transcribeError);
+            return false;
+        }
+
+        const QVector<AsrUtterance> kept =
+            trimmedOwnedUtterances(localTranscript, slice);
+        AsrTranscript ownedChunk;
+        ownedChunk.utterances = kept;
+        ownedChunk.text = transcriptTextFromUtterances(kept);
+        QString saveError;
+        {
+            QMutexLocker locker(dbMutex);
+            if (!repository.saveAsrChunk(input.sourceId, cacheKey, ownedChunk,
+                                         &saveError)) {
+                qWarning() << "保存分片 ASR 缓存失败:" << saveError;
+            }
+        }
+        *ownedOut = kept;
+        return true;
+    };
+
+    QVector<AsrUtterance> owned;
+    bool cacheHit = false;
+    const bool ok =
+        processSlice(input.slice, input.wavPath, 0, &owned, &cacheHit);
+    QFile::remove(input.wavPath);
+    if (!ok) {
+        if (abortFlag) {
+            abortFlag->store(true);
+        }
+        if (result.error.isEmpty()) {
+            result.error = QStringLiteral("ASR 分片处理失败。");
+        }
+        return result;
+    }
+    result.ok = true;
+    result.cached = cacheHit;
+    result.utterances = owned;
+    return result;
 }
 
 bool validateChunkTranscript(const AsrTranscript &chunk, const AsrAudioSlice &slice,
@@ -1010,7 +1518,7 @@ void LiveClipService::run()
     // ---- 第一步：ASR 转写（命中缓存时不重复计费） --------------------------
     // 音频从本地 MP4 提取；缓存指纹仍使用录制源，重新合成 MP4 不会触发重新识别。
     AsrTranscript transcript;
-    if (!ensureTranscript(&repository, &http, &capcut, draftInputPath,
+    if (!ensureTranscript(&repository, draftInputPath,
                           source.localPath, &transcript, &error)) {
         emit finished(false, error);
         return;
@@ -1085,110 +1593,146 @@ void LiveClipService::run()
     }
     emit pipelineEvent(selectPlan);
 
-    // ---- 第二步：逐段调用 LLM；每段不超过 30 分钟，长转写按总时长均衡切分 ----
+    // ---- 第二步：最多 3 段并发调用 LLM；每段不超过 30 分钟，长转写按总时长均衡切分 ----
     LlmClient llm(&http);
     QVector<SelectedProject> projects;
     projects.reserve(targetTotal);
     qint64 totalCompletionTokens = 0;
     int candidateOrdinal = 0;
+
+    struct SelectTaskSpec
+    {
+        int chunkIndex = 0;
+        int slot = 0;
+        int candidateOrdinal = 0;
+    };
+    QVector<SelectTaskSpec> selectTasks;
+    selectTasks.reserve(targetTotal);
     for (int i = 0; i < chunkCount; ++i) {
-        const TranscriptChunk &chunk = chunks.at(i);
         if (allocation.at(i) <= 0) {
             continue;
         }
-        QSet<int> chunkUsedIndices;
         for (int slot = 0; slot < allocation.at(i); ++slot) {
             ++candidateOrdinal;
-            emit progress(1,
-                          QStringLiteral("正在分析第 %1/%2 条成片（第 %3/%4 段 · "
-                                         "%5 – %6）…")
-                              .arg(candidateOrdinal)
-                              .arg(targetTotal)
-                              .arg(i + 1)
-                              .arg(chunkCount)
-                              .arg(formatSeconds(chunk.startMs),
-                                   formatSeconds(chunk.endMs)),
-                          100 * (candidateOrdinal - 1) / targetTotal);
+            selectTasks.append({i, slot, candidateOrdinal});
+        }
+    }
+    if (selectTasks.isEmpty()) {
+        emit finished(false, QStringLiteral("AI 没有选出可用的切片，请更换提示词后重试。"));
+        return;
+    }
 
-            PipelineUi::Event batchStarted;
-            batchStarted.type = PipelineUi::EventType::SelectBatchStarted;
-            batchStarted.index = candidateOrdinal;
-            batchStarted.count = targetTotal;
-            batchStarted.segmentIndex = i + 1;
-            batchStarted.segmentCount = chunkCount;
-            batchStarted.clipTarget = requestedClips > 0 ? requestedClips : -1;
-            batchStarted.targetClipCount = targetTotal;
-            batchStarted.startMs = chunk.startMs;
-            batchStarted.endMs = chunk.endMs;
-            batchStarted.sentenceCount = chunk.segments.size();
-            emit pipelineEvent(batchStarted);
+    struct SelectTaskState
+    {
+        SelectTaskSpec spec;
+        bool started = false;
+        bool completed = false;
+        bool ok = false;
+        QString error;
+        LlmSelectionResult result;
+        QThread *thread = nullptr;
+    };
+    QVector<SelectTaskState> selectStates;
+    selectStates.resize(selectTasks.size());
+    for (int t = 0; t < selectTasks.size(); ++t) {
+        selectStates[t].spec = selectTasks.at(t);
+    }
 
-            LlmSelectionRequest request;
-            request.baseUrl = m_request.gatewayBaseUrl;
-            request.apiKey = m_request.apiKey;
-            request.systemPrompt = m_request.promptText;
-            request.segments = chunk.segments;
+    QVector<QSet<int>> chunkUsedIndices(chunkCount);
+    QVector<QThread *> selectThreads;
+    std::atomic<bool> selectAbort{false};
+    std::atomic<int> selectFocus{-1};
+    int nextTaskToStart = 0;
+    int nextTaskToApply = 0;
+    int activeSelectTasks = 0;
+    int appliedSelectCount = 0;
+    bool selectFailed = false;
+    QString selectError;
+    int failedTaskIndex = -1;
+    int lastSelectPercent = 0;
 
-            // 模型 reasoning_content 的增量实时写入过程页；状态提示用于等待/重试。
-            const auto onThought = [this, candidateOrdinal, targetTotal,
-                                    i](const QString &text) {
-                PipelineUi::Event thought;
-                thought.type = PipelineUi::EventType::SelectThought;
-                thought.index = candidateOrdinal;
-                thought.count = targetTotal;
-                thought.segmentIndex = i + 1;
-                thought.text = text;
-                emit pipelineEvent(thought);
-            };
-            const auto onStatus = [this, candidateOrdinal, targetTotal,
-                                   i](const QString &text) {
-                PipelineUi::Event status;
-                status.type = PipelineUi::EventType::SelectStatus;
-                status.index = candidateOrdinal;
-                status.count = targetTotal;
-                status.segmentIndex = i + 1;
-                status.text = text;
-                emit pipelineEvent(status);
-            };
+    const auto updateSelectFocus = [&]() {
+        if (selectFailed) {
+            selectFocus.store(-1);
+            return;
+        }
+        int focusOrdinal = -1;
+        for (const SelectTaskState &state : selectStates) {
+            if (state.started && !state.completed) {
+                focusOrdinal = state.spec.candidateOrdinal;
+                break;
+            }
+        }
+        selectFocus.store(focusOrdinal);
+    };
 
-            LlmSelectionResult result;
-            QString llmError;
-            bool selected = llm.selectProject(request, &result, &llmError, onThought,
-                                              onStatus);
-            if (!selected) {
-                // 只有模型输出无法解析时才用严格模式再试一次；网络/限流失败
-                // 已在 LlmClient 内部退避重试，不应再叠加一整轮等待。
-                const bool parseFailure =
-                    llmError.contains(QStringLiteral("无法解析"))
-                    || llmError.contains(QStringLiteral("返回内容为空"))
-                    || llmError.contains(QStringLiteral("未返回最终选片结果"));
-                if (parseFailure) {
-                    request.strictJson = true;
-                    batchStarted.text =
-                        QStringLiteral("首次输出无法解析，正在用严格模式重试…");
-                    emit pipelineEvent(batchStarted);
-                    selected = llm.selectProject(request, &result, &llmError,
-                                                 onThought, onStatus);
+    // 过程页的实时思考与状态只展示当前聚焦任务，避免多路并发流互相打断。
+    const auto postSelectEvent = [this, &selectFocus](
+                                     int candidateOrdinalValue,
+                                     int targetTotalValue, int chunkIndex,
+                                     bool isThought, const QString &text) {
+        QMetaObject::invokeMethod(
+            this,
+            [this, &selectFocus, candidateOrdinalValue, targetTotalValue,
+             chunkIndex, isThought, text]() {
+                if (selectFocus.load() != candidateOrdinalValue) {
+                    return;
                 }
-            }
-            if (!selected) {
-                emit finished(false,
-                              QStringLiteral("第 %1/%2 条成片选片失败（第 %3 段）：%4")
-                                  .arg(candidateOrdinal)
-                                  .arg(targetTotal)
-                                  .arg(i + 1)
-                                  .arg(llmError));
-                return;
-            }
+                PipelineUi::Event event;
+                event.type = isThought
+                    ? PipelineUi::EventType::SelectThought
+                    : PipelineUi::EventType::SelectStatus;
+                event.index = candidateOrdinalValue;
+                event.count = targetTotalValue;
+                event.segmentIndex = chunkIndex + 1;
+                event.text = text;
+                emit pipelineEvent(event);
+            },
+            Qt::QueuedConnection);
+    };
 
+    std::function<void(int)> startSelectTask;
+    std::function<void(int, bool, QString, LlmSelectionResult)> handleSelectOutcome;
+    const auto postSelectOutcome =
+        [this, &handleSelectOutcome](int taskIndex, bool ok, QString error,
+                                     LlmSelectionResult result) {
+        QMetaObject::invokeMethod(
+            this,
+            [&handleSelectOutcome, taskIndex, ok, error = std::move(error),
+             result = std::move(result)]() mutable {
+                handleSelectOutcome(taskIndex, ok, std::move(error),
+                                    std::move(result));
+            },
+            Qt::QueuedConnection);
+    };
+
+    const auto applySelectResults = [&]() {
+        while (nextTaskToApply < selectStates.size()) {
+            const SelectTaskState &state = selectStates.at(nextTaskToApply);
+            if (!state.completed) {
+                break;
+            }
+            ++nextTaskToApply;
+            if (selectFailed) {
+                continue;
+            }
+            if (!state.ok) {
+                continue;
+            }
+            ++appliedSelectCount;
+            const SelectTaskSpec spec = state.spec;
+            const int chunkIndex = spec.chunkIndex;
+            const TranscriptChunk &chunk = chunks.at(chunkIndex);
+            const LlmSelectionResult &result = state.result;
             totalCompletionTokens += result.completionTokens;
+
             if (result.indices.isEmpty()) {
-                qInfo() << "LLM returned no indices for chunk" << i;
+                qInfo() << "LLM returned no indices for chunk" << chunkIndex;
                 PipelineUi::Event skipped;
                 skipped.type = PipelineUi::EventType::SelectBatchSkipped;
-                skipped.index = candidateOrdinal;
+                skipped.index = spec.candidateOrdinal;
                 skipped.count = targetTotal;
-                skipped.segmentIndex = i + 1;
+                skipped.segmentIndex = chunkIndex + 1;
                 skipped.segmentCount = chunkCount;
                 skipped.startMs = chunk.startMs;
                 skipped.endMs = chunk.endMs;
@@ -1206,10 +1750,11 @@ void LiveClipService::run()
             QVector<ClipRange> ranges;
             QVector<AsrUtterance> captions;
             QSet<int> pickedIndices;
+            QSet<int> &usedIndices = chunkUsedIndices[chunkIndex];
             for (int index : result.indices) {
                 if (index < 0 || index >= chunk.segments.size()
                     || pickedIndices.contains(index)
-                    || chunkUsedIndices.contains(index)) {
+                    || usedIndices.contains(index)) {
                     continue;
                 }
                 const AsrUtterance &seg = chunk.segments.at(index);
@@ -1217,16 +1762,16 @@ void LiveClipService::run()
                     continue;
                 }
                 pickedIndices.insert(index);
-                chunkUsedIndices.insert(index);
+                usedIndices.insert(index);
                 ranges.append({seg.startMs, seg.endMs});
                 captions.append(seg);
             }
             if (ranges.isEmpty()) {
                 PipelineUi::Event skipped;
                 skipped.type = PipelineUi::EventType::SelectBatchSkipped;
-                skipped.index = candidateOrdinal;
+                skipped.index = spec.candidateOrdinal;
                 skipped.count = targetTotal;
-                skipped.segmentIndex = i + 1;
+                skipped.segmentIndex = chunkIndex + 1;
                 skipped.segmentCount = chunkCount;
                 skipped.startMs = chunk.startMs;
                 skipped.endMs = chunk.endMs;
@@ -1248,28 +1793,211 @@ void LiveClipService::run()
 
             PipelineUi::Event batchFinished;
             batchFinished.type = PipelineUi::EventType::SelectBatchFinished;
-            batchFinished.index = candidateOrdinal;
+            batchFinished.index = spec.candidateOrdinal;
             batchFinished.count = targetTotal;
-            batchFinished.segmentIndex = i + 1;
+            batchFinished.segmentIndex = chunkIndex + 1;
             batchFinished.segmentCount = chunkCount;
             batchFinished.startMs = chunk.startMs;
             batchFinished.endMs = chunk.endMs;
             batchFinished.tokenCount = result.completionTokens;
             batchFinished.candidates.append(
-                candidateFromProject(project, candidateOrdinal, i + 1));
+                candidateFromProject(project, spec.candidateOrdinal,
+                                     chunkIndex + 1));
             emit pipelineEvent(batchFinished);
 
             const QString displayTitle =
                 project.title.isEmpty() ? QStringLiteral("直播切片") : project.title;
+            const int percent =
+                100 * appliedSelectCount / qMax(1, targetTotal);
+            lastSelectPercent = qMax(lastSelectPercent, percent);
             emit progress(1,
                           QStringLiteral("第 %1/%2 条成片已选出：%3（%4 段，共 %5）")
-                              .arg(candidateOrdinal)
+                              .arg(spec.candidateOrdinal)
                               .arg(targetTotal)
                               .arg(displayTitle)
                               .arg(project.ranges.size())
                               .arg(formatSeconds(totalDuration(project.ranges))),
-                          100 * candidateOrdinal / targetTotal);
+                          lastSelectPercent);
         }
+    };
+
+    startSelectTask = [&](int taskIndex) {
+        SelectTaskState &state = selectStates[taskIndex];
+        if (state.started || selectAbort.load()) {
+            return;
+        }
+        state.started = true;
+        ++activeSelectTasks;
+        const SelectTaskSpec spec = state.spec;
+        const TranscriptChunk &chunk = chunks.at(spec.chunkIndex);
+        updateSelectFocus();
+
+        PipelineUi::Event batchStarted;
+        batchStarted.type = PipelineUi::EventType::SelectBatchStarted;
+        batchStarted.index = spec.candidateOrdinal;
+        batchStarted.count = targetTotal;
+        batchStarted.segmentIndex = spec.chunkIndex + 1;
+        batchStarted.segmentCount = chunkCount;
+        batchStarted.clipTarget = requestedClips > 0 ? requestedClips : -1;
+        batchStarted.targetClipCount = targetTotal;
+        batchStarted.startMs = chunk.startMs;
+        batchStarted.endMs = chunk.endMs;
+        batchStarted.sentenceCount = chunk.segments.size();
+        emit pipelineEvent(batchStarted);
+        emit progress(
+            1,
+            QStringLiteral("正在分析第 %1/%2 条成片（第 %3/%4 段 · %5 – %6）…")
+                .arg(spec.candidateOrdinal)
+                .arg(targetTotal)
+                .arg(spec.chunkIndex + 1)
+                .arg(chunkCount)
+                .arg(formatSeconds(chunk.startMs), formatSeconds(chunk.endMs)),
+            lastSelectPercent);
+
+        const int candidateOrdinalValue = spec.candidateOrdinal;
+        const int chunkIndex = spec.chunkIndex;
+        const int targetTotalValue = targetTotal;
+        const QString gatewayBaseUrl = m_request.gatewayBaseUrl;
+        const QString apiKey = m_request.apiKey;
+        const QString promptText = m_request.promptText;
+        const TranscriptChunk *chunkPtr = &chunk;
+
+        QThread *thread = QThread::create(
+            [taskIndex, candidateOrdinalValue, chunkIndex,
+             targetTotalValue, chunkPtr, gatewayBaseUrl, apiKey, promptText,
+             &selectAbort, &selectFocus, &postSelectEvent, &postSelectOutcome]() {
+                HttpClient workerHttp;
+                LlmClient workerLlm(&workerHttp);
+                LlmSelectionRequest request;
+                request.baseUrl = gatewayBaseUrl;
+                request.apiKey = apiKey;
+                request.systemPrompt = promptText;
+                request.segments = chunkPtr->segments;
+
+                const auto onThought = [&](const QString &text) {
+                    if (text.isEmpty() || selectAbort.load()) {
+                        return;
+                    }
+                    if (selectFocus.load() != candidateOrdinalValue) {
+                        return;
+                    }
+                    postSelectEvent(candidateOrdinalValue, targetTotalValue,
+                                    chunkIndex, true, text);
+                };
+                const auto onStatus = [&](const QString &text) {
+                    if (text.isEmpty() || selectAbort.load()) {
+                        return;
+                    }
+                    if (selectFocus.load() != candidateOrdinalValue) {
+                        return;
+                    }
+                    postSelectEvent(candidateOrdinalValue, targetTotalValue,
+                                    chunkIndex, false, text);
+                };
+
+                LlmSelectionResult result;
+                QString llmError;
+                bool selected = workerLlm.selectProject(
+                    request, &result, &llmError, onThought, onStatus,
+                    [&selectAbort] { return selectAbort.load(); });
+                if (!selected && !selectAbort.load()) {
+                    // 只有模型输出无法解析时才用严格模式再试一次；网络/限流失败
+                    // 已在 LlmClient 内部退避重试，不应再叠加一整轮等待。
+                    const bool parseFailure =
+                        llmError.contains(QStringLiteral("无法解析"))
+                        || llmError.contains(QStringLiteral("返回内容为空"))
+                        || llmError.contains(QStringLiteral("未返回最终选片结果"));
+                    if (parseFailure) {
+                        request.strictJson = true;
+                        onStatus(QStringLiteral(
+                            "首次输出无法解析，正在用严格模式重试…"));
+                        selected = workerLlm.selectProject(
+                            request, &result, &llmError, onThought, onStatus,
+                            [&selectAbort] { return selectAbort.load(); });
+                    }
+                }
+                postSelectOutcome(taskIndex, selected, llmError,
+                                  std::move(result));
+            });
+        state.thread = thread;
+        selectThreads.append(thread);
+        thread->start();
+    };
+
+    handleSelectOutcome = [&](int taskIndex, bool ok, QString error,
+                              LlmSelectionResult result) {
+        SelectTaskState &state = selectStates[taskIndex];
+        if (state.completed) {
+            return;
+        }
+        state.completed = true;
+        state.ok = ok;
+        state.error = error;
+        state.result = std::move(result);
+        --activeSelectTasks;
+        if (!ok && !selectFailed) {
+            selectFailed = true;
+            selectError = error;
+            failedTaskIndex = taskIndex;
+            selectAbort.store(true);
+            selectFocus.store(-1);
+        }
+        updateSelectFocus();
+        if (!selectFailed) {
+            while (nextTaskToStart < selectStates.size()
+                   && activeSelectTasks < kMaxConcurrentLlmSelections
+                   && !selectAbort.load()) {
+                startSelectTask(nextTaskToStart);
+                ++nextTaskToStart;
+            }
+        }
+        applySelectResults();
+    };
+
+    while (nextTaskToStart < selectStates.size()
+           && activeSelectTasks < kMaxConcurrentLlmSelections) {
+        startSelectTask(nextTaskToStart);
+        ++nextTaskToStart;
+    }
+
+    const auto allSelectDone = [&]() {
+        if (activeSelectTasks > 0) {
+            return false;
+        }
+        return selectFailed || nextTaskToStart >= selectStates.size();
+    };
+    if (!allSelectDone()) {
+        QEventLoop loop;
+        QTimer poll;
+        poll.setInterval(50);
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (allSelectDone()) {
+                loop.quit();
+            }
+        });
+        poll.start();
+        loop.exec();
+    }
+    for (QThread *thread : selectThreads) {
+        if (!thread) {
+            continue;
+        }
+        thread->wait();
+        delete thread;
+    }
+    selectThreads.clear();
+
+    if (selectFailed) {
+        const int safeIndex =
+            qBound(0, failedTaskIndex, int(selectStates.size()) - 1);
+        const SelectTaskSpec spec = selectStates.at(safeIndex).spec;
+        emit finished(false,
+                      QStringLiteral("第 %1/%2 条成片选片失败（第 %3 段）：%4")
+                          .arg(spec.candidateOrdinal)
+                          .arg(targetTotal)
+                          .arg(spec.chunkIndex + 1)
+                          .arg(selectError));
+        return;
     }
 
     if (projects.isEmpty()) {
@@ -1351,8 +2079,7 @@ void LiveClipService::run()
                       .arg(projects.size()));
 }
 
-bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *http,
-                                       CapCutMateClient *capcut,
+bool LiveClipService::ensureTranscript(MediaRepository *repository,
                                        const QString &mediaPath,
                                        const QString &fingerprintPath,
                                        AsrTranscript *transcript, QString *error)
@@ -1415,8 +2142,9 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *
     const qint64 totalSamples =
         timelineDurationMs * kAsrChunkSampleRate / 1000;
 
-    // 本地样本级分片：每片 30 分钟目标、静音优先切点、两侧上下文重叠，
-    // 彻底消除厂商单次 ≤5 小时 / <512MB 限制，也避免整片同步请求超时。
+    // 本地样本级分片：每片 2 小时目标、静音优先切点、两侧上下文重叠，
+    // 最多 5 段并发提交，彻底消除厂商单次 ≤5 小时 / <512MB 限制，
+    // 也避免整片同步请求超时。
     emitPrepared(0, m_sourceDurationMs, false,
                  QStringLiteral("正在提取对齐音频并规划分片…"));
     emit progress(0, QStringLiteral("正在提取对齐音频并规划分片…"), 5);
@@ -1431,9 +2159,8 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *
     emit pipelineEvent(submitted);
     emit progress(0, QStringLiteral("正在分段识别…"), 15);
 
-    AsrClient asr(http);
     AsrAudioChunkOptions options;
-    options.targetDurationMs = 30LL * 60 * 1000;
+    options.targetDurationMs = kAsrChunkTargetDurationMs;
     options.silenceSearchMs = 10LL * 1000;
     options.contextMs = 15LL * 1000;
     options.minSplitDurationMs = 60LL * 1000;
@@ -1443,13 +2170,40 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *
         1, (totalSamples + targetSamples - 1) / qMax<qint64>(1, targetSamples)));
 
     QVector<AsrUtterance> mergedUtterances;
+    // 并发分片按完成顺序返回，先按分片序号保存，结束后按时间顺序统一合并。
+    QHash<int, QVector<AsrUtterance>> ownedChunksByOrdinal;
     int completedChunks = 0;
+    int emittedChunks = 0;
     int chunkFileSerial = 0;
+    qint64 completedSamples = 0;
+    int lastProgressPercent = 15;
+    QElapsedTimer progressEmitClock;
+    progressEmitClock.start();
 
-    const auto emitChunkProgress = [&](int index, int total, int percent,
-                                       qint64 startMs, qint64 endMs,
-                                       const QString &text) {
-        const int boundedPercent = qBound(0, percent, 95);
+    struct AsrActiveJob
+    {
+        int ordinal = 0;
+        qint64 ownedStartSample = 0;
+        qint64 ownedEndSample = 0;
+        qint64 ownedStartMs = 0;
+        qint64 ownedEndMs = 0;
+        qint64 estimatedMs = 60000;
+        QElapsedTimer clock;
+        QString statusText;
+        QThread *thread = nullptr;
+    };
+    QHash<int, AsrActiveJob> activeJobs;
+    QList<QThread *> workerThreads;
+    std::atomic<bool> abortRequested{false};
+    QMutex dbMutex;
+    QString firstError;
+
+    const auto emitAsrProgress = [&](int index, int total, int percent,
+                                     qint64 startMs, qint64 endMs,
+                                     const QString &text) {
+        const int computed = qBound(0, percent, 95);
+        lastProgressPercent = qBound(0, qMax(lastProgressPercent, computed), 95);
+        const int boundedPercent = lastProgressPercent;
         emit progress(0, text, boundedPercent);
         PipelineUi::Event event;
         event.type = PipelineUi::EventType::AsrProgress;
@@ -1462,247 +2216,321 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository, HttpClient *
         event.endMs = endMs;
         event.text = text;
         emit pipelineEvent(event);
+        progressEmitClock.restart();
+    };
+
+    const auto aggregatePercent = [&]() -> int {
+        const double totalWeight = double(qMax<qint64>(1, totalSamples));
+        double doneWeight = double(qMax<qint64>(0, completedSamples));
+        for (auto it = activeJobs.constBegin(); it != activeJobs.constEnd(); ++it) {
+            const AsrActiveJob &job = it.value();
+            const qint64 weight =
+                qMax<qint64>(1, job.ownedEndSample - job.ownedStartSample);
+            const double ratio = job.clock.isValid()
+                ? double(job.clock.elapsed())
+                    / double(qMax<qint64>(1, job.estimatedMs))
+                : 0.0;
+            const double fraction =
+                qBound(0.0, 1.0 - std::exp(-2.5 * ratio), 0.90);
+            doneWeight += double(weight) * fraction;
+        }
+        const int computed =
+            15 + int(75.0 * qBound(0.0, doneWeight / totalWeight, 1.0));
+        return qBound(15, qMax(lastProgressPercent, computed), 95);
+    };
+
+    const auto progressText = [&]() -> QString {
+        if (activeJobs.isEmpty()) {
+            return QString();
+        }
+        const int displayTotal = qMax(estimatedTotalChunks, emittedChunks);
+        QString text;
+        if (activeJobs.size() > 1) {
+            text = QStringLiteral("并发识别 %1 段 · 已完成 %2/%3 段")
+                       .arg(activeJobs.size())
+                       .arg(completedChunks)
+                       .arg(displayTotal);
+        } else {
+            const AsrActiveJob &job = *activeJobs.constBegin();
+            text = QStringLiteral("正在识别第 %1/%2 段（%3–%4）…")
+                       .arg(qMax(1, completedChunks + 1))
+                       .arg(displayTotal)
+                       .arg(PipelineUi::formatClock(job.ownedStartMs),
+                            PipelineUi::formatClock(job.ownedEndMs));
+        }
+        for (const AsrActiveJob &job : activeJobs) {
+            if (!job.statusText.isEmpty()) {
+                text += QStringLiteral(" · ") + job.statusText;
+                break;
+            }
+        }
+        return text;
+    };
+
+    const std::function<void(bool)> emitAggregateProgress = [&](bool force) {
+        if (activeJobs.isEmpty()) {
+            return;
+        }
+        if (!force && progressEmitClock.elapsed() < 1200) {
+            return;
+        }
+        const AsrActiveJob &sample = *activeJobs.constBegin();
+        const int displayTotal = qMax(estimatedTotalChunks, emittedChunks);
+        const int displayIndex =
+            qMin(displayTotal, qMax(1, completedChunks + 1));
+        emitAsrProgress(displayIndex, displayTotal, aggregatePercent(),
+                        sample.ownedStartMs, sample.ownedEndMs, progressText());
+    };
+
+    const auto runUntil = [&](const std::function<bool()> &done) {
+        if (done()) {
+            return;
+        }
+        QEventLoop loop;
+        QTimer poll;
+        poll.setInterval(80);
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            emitAggregateProgress(false);
+            if (done()) {
+                loop.quit();
+            }
+        });
+        poll.start();
+        loop.exec();
+    };
+
+    const auto handleAsrJobResult = [&](AsrChunkJobResult result) {
+        auto it = activeJobs.find(result.ordinal);
+        if (it == activeJobs.end()) {
+            return;
+        }
+        const AsrActiveJob job = it.value();
+        activeJobs.erase(it);
+        if (result.ok) {
+            ownedChunksByOrdinal.insert(result.ordinal, result.utterances);
+            completedSamples +=
+                qMax<qint64>(0, job.ownedEndSample - job.ownedStartSample);
+            ++completedChunks;
+            const int displayTotal = qMax(estimatedTotalChunks, emittedChunks);
+            QString doneText;
+            if (result.cached) {
+                doneText = QStringLiteral("第 %1 段命中缓存（%2–%3）")
+                               .arg(result.ordinal)
+                               .arg(PipelineUi::formatClock(job.ownedStartMs),
+                                    PipelineUi::formatClock(job.ownedEndMs));
+            } else {
+                doneText = QStringLiteral("第 %1/%2 段识别完成（%3–%4）")
+                               .arg(result.ordinal)
+                               .arg(displayTotal)
+                               .arg(PipelineUi::formatClock(job.ownedStartMs),
+                                    PipelineUi::formatClock(job.ownedEndMs));
+            }
+            if (!activeJobs.isEmpty()) {
+                doneText += QStringLiteral(" · 仍有 %1 段识别中")
+                                .arg(activeJobs.size());
+            }
+            emitAsrProgress(qMin(displayTotal, qMax(1, completedChunks)),
+                            displayTotal, aggregatePercent(), job.ownedStartMs,
+                            job.ownedEndMs, doneText);
+        } else {
+            const QString workerError = result.error.isEmpty()
+                ? QStringLiteral("ASR 识别失败。")
+                : result.error;
+            const bool cancelled =
+                workerError == QStringLiteral("已取消");
+            if (!cancelled
+                && (firstError.isEmpty()
+                    || firstError == QStringLiteral("ASR 识别已中止。")
+                    || firstError == QStringLiteral("已取消"))) {
+                firstError = workerError;
+            } else if (firstError.isEmpty()) {
+                firstError = workerError;
+            }
+            abortRequested.store(true);
+            qWarning() << "ASR 分片任务失败:" << result.ordinal << workerError;
+        }
+    };
+
+    const auto postResult = [this, &handleAsrJobResult](AsrChunkJobResult result) {
+        QMetaObject::invokeMethod(
+            this,
+            [&handleAsrJobResult, result = std::move(result)]() mutable {
+                handleAsrJobResult(std::move(result));
+            },
+            Qt::QueuedConnection);
+    };
+    const auto postStatus = [this, &activeJobs, &emitAggregateProgress](
+                                int ordinal, const QString &text) {
+        QMetaObject::invokeMethod(
+            this,
+            [&activeJobs, &emitAggregateProgress, ordinal, text]() {
+                auto it = activeJobs.find(ordinal);
+                if (it == activeJobs.end()) {
+                    return;
+                }
+                it.value().statusText = text;
+                emitAggregateProgress(true);
+            },
+            Qt::QueuedConnection);
+    };
+
+    const auto launchAsrJob = [&](const AsrAudioSlice &slice,
+                                  const QString &wavPath, int ordinal) {
+        AsrChunkJobInput input;
+        input.ordinal = ordinal;
+        input.wavPath = wavPath;
+        input.databasePath = m_request.databasePath;
+        input.gatewayBaseUrl = m_request.gatewayBaseUrl;
+        input.apiKey = m_request.apiKey;
+        input.fingerprint = fingerprint;
+        input.sourceId = m_request.sourceId;
+        input.slice = slice;
+        input.options = options;
+
+        AsrActiveJob job;
+        job.ordinal = ordinal;
+        job.ownedStartSample = slice.ownedStartSample;
+        job.ownedEndSample = slice.ownedEndSample;
+        job.ownedStartMs =
+            qRound64(double(slice.ownedStartSample) * 1000.0
+                     / double(kAsrChunkSampleRate));
+        job.ownedEndMs =
+            qRound64(double(slice.ownedEndSample) * 1000.0
+                     / double(kAsrChunkSampleRate));
+        job.estimatedMs =
+            PipelineUi::estimateAsrRecognizeMs(job.ownedEndMs - job.ownedStartMs);
+        job.clock.start();
+        activeJobs.insert(ordinal, job);
+
+        QThread *thread = QThread::create(
+            [input, &abortRequested, &dbMutex, &postResult, &postStatus] {
+                const int ordinal = input.ordinal;
+                const auto onStatus = [&postStatus, ordinal](const QString &text) {
+                    if (!text.isEmpty()) {
+                        postStatus(ordinal, text);
+                    }
+                };
+                AsrChunkJobResult result = executeAsrChunkJob(
+                    input, &abortRequested, &dbMutex, onStatus);
+                postResult(std::move(result));
+            });
+        activeJobs[ordinal].thread = thread;
+        workerThreads.append(thread);
+        thread->start();
     };
 
     const auto handleChunk = [&](const AsrAudioSlice &slice, const QByteArray &pcm,
                                  QString *chunkError) -> AsrAudioChunkAction {
+        if (abortRequested.load()) {
+            *chunkError = firstError.isEmpty()
+                ? QStringLiteral("ASR 识别已中止。")
+                : firstError;
+            return AsrAudioChunkAction::Abort;
+        }
+        const int ordinal = ++emittedChunks;
         const qint64 ownedStartMs =
             qRound64(double(slice.ownedStartSample) * 1000.0
                      / double(kAsrChunkSampleRate));
         const qint64 ownedEndMs =
             qRound64(double(slice.ownedEndSample) * 1000.0
                      / double(kAsrChunkSampleRate));
-        const int displayIndex = completedChunks + 1;
-        const int displayTotal = qMax(estimatedTotalChunks, displayIndex);
-        const int startPercent = 15 + int(
-            qBound<qint64>(0, slice.ownedStartSample, totalSamples) * 75
-            / qMax<qint64>(1, totalSamples));
-        const int endPercent = 15 + int(
-            qBound<qint64>(0, slice.ownedEndSample, totalSamples) * 75
-            / qMax<qint64>(1, totalSamples));
-        const QString chunkLabel = QStringLiteral("第 %1/%2 段（%3–%4）")
-                                       .arg(displayIndex)
-                                       .arg(displayTotal)
-                                       .arg(PipelineUi::formatClock(ownedStartMs),
-                                            PipelineUi::formatClock(ownedEndMs));
-        emitChunkProgress(displayIndex, displayTotal, startPercent, ownedStartMs,
-                          ownedEndMs,
-                          QStringLiteral("正在识别%1…").arg(chunkLabel));
 
-        // 缓存键包含源指纹、归属样本区间、实际音频窗口与模型名；
-        // 切点/窗口任何变化都会生成新键，不会误用旧分片。
-        const QString cacheKey = QStringLiteral("asr-v3|%1|%2|%3|%4|%5|%6")
-                                     .arg(fingerprint)
-                                     .arg(slice.ownedStartSample)
-                                     .arg(slice.ownedEndSample)
-                                     .arg(slice.audioStartSample)
-                                     .arg(slice.audioEndSample)
-                                     .arg(AsrClient::modelName());
-
-        AsrTranscript ownedChunk;
-        bool cacheFound = false;
+        const QString cacheKey = asrChunkCacheKey(fingerprint, slice);
         AsrTranscript cachedChunk;
+        bool cacheFound = false;
         QString cacheError;
-        if (!repository->loadCachedAsrChunk(m_request.sourceId, cacheKey,
-                                           &cachedChunk, &cacheFound, &cacheError)) {
-            qWarning() << "读取分片 ASR 缓存失败，忽略缓存:" << cacheError;
-            cacheFound = false;
+        {
+            QMutexLocker locker(&dbMutex);
+            if (!repository->loadCachedAsrChunk(m_request.sourceId, cacheKey,
+                                               &cachedChunk, &cacheFound,
+                                               &cacheError)) {
+                qWarning() << "读取分片 ASR 缓存失败，忽略缓存:" << cacheError;
+                cacheFound = false;
+            }
         }
-
         if (cacheFound) {
-            ownedChunk = cachedChunk;
-        } else {
-            const QString wavPath = QDir(m_workDir).filePath(
-                QStringLiteral("asr_chunk_%1.wav").arg(++chunkFileSerial));
-            if (!writeAsrChunkWav(wavPath, pcm, chunkError)) {
-                return AsrAudioChunkAction::Abort;
-            }
-
-            QString audioUrl;
-            QString localError;
-            bool uploadOk = false;
-            for (int attempt = 0; attempt < 2 && !uploadOk; ++attempt) {
-                if (capcut->uploadFile(wavPath, m_request.apiKey, &audioUrl,
-                                       &localError)) {
-                    uploadOk = true;
-                } else if (attempt == 0) {
-                    QThread::msleep(1500);
-                }
-            }
-            if (!uploadOk) {
-                QFile::remove(wavPath);
-                *chunkError = localError;
-                if (isSplitWorthyAsrError(localError)) {
-                    qInfo() << "ASR 分片上传被拒（可能过大），二分重试:" << chunkLabel
-                            << localError;
-                    return AsrAudioChunkAction::Split;
-                }
-                return AsrAudioChunkAction::Abort;
-            }
-
-            const qint64 chunkAudioMs = qRound64(
-                double(slice.audioEndSample - slice.audioStartSample) * 1000.0
-                / double(kAsrChunkSampleRate));
-            const qint64 estimatedChunkMs =
-                PipelineUi::estimateAsrRecognizeMs(chunkAudioMs);
-            const int percentBase = startPercent;
-            const int percentSpan = qMax(1, endPercent - startPercent);
-            QElapsedTimer chunkClock;
-            chunkClock.start();
-            QTimer chunkProgressTimer;
-            chunkProgressTimer.setInterval(5000);
-            QObject::connect(
-                &chunkProgressTimer, &QTimer::timeout, this,
-                [&emitChunkProgress, &chunkClock, estimatedChunkMs, percentBase,
-                 percentSpan, displayIndex, displayTotal, ownedStartMs, ownedEndMs,
-                 chunkLabel] {
-                    const qreal ratio =
-                        chunkClock.elapsed()
-                        / qreal(qMax<qint64>(1, estimatedChunkMs));
-                    const int percent =
-                        percentBase
-                        + int((1.0 - std::exp(-3.0 * ratio)) * percentSpan);
-                    emitChunkProgress(displayIndex, displayTotal, percent,
-                                      ownedStartMs, ownedEndMs,
-                                      QStringLiteral("正在识别%1…").arg(chunkLabel));
-                });
-            chunkProgressTimer.start();
-
-            AsrTranscript localTranscript;
-            QString transcribeError;
-            bool transcribed = false;
-            bool validationRetryAvailable = true;
-            int attemptsLeft = 2;
-            while (attemptsLeft > 0) {
-                --attemptsLeft;
-                QString attemptError;
-                AsrTranscript candidate;
-                if (asr.transcribe(audioUrl, m_request.gatewayBaseUrl,
-                                   m_request.apiKey, &candidate, &attemptError)) {
-                    QString validationError;
-                    if (validateChunkTranscript(candidate, slice,
-                                                &validationError)) {
-                        localTranscript = candidate;
-                        transcribed = true;
-                        break;
-                    }
-                    transcribeError = validationError;
-                    if (validationRetryAvailable) {
-                        validationRetryAvailable = false;
-                        attemptsLeft = qMax(attemptsLeft, 1);
-                        continue;
-                    }
-                    chunkProgressTimer.stop();
-                    QFile::remove(wavPath);
-                    qWarning() << "ASR 分片时间戳校验失败，二分重试:" << chunkLabel
-                               << validationError;
-                    *chunkError = validationError;
-                    return AsrAudioChunkAction::Split;
-                }
-
-                transcribeError = attemptError;
-                if (isSplitWorthyAsrError(attemptError)) {
-                    chunkProgressTimer.stop();
-                    QFile::remove(wavPath);
-                    qInfo() << "ASR 分片被拒识，二分重试:" << chunkLabel
-                            << attemptError;
-                    *chunkError = attemptError;
-                    return AsrAudioChunkAction::Split;
-                }
-                if (attemptsLeft > 0 && isTransientAsrError(attemptError)) {
-                    QThread::msleep(1500);
-                    continue;
-                }
-                break;
-            }
-            chunkProgressTimer.stop();
-            QFile::remove(wavPath);
-            if (!transcribed) {
-                *chunkError = transcribeError.isEmpty()
-                    ? QStringLiteral("ASR 识别失败。")
-                    : transcribeError;
-                return AsrAudioChunkAction::Abort;
-            }
-
-            const qint64 offsetMs =
-                qRound64(double(slice.audioStartSample) * 1000.0
-                         / double(kAsrChunkSampleRate));
-            const bool leftCut = slice.audioStartSample > 0;
-            const bool rightCut = slice.audioEndSample < slice.totalSamples;
-            const qint64 localDurationMs = qRound64(
-                double(slice.audioEndSample - slice.audioStartSample) * 1000.0
-                / double(kAsrChunkSampleRate));
-            constexpr qint64 kEdgeToleranceMs = 150;
-            QVector<AsrUtterance> kept;
-            for (AsrUtterance utterance : localTranscript.utterances) {
-                // 贴在内部窗口边缘的句段可能被截断：丢弃，由相邻重叠分片完整拥有。
-                if (leftCut && utterance.startMs <= kEdgeToleranceMs) {
-                    continue;
-                }
-                if (rightCut
-                    && utterance.endMs >= localDurationMs - kEdgeToleranceMs) {
-                    continue;
-                }
-                utterance.startMs += offsetMs;
-                utterance.endMs += offsetMs;
-                for (AsrWord &word : utterance.words) {
-                    word.startMs += offsetMs;
-                    word.endMs += offsetMs;
-                }
-                const qint64 midMs =
-                    utterance.startMs + (utterance.endMs - utterance.startMs) / 2;
-                const qint64 midSample = midMs * kAsrChunkSampleRate / 1000;
-                if (midSample < slice.ownedStartSample
-                    || midSample >= slice.ownedEndSample) {
-                    continue;
-                }
-                kept.append(utterance);
-            }
-            std::stable_sort(kept.begin(), kept.end(),
-                             [](const AsrUtterance &a, const AsrUtterance &b) {
-                                 return a.startMs < b.startMs;
-                             });
-            ownedChunk.utterances = kept;
-            ownedChunk.text = transcriptTextFromUtterances(kept);
-
-            QString saveError;
-            if (!repository->saveAsrChunk(m_request.sourceId, cacheKey, ownedChunk,
-                                          &saveError)) {
-                qWarning() << "保存分片 ASR 缓存失败:" << saveError;
-            }
+            ownedChunksByOrdinal.insert(ordinal, cachedChunk.utterances);
+            completedSamples +=
+                qMax<qint64>(0, slice.ownedEndSample - slice.ownedStartSample);
+            ++completedChunks;
+            const int displayTotal = qMax(estimatedTotalChunks, emittedChunks);
+            const QString doneText =
+                QStringLiteral("第 %1 段命中缓存（%2–%3）")
+                    .arg(ordinal)
+                    .arg(PipelineUi::formatClock(ownedStartMs),
+                         PipelineUi::formatClock(ownedEndMs));
+            emitAsrProgress(qMin(displayTotal, qMax(1, completedChunks)),
+                            displayTotal, aggregatePercent(), ownedStartMs,
+                            ownedEndMs, doneText);
+            return AsrAudioChunkAction::Accept;
         }
 
-        for (const AsrUtterance &utterance : ownedChunk.utterances) {
-            appendMergedUtterance(mergedUtterances, utterance);
+        if (activeJobs.size() >= kMaxConcurrentAsrChunks) {
+            runUntil([&] {
+                return activeJobs.size() < kMaxConcurrentAsrChunks
+                    || abortRequested.load();
+            });
         }
-        ++completedChunks;
-        const int completedPercent = 15 + int(
-            qBound<qint64>(0, slice.ownedEndSample, totalSamples) * 75
-            / qMax<qint64>(1, totalSamples));
-        const QString doneText = cacheFound
-            ? QStringLiteral("第 %1 段命中缓存（%2–%3）")
-                  .arg(completedChunks)
-                  .arg(PipelineUi::formatClock(ownedStartMs),
-                       PipelineUi::formatClock(ownedEndMs))
-            : QStringLiteral("第 %1/%2 段识别完成（%3–%4）")
-                  .arg(completedChunks)
-                  .arg(qMax(estimatedTotalChunks, completedChunks))
-                  .arg(PipelineUi::formatClock(ownedStartMs),
-                       PipelineUi::formatClock(ownedEndMs));
-        emitChunkProgress(completedChunks,
-                          qMax(estimatedTotalChunks, completedChunks),
-                          completedPercent, ownedStartMs, ownedEndMs, doneText);
+        if (abortRequested.load()) {
+            *chunkError = firstError.isEmpty()
+                ? QStringLiteral("ASR 识别已中止。")
+                : firstError;
+            return AsrAudioChunkAction::Abort;
+        }
+
+        const int fileSerial = ++chunkFileSerial;
+        const QString wavPath = QDir(m_workDir).filePath(
+            QStringLiteral("asr_chunk_%1.wav").arg(fileSerial));
+        QString writeError;
+        if (!writeAsrChunkWav(wavPath, pcm, &writeError)) {
+            if (firstError.isEmpty()) {
+                firstError = writeError;
+            }
+            abortRequested.store(true);
+            *chunkError = writeError;
+            return AsrAudioChunkAction::Abort;
+        }
+        launchAsrJob(slice, wavPath, ordinal);
+        emitAggregateProgress(true);
         return AsrAudioChunkAction::Accept;
     };
 
     QString decodeError;
-    if (!streamAlignedPcmChunks(mediaPath, timelineDurationMs, options, handleChunk,
-                                &decodeError)) {
+    const bool streamOk =
+        streamAlignedPcmChunks(mediaPath, timelineDurationMs, options, handleChunk,
+                               &decodeError);
+    if (!streamOk) {
+        const bool alreadyAborting = abortRequested.load();
+        abortRequested.store(true);
+        if (!alreadyAborting && firstError.isEmpty()) {
+            firstError = decodeError.isEmpty()
+                ? QStringLiteral("音频分片识别失败。")
+                : decodeError;
+        }
+    }
+    runUntil([&] { return activeJobs.isEmpty(); });
+    for (QThread *thread : workerThreads) {
+        if (!thread) {
+            continue;
+        }
+        thread->wait();
+        delete thread;
+    }
+    workerThreads.clear();
+    if (!streamOk || !firstError.isEmpty()) {
         if (error) {
-            *error = decodeError.isEmpty() ? QStringLiteral("音频分片识别失败。")
-                                           : decodeError;
+            *error = firstError.isEmpty()
+                ? QStringLiteral("音频分片识别失败。")
+                : firstError;
         }
         return false;
+    }
+    for (int ordinal = 1; ordinal <= emittedChunks; ++ordinal) {
+        const QVector<AsrUtterance> utterances =
+            ownedChunksByOrdinal.value(ordinal);
+        for (const AsrUtterance &utterance : utterances) {
+            appendMergedUtterance(mergedUtterances, utterance);
+        }
     }
     if (mergedUtterances.isEmpty()) {
         if (error) {
@@ -2322,8 +3150,12 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
         AssetsClient assets(http);
         QVector<ImageAsset> images;
         QString imageError;
-        if (!assets.randomImages(kDedupImageCount, kDedupImageTag, &images,
-                                 &imageError)) {
+        if (!runWithBackoff(
+                [&](QString *attemptError) {
+                    return assets.randomImages(kDedupImageCount, kDedupImageTag,
+                                               &images, attemptError);
+                },
+                &imageError)) {
             qWarning() << "Dedup images skipped:" << imageError;
             packagingDetails.append(QStringLiteral("去重图片未获取"));
         } else if (images.isEmpty()) {
@@ -2340,8 +3172,13 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
                 if (!placement.resourceId.isEmpty()) {
                     QString resolveError;
                     QString resolved;
-                    if (assets.resourceUrl(placement.resourceId, &resolved,
-                                           &resolveError)) {
+                    if (runWithBackoff(
+                            [&](QString *attemptError) {
+                                return assets.resourceUrl(placement.resourceId,
+                                                          &resolved,
+                                                          attemptError);
+                            },
+                            &resolveError)) {
                         freshUrl = resolved;
                     } else {
                         qWarning() << "Dedup image refresh failed:" << resolveError;
@@ -2405,7 +3242,11 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
         QVector<SfxAsset> sfxAssets;
         QString sfxCatalogError;
         QVector<SfxCategory> sfxCategories;
-        if (assets.listSfx(&sfxAssets, &sfxCatalogError)) {
+        if (runWithBackoff(
+                [&](QString *attemptError) {
+                    return assets.listSfx(&sfxAssets, attemptError);
+                },
+                &sfxCatalogError)) {
             sfxCategories = buildSfxCategories(sfxAssets);
             qInfo() << "SFX catalog ready:" << sfxCategories.size();
         } else {
@@ -2475,8 +3316,13 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
                     QString freshUrl;
                     QString resolveError;
                     if (category.resourceId.isEmpty()
-                        || !assets.resourceUrl(category.resourceId, &freshUrl,
-                                               &resolveError)) {
+                        || !runWithBackoff(
+                            [&](QString *attemptError) {
+                                return assets.resourceUrl(category.resourceId,
+                                                          &freshUrl,
+                                                          attemptError);
+                            },
+                            &resolveError)) {
                         qWarning() << "SFX resource refresh failed:"
                                    << category.name << category.resourceId
                                    << resolveError;
@@ -2535,13 +3381,23 @@ bool LiveClipService::createDraftForProject(MediaRepository *repository,
         AssetsClient assets(http);
         BgmTrack track;
         QString bgmError;
-        if (assets.randomBgm(&track, &bgmError)) {
+        if (runWithBackoff(
+                [&](QString *attemptError) {
+                    return assets.randomBgm(&track, attemptError);
+                },
+                &bgmError)) {
             // 随机接口返回的链接仅在本次使用；若带 resource_id 再刷新一次，
             // 确保写入草稿的是刚刚通过 AK/SK 获取的新签名地址。
             if (!track.resourceId.isEmpty()) {
                 QString freshUrl;
                 QString resolveError;
-                if (assets.resourceUrl(track.resourceId, &freshUrl, &resolveError)) {
+                if (runWithBackoff(
+                        [&](QString *attemptError) {
+                            return assets.resourceUrl(track.resourceId,
+                                                      &freshUrl,
+                                                      attemptError);
+                        },
+                        &resolveError)) {
                     track.url = freshUrl;
                 } else {
                     qWarning() << "BGM resource refresh failed:" << resolveError;

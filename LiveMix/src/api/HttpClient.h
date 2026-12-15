@@ -23,9 +23,13 @@ public:
     int httpStatus = 0;       // HTTP 状态码，0 表示没有收到响应
     QByteArray body;
     QJsonObject json;
+    // 响应头（键统一转为小写），用于读取 Retry-After 等限流提示。
+    QHash<QByteArray, QByteArray> headers;
     QString error;            // 网络层错误或超时说明
 
     bool isHttpOk() const { return networkOk && httpStatus >= 200 && httpStatus < 300; }
+    // 解析 Retry-After（秒或 HTTP 日期）为毫秒；缺失/无效时返回 0。
+    int retryAfterMs(int maxMs = 60000) const;
 };
 
 class HttpClient
@@ -49,7 +53,8 @@ public:
 
     HttpResponse postJson(const QUrl &url, const QJsonObject &payload,
                           const QByteArray &authorization = QByteArray(),
-                          int timeoutMs = 120000);
+                          int timeoutMs = 120000,
+                          const std::function<bool()> &shouldAbort = {});
 
     // POST 并逐块回调响应体，用于 SSE 流式输出；完整响应仍会累积在
     // HttpResponse::body 中。idleTimeoutMs 为空闲超时：每收到一块数据就重新
@@ -57,14 +62,16 @@ public:
     // onChunk 返回 true 表示已收到 [DONE]，立即结束读取，不等待连接关闭。
     HttpResponse postJsonStream(
         const QUrl &url, const QJsonObject &payload, const QByteArray &authorization,
-        int idleTimeoutMs, const std::function<bool(const QByteArray &)> &onChunk);
+        int idleTimeoutMs, const std::function<bool(const QByteArray &)> &onChunk,
+        const std::function<bool()> &shouldAbort = {});
 
     // 以 multipart/form-data 提交文本字段；filePath 非空时同时上传单个文件。
     HttpResponse postMultipart(const QUrl &url,
                                const QVector<QPair<QString, QString>> &fields,
                                const QString &filePath, const QString &fileMimeType,
                                const QByteArray &authorization = QByteArray(),
-                               int timeoutMs = 600000);
+                               int timeoutMs = 600000,
+                               const std::function<bool()> &shouldAbort = {});
 
     // 将远程文件流式写入本地路径；失败时不会留下半截文件。
     // progress 回调 (已接收字节, 总字节)，总字节未知时为 -1。
