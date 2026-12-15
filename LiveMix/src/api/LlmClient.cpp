@@ -966,7 +966,8 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
 
 bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
                                   QStringList *translations, QString *error,
-                                  const StreamCallback &onStatus)
+                                  const StreamCallback &onStatus,
+                                  const std::function<bool()> &shouldAbort)
 {
     if (!m_http || !translations) {
         if (error) {
@@ -1000,6 +1001,10 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
     int formatFailures = 0;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (isCancelled(shouldAbort)) {
+            lastError = QStringLiteral("已取消");
+            break;
+        }
         QJsonArray messages;
         QJsonObject systemMessage;
         systemMessage.insert(QStringLiteral("role"), QStringLiteral("system"));
@@ -1028,7 +1033,11 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
 
         const HttpResponse response = m_http->postJson(
             url, payload, QByteArray("Bearer ") + request.apiKey.toUtf8(),
-            kTranslationTimeoutMs);
+            kTranslationTimeoutMs, shouldAbort);
+        if (isCancelled(shouldAbort)) {
+            lastError = QStringLiteral("已取消");
+            break;
+        }
         if (response.isHttpOk()) {
             QString content;
             const QJsonArray choices =
@@ -1094,13 +1103,19 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
                                  .arg(reason)
                                  .arg(qMax(1, (waitMs + 999) / 1000)));
                 }
-                sleepWithAbort(waitMs, {});
+                if (!sleepWithAbort(waitMs, shouldAbort)) {
+                    lastError = QStringLiteral("已取消");
+                    break;
+                }
                 continue;
             }
         }
         break;
     }
 
+    if (isCancelled(shouldAbort) && lastError != QStringLiteral("已取消")) {
+        lastError = QStringLiteral("已取消");
+    }
     if (error) {
         *error = lastError;
     }
@@ -1108,7 +1123,8 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
 }
 
 bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories,
-                          QString *error, const StreamCallback &onStatus)
+                          QString *error, const StreamCallback &onStatus,
+                          const std::function<bool()> &shouldAbort)
 {
     if (!m_http || !categories) {
         if (error) {
@@ -1149,6 +1165,10 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
     int formatFailures = 0;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        if (isCancelled(shouldAbort)) {
+            lastError = QStringLiteral("已取消");
+            break;
+        }
         QJsonArray messages;
 
         QJsonObject systemMessage;
@@ -1178,7 +1198,11 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
 
         const HttpResponse response = m_http->postJson(
             url, payload, QByteArray("Bearer ") + request.apiKey.toUtf8(),
-            kSfxTimeoutMs);
+            kSfxTimeoutMs, shouldAbort);
+        if (isCancelled(shouldAbort)) {
+            lastError = QStringLiteral("已取消");
+            break;
+        }
         if (response.isHttpOk()) {
             QString content;
             const QJsonArray choices =
@@ -1242,13 +1266,19 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
                                  .arg(reason)
                                  .arg(qMax(1, (waitMs + 999) / 1000)));
                 }
-                sleepWithAbort(waitMs, {});
+                if (!sleepWithAbort(waitMs, shouldAbort)) {
+                    lastError = QStringLiteral("已取消");
+                    break;
+                }
                 continue;
             }
         }
         break;
     }
 
+    if (isCancelled(shouldAbort) && lastError != QStringLiteral("已取消")) {
+        lastError = QStringLiteral("已取消");
+    }
     if (error) {
         *error = lastError;
     }

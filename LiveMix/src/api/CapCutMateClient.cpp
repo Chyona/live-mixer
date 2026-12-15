@@ -617,7 +617,8 @@ bool CapCutMateClient::genVideoStatus(const QString &draftUrl,
 }
 
 bool CapCutMateClient::createDraft(int width, int height, CapCutDraftInfo *draft,
-                                   QString *error)
+                                   QString *error,
+                                   const std::function<bool()> &shouldAbort)
 {
     QJsonObject payload;
     payload.insert(QStringLiteral("width"), qMax(1, width));
@@ -627,9 +628,9 @@ bool CapCutMateClient::createDraft(int width, int height, CapCutDraftInfo *draft
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("create_draft")), payload,
-                QByteArray(), 60000);
+                QByteArray(), 60000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     QJsonObject json;
     if (!checkEnvelope(response, &json, error)) {
         return false;
@@ -652,7 +653,8 @@ bool CapCutMateClient::createDraft(int width, int height, CapCutDraftInfo *draft
 
 bool CapCutMateClient::addVideos(const QString &draftUrl,
                                  const QVector<CapCutVideoInfo> &videos,
-                                 double scaleX, double scaleY, QString *error)
+                                 double scaleX, double scaleY, QString *error,
+                                 const std::function<bool()> &shouldAbort)
 {
     if (videos.isEmpty()) {
         if (error) {
@@ -706,16 +708,17 @@ bool CapCutMateClient::addVideos(const QString &draftUrl,
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("add_videos")), payload,
-                QByteArray(), 120000);
+                QByteArray(), 120000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     return checkEnvelope(response, nullptr, error);
 }
 
 bool CapCutMateClient::addImages(const QString &draftUrl,
                                  const QVector<CapCutImageInfo> &images,
                                  double scaleX, double scaleY, int transformX,
-                                 int transformY, double alpha, QString *error)
+                                 int transformY, double alpha, QString *error,
+                                 const std::function<bool()> &shouldAbort)
 {
     if (images.isEmpty()) {
         if (error) {
@@ -757,9 +760,9 @@ bool CapCutMateClient::addImages(const QString &draftUrl,
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("add_images")), payload,
-                QByteArray(), 120000);
+                QByteArray(), 120000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_images failed; images:" << imageArray.size()
@@ -773,7 +776,8 @@ bool CapCutMateClient::addImages(const QString &draftUrl,
 bool CapCutMateClient::addSticker(const QString &draftUrl,
                                   const QString &stickerId, qint64 startUs,
                                   qint64 endUs, double scale, int transformX,
-                                  int transformY, QString *error)
+                                  int transformY, QString *error,
+                                  const std::function<bool()> &shouldAbort)
 {
     if (stickerId.trimmed().isEmpty() || endUs <= startUs) {
         if (error) {
@@ -795,9 +799,9 @@ bool CapCutMateClient::addSticker(const QString &draftUrl,
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("add_sticker")), payload,
-                QByteArray(), 60000);
+                QByteArray(), 60000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_sticker failed; stickerId:" << stickerId
@@ -810,7 +814,8 @@ bool CapCutMateClient::addSticker(const QString &draftUrl,
 
 bool CapCutMateClient::addEffects(const QString &draftUrl,
                                   const QVector<CapCutEffectInfo> &effects,
-                                  QString *error)
+                                  QString *error,
+                                  const std::function<bool()> &shouldAbort)
 {
     if (effects.isEmpty()) {
         return true;
@@ -842,9 +847,9 @@ bool CapCutMateClient::addEffects(const QString &draftUrl,
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("add_effects")), payload,
-                QByteArray(), 120000);
+                QByteArray(), 120000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_effects failed; effects:" << effectArray.size()
@@ -857,7 +862,8 @@ bool CapCutMateClient::addEffects(const QString &draftUrl,
 
 bool CapCutMateClient::addFilters(const QString &draftUrl,
                                   const QVector<CapCutFilterInfo> &filters,
-                                  QString *error)
+                                  QString *error,
+                                  const std::function<bool()> &shouldAbort)
 {
     if (filters.isEmpty()) {
         return true;
@@ -890,9 +896,9 @@ bool CapCutMateClient::addFilters(const QString &draftUrl,
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("add_filters")), payload,
-                QByteArray(), 120000);
+                QByteArray(), 120000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_filters failed; filters:" << filterArray.size()
@@ -905,7 +911,8 @@ bool CapCutMateClient::addFilters(const QString &draftUrl,
 
 bool CapCutMateClient::addAudios(const QString &draftUrl,
                                  const QVector<CapCutAudioInfo> &audios,
-                                 QString *error)
+                                 QString *error,
+                                 const std::function<bool()> &shouldAbort)
 {
     if (audios.isEmpty()) {
         return true;
@@ -941,9 +948,9 @@ bool CapCutMateClient::addAudios(const QString &draftUrl,
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("add_audios")), payload,
-                QByteArray(), 120000);
+                QByteArray(), 120000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         qWarning() << "add_audios failed; audios:" << audioArray.size()
@@ -956,7 +963,8 @@ bool CapCutMateClient::addAudios(const QString &draftUrl,
 
 bool CapCutMateClient::addCaptions(const QString &draftUrl,
                                    const QVector<CapCutCaption> &captions,
-                                   const CapCutCaptionStyle &style, QString *error)
+                                   const CapCutCaptionStyle &style, QString *error,
+                                   const std::function<bool()> &shouldAbort)
 {
     if (captions.isEmpty()) {
         return true;
@@ -1002,9 +1010,9 @@ bool CapCutMateClient::addCaptions(const QString &draftUrl,
         [&] {
             return m_http->postJson(
                 ServiceEndpoints::capCutMateUrl(QStringLiteral("add_captions")), payload,
-                QByteArray(), 120000);
+                QByteArray(), 120000, shouldAbort);
         },
-        false);
+        false, shouldAbort);
     const bool ok = checkEnvelope(response, nullptr, error);
     if (!ok) {
         // 服务端只会返回通用文案，真实异常在其日志里；本地至少记录错误码与文案，

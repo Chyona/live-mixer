@@ -230,10 +230,18 @@ bool isRetryableOperationError(const QString &message)
 }
 
 template <typename Fn>
-bool runWithBackoff(const Fn &operation, QString *error, int maxAttempts = 4)
+bool runWithBackoff(const Fn &operation, QString *error,
+                    const std::atomic<bool> *abortFlag = nullptr,
+                    int maxAttempts = 4)
 {
     QString lastError;
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        if (abortFlag && abortFlag->load()) {
+            if (error) {
+                *error = QStringLiteral("已取消");
+            }
+            return false;
+        }
         QString attemptError;
         if (operation(&attemptError)) {
             return true;
@@ -246,7 +254,12 @@ bool runWithBackoff(const Fn &operation, QString *error, int maxAttempts = 4)
         const int delayMs = computeBackoffDelayMs(attempt, 1000, 10000);
         qInfo() << "Live clip request rate-limited/transient; retry in"
                 << delayMs << "ms:" << attemptError;
-        QThread::msleep(static_cast<unsigned long>(delayMs));
+        if (!sleepInterruptible(delayMs, abortFlag)) {
+            if (error) {
+                *error = QStringLiteral("已取消");
+            }
+            return false;
+        }
     }
     if (error) {
         *error = lastError;
@@ -308,24 +321,119 @@ QVector<AsrUtterance> trimmedOwnedUtterances(const AsrTranscript &localTranscrip
     return kept;
 }
 
-bool readPcmFromWavFile(const QString &path, QByteArray *pcm, QString *error)
+void appendWavLE16(QByteArray &out, quint16 value)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
+    out.append(char(value & 0xff));
+    out.append(char((value >> 8) & 0xff));
+}
+
+void appendWavLE32(QByteArray &out, quint32 value)
+{
+    out.append(char(value & 0xff));
+    out.append(char((value >> 8) & 0xff));
+    out.append(char((value >> 16) & 0xff));
+    out.append(char((value >> 24) & 0xff));
+}
+
+// 从已有 16kHz/单声道/16-bit WAV 中截取一段 PCM 数据并写成新的 WAV。
+// 使用固定大小缓冲区流式复制，避免 2 小时分片二分时把整段 PCM 读入内存。
+bool writeWavSliceFromFile(const QString &sourcePath, qint64 dataOffsetBytes,
+                           qint64 dataLengthBytes, const QString &targetPath,
+                           QString *error)
+{
+    const auto fail = [&](const QString &message) {
         if (error) {
-            *error = QStringLiteral("无法读取 WAV 分片：%1").arg(file.errorString());
+            *error = message;
         }
         return false;
+    };
+    if (dataOffsetBytes < 0 || dataLengthBytes <= 0
+        || dataLengthBytes % 2 != 0) {
+        return fail(QStringLiteral("拆分 WAV 分片的音频范围无效。"));
     }
-    const QByteArray data = file.readAll();
-    if (data.size() < 44 || !data.startsWith("RIFF")
-        || data.mid(8, 4) != "WAVE") {
-        if (error) {
-            *error = QStringLiteral("WAV 分片格式无效。");
+    if (dataLengthBytes > qint64(0xffffffffu) - 36) {
+        return fail(QStringLiteral("拆分后的 WAV 分片过大。"));
+    }
+    QFile source(sourcePath);
+    if (!source.open(QIODevice::ReadOnly)) {
+        return fail(QStringLiteral("无法读取 WAV 分片：%1").arg(source.errorString()));
+    }
+    const qint64 sourceSize = source.size();
+    if (sourceSize < 44) {
+        return fail(QStringLiteral("WAV 分片格式无效。"));
+    }
+    if (dataOffsetBytes + dataLengthBytes > sourceSize - 44) {
+        return fail(QStringLiteral("拆分 WAV 分片时音频范围越界。"));
+    }
+    const QByteArray riff = source.read(12);
+    if (riff.size() < 12 || !riff.startsWith("RIFF")
+        || riff.mid(8, 4) != "WAVE") {
+        return fail(QStringLiteral("WAV 分片格式无效。"));
+    }
+    if (!source.seek(0)) {
+        return fail(QStringLiteral("无法定位 WAV 分片。"));
+    }
+
+    const QFileInfo targetInfo(targetPath);
+    if (!QDir().mkpath(targetInfo.absolutePath())) {
+        return fail(QStringLiteral("无法创建 WAV 输出目录：%1")
+                        .arg(targetInfo.absolutePath()));
+    }
+    QFile target(targetPath);
+    if (!target.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return fail(QStringLiteral("无法写入 WAV 文件：%1").arg(target.errorString()));
+    }
+
+    QByteArray header;
+    header.reserve(44);
+    header.append("RIFF", 4);
+    appendWavLE32(header, quint32(36 + dataLengthBytes));
+    header.append("WAVE", 4);
+    header.append("fmt ", 4);
+    appendWavLE32(header, 16u);
+    appendWavLE16(header, 1u); // PCM
+    appendWavLE16(header, quint16(kAsrChunkChannels));
+    appendWavLE32(header, quint32(kAsrChunkSampleRate));
+    appendWavLE32(header,
+                  quint32(kAsrChunkSampleRate * kAsrChunkChannels * 2));
+    appendWavLE16(header, quint16(kAsrChunkChannels * 2));
+    appendWavLE16(header, 16u);
+    header.append("data", 4);
+    appendWavLE32(header, quint32(dataLengthBytes));
+    if (target.write(header) != header.size()) {
+        target.close();
+        QFile::remove(targetPath);
+        return fail(QStringLiteral("写入 WAV 文件失败：%1").arg(target.errorString()));
+    }
+    if (!source.seek(44 + dataOffsetBytes)) {
+        target.close();
+        QFile::remove(targetPath);
+        return fail(QStringLiteral("无法定位 WAV 分片音频数据。"));
+    }
+    constexpr qint64 kCopyBufferBytes = 4LL * 1024 * 1024;
+    qint64 remaining = dataLengthBytes;
+    while (remaining > 0) {
+        const QByteArray chunk =
+            source.read(qMin<qint64>(remaining, kCopyBufferBytes));
+        if (chunk.isEmpty()) {
+            target.close();
+            QFile::remove(targetPath);
+            return fail(QStringLiteral("读取 WAV 分片数据失败。"));
         }
-        return false;
+        if (target.write(chunk) != chunk.size()) {
+            target.close();
+            QFile::remove(targetPath);
+            return fail(QStringLiteral("写入 WAV 文件失败：%1")
+                            .arg(target.errorString()));
+        }
+        remaining -= chunk.size();
     }
-    *pcm = data.mid(44);
+    if (!target.flush()) {
+        target.close();
+        QFile::remove(targetPath);
+        return fail(QStringLiteral("写入 WAV 文件失败：%1").arg(target.errorString()));
+    }
+    target.close();
     return true;
 }
 
@@ -440,12 +548,6 @@ AsrChunkJobResult executeAsrChunkJob(
                 setError(reason);
                 return false;
             }
-            QByteArray parentPcm;
-            QString readError;
-            if (!readPcmFromWavFile(wavPath, &parentPcm, &readError)) {
-                setError(readError);
-                return false;
-            }
             const qint64 mid = slice.ownedStartSample + ownedLength / 2;
             const qint64 contextSamples =
                 qMax<qint64>(0, input.options.contextMs)
@@ -467,22 +569,29 @@ AsrChunkJobResult executeAsrChunkJob(
                 makeChild(slice.ownedStartSample, mid);
             const AsrAudioSlice rightSlice =
                 makeChild(mid, slice.ownedEndSample);
-            const auto extractChildPcm =
-                [&](const AsrAudioSlice &child) -> QByteArray {
+            const qint64 parentAudioBytes =
+                (slice.audioEndSample - slice.audioStartSample) * 2;
+            const auto childRange = [&](const AsrAudioSlice &child,
+                                        qint64 *offsetBytes,
+                                        qint64 *lengthBytes) -> bool {
                 const qint64 startByte =
                     (child.audioStartSample - slice.audioStartSample) * 2;
                 const qint64 byteLength =
                     (child.audioEndSample - child.audioStartSample) * 2;
                 if (startByte < 0 || byteLength <= 0
-                    || startByte + byteLength > parentPcm.size()) {
-                    return QByteArray();
+                    || startByte + byteLength > parentAudioBytes) {
+                    return false;
                 }
-                return parentPcm.mid(qsizetype(startByte),
-                                     qsizetype(byteLength));
+                *offsetBytes = startByte;
+                *lengthBytes = byteLength;
+                return true;
             };
-            const QByteArray leftPcm = extractChildPcm(leftSlice);
-            const QByteArray rightPcm = extractChildPcm(rightSlice);
-            if (leftPcm.isEmpty() || rightPcm.isEmpty()) {
+            qint64 leftOffset = 0;
+            qint64 leftLength = 0;
+            qint64 rightOffset = 0;
+            qint64 rightLength = 0;
+            if (!childRange(leftSlice, &leftOffset, &leftLength)
+                || !childRange(rightSlice, &rightOffset, &rightLength)) {
                 setError(QStringLiteral("拆分 ASR 分片失败：音频范围无效。"));
                 return false;
             }
@@ -494,9 +603,12 @@ AsrChunkJobResult executeAsrChunkJob(
                 QStringLiteral("%1_s%2_l.wav").arg(base).arg(depth + 1);
             const QString rightPath =
                 QStringLiteral("%1_s%2_r.wav").arg(base).arg(depth + 1);
+            // 直接从父 WAV 流式截取左右子分片，不再把整段 PCM 读入内存。
             QString writeError;
-            if (!writeAsrChunkWav(leftPath, leftPcm, &writeError)
-                || !writeAsrChunkWav(rightPath, rightPcm, &writeError)) {
+            if (!writeWavSliceFromFile(wavPath, leftOffset, leftLength, leftPath,
+                                       &writeError)
+                || !writeWavSliceFromFile(wavPath, rightOffset, rightLength,
+                                          rightPath, &writeError)) {
                 QFile::remove(leftPath);
                 QFile::remove(rightPath);
                 setError(writeError);
@@ -2054,6 +2166,7 @@ void LiveClipService::run()
     int nextDraftToStart = 0;
     int activeDraftTasks = 0;
     int completedDraftCount = 0;
+    std::atomic<bool> draftAbort{false};
     bool draftFailed = false;
     QString draftError;
     int failedDraftIndex = -1;
@@ -2122,7 +2235,7 @@ void LiveClipService::run()
         const QString inputPathCopy = draftInputPath;
         QThread *thread = QThread::create(
             [this, taskIndex, index, speed, projectPtr, inputPathCopy,
-             &postDraftOutcome]() {
+             &draftAbort, &postDraftOutcome]() {
                 // 每条草稿使用独立网络客户端，避免跨线程共享 QNetworkAccessManager。
                 HttpClient workerHttp;
                 CapCutMateClient workerCapcut(&workerHttp);
@@ -2131,7 +2244,7 @@ void LiveClipService::run()
                 QString error;
                 const bool ok = createDraftForProject(
                     &workerCapcut, &workerLlm, &workerHttp, inputPathCopy,
-                    *projectPtr, index, speed, &record, &error);
+                    *projectPtr, index, speed, &record, &error, &draftAbort);
                 postDraftOutcome(taskIndex, ok, error, record);
             });
         state.thread = thread;
@@ -2169,6 +2282,7 @@ void LiveClipService::run()
                               saveClock.elapsed());
                 state.ok = false;
                 state.error = detail;
+                draftAbort.store(true);
                 if (!draftFailed) {
                     draftFailed = true;
                     draftError = detail;
@@ -2197,6 +2311,7 @@ void LiveClipService::run()
         } else {
             state.ok = false;
             state.error = error.isEmpty() ? QStringLiteral("草稿生成失败") : error;
+            draftAbort.store(true);
             if (!draftFailed) {
                 draftFailed = true;
                 draftError = state.error;
@@ -2980,7 +3095,8 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                             const QString &inputPath,
                                             const SelectedProject &project, int index,
                                             double speed, ClipDraft *draftRecord,
-                                            QString *error)
+                                            QString *error,
+                                            const std::atomic<bool> *abortFlag)
 {
     const double boundedSpeed = qBound(0.5, speed, 2.0);
 
@@ -2988,8 +3104,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     // 单次接口调用没有内部进度，用 0/100 表示开始与完成。
     // 本函数可在工作线程并发执行：步骤事件通过队列投递回服务线程再发射。
     QElapsedTimer stepClock;
-    auto emitStep = [this, index, &stepClock](int step, PipelineUi::StepStatus status,
-                                              int percent, const QString &detail) {
+    int currentStep = 0;
+    auto emitStep = [this, index, &stepClock, &currentStep](
+                        int step, PipelineUi::StepStatus status, int percent,
+                        const QString &detail) {
+        currentStep = step;
         PipelineUi::Event event;
         event.type = PipelineUi::EventType::DraftStep;
         event.index = index + 1;
@@ -3006,7 +3125,23 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
         emitStep(step, PipelineUi::StepStatus::Failed, 0,
                  (error && !error->isEmpty()) ? *error : fallback);
     };
+    const auto aborted = [abortFlag] {
+        return abortFlag && abortFlag->load();
+    };
+    const auto failIfAborted = [&]() -> bool {
+        if (!aborted()) {
+            return false;
+        }
+        if (error) {
+            *error = QStringLiteral("已取消");
+        }
+        emitFailure(currentStep, QStringLiteral("已取消"));
+        return true;
+    };
 
+    if (failIfAborted()) {
+        return false;
+    }
     if (project.ranges.isEmpty()) {
         if (error) {
             *error = QStringLiteral("成片没有可用的视频片段。");
@@ -3047,6 +3182,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     emitStep(0, PipelineUi::StepStatus::Running, 0,
              QStringLiteral("准备裁入 %1 段视频").arg(rangeCount));
     for (int i = 0; i < rangeCount; ++i) {
+        if (failIfAborted()) {
+            return false;
+        }
         const ClipRange &range = project.ranges.at(i);
         const QString clipPath = QDir(m_workDir).filePath(
             QStringLiteral("clip_%1_%2.mp4").arg(index + 1).arg(i + 1));
@@ -3105,12 +3243,19 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
              QStringLiteral("准备上传 %1 个切片").arg(clipPaths.size()));
     qint64 offsetMs = 0;
     for (int i = 0; i < clipPaths.size(); ++i) {
+        if (failIfAborted()) {
+            return false;
+        }
         emitStep(1, PipelineUi::StepStatus::Running, 100 * i / clipPaths.size(),
                  QStringLiteral("上传第 %1/%2 个切片")
                      .arg(i + 1)
                      .arg(clipPaths.size()));
         QString clipUrl;
-        if (!capcut->uploadFile(clipPaths.at(i), m_request.apiKey, &clipUrl, error)) {
+        if (!capcut->uploadFile(clipPaths.at(i), m_request.apiKey, &clipUrl, error,
+                                [&] { return aborted(); })) {
+            if (failIfAborted()) {
+                return false;
+            }
             emitFailure(1, QStringLiteral("切片上传失败"));
             return false;
         }
@@ -3185,8 +3330,15 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     stepClock.restart();
     emitStep(2, PipelineUi::StepStatus::Running, 0,
              QStringLiteral("正在新建 %1×%2 工程").arg(canvasWidth).arg(canvasHeight));
+    if (failIfAborted()) {
+        return false;
+    }
     CapCutDraftInfo draft;
-    if (!capcut->createDraft(canvasWidth, canvasHeight, &draft, error)) {
+    if (!capcut->createDraft(canvasWidth, canvasHeight, &draft, error,
+                             [&] { return aborted(); })) {
+        if (failIfAborted()) {
+            return false;
+        }
         emitFailure(2, QStringLiteral("创建剪映草稿失败"));
         return false;
     }
@@ -3220,6 +3372,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
         }
     }
 
+    if (failIfAborted()) {
+        return false;
+    }
     stepClock.restart();
     emitStep(3, PipelineUi::StepStatus::Running, 0,
              QStringLiteral("写入 %1 个视频片段").arg(videos.size()));
@@ -3229,6 +3384,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
         // 同一随机系数，保证转场仍落在两段之间。
         int written = 0;
         for (int i = 0; i < videos.size();) {
+            if (failIfAborted()) {
+                return false;
+            }
             QVector<CapCutVideoInfo> batch;
             if (i == transitionPairIndex && i + 1 < videos.size()) {
                 batch.append(videos.at(i));
@@ -3244,14 +3402,22 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                      QStringLiteral("写入第 %1/%2 个视频片段")
                          .arg(written + 1)
                          .arg(videos.size()));
-            if (!capcut->addVideos(draft.draftUrl, batch, scale, scale, error)) {
+            if (!capcut->addVideos(draft.draftUrl, batch, scale, scale, error,
+                                   [&] { return aborted(); })) {
+                if (failIfAborted()) {
+                    return false;
+                }
                 emitFailure(3, QStringLiteral("添加切片资源失败"));
                 return false;
             }
             written += batch.size();
         }
         packagingDetails.append(QStringLiteral("切片随机放大"));
-    } else if (!capcut->addVideos(draft.draftUrl, videos, 1.0, 1.0, error)) {
+    } else if (!capcut->addVideos(draft.draftUrl, videos, 1.0, 1.0, error,
+                                  [&] { return aborted(); })) {
+        if (failIfAborted()) {
+            return false;
+        }
         emitFailure(3, QStringLiteral("添加切片资源失败"));
         return false;
     }
@@ -3268,6 +3434,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                  QStringLiteral("正在叠加自动包装"));
     }
     if (m_request.effects) {
+        if (failIfAborted()) {
+            return false;
+        }
         const QVector<EffectPreset> &presets = effectPresets();
         const EffectPreset preset =
             presets.at(QRandomGenerator::global()->bounded(int(presets.size())));
@@ -3280,8 +3449,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
             const QVector<CapCutEffectInfo> effects = {
                 {title, effectStartUs, effectEndUs},
             };
-            if (capcut->addEffects(draft.draftUrl, effects, &effectError)) {
+            if (capcut->addEffects(draft.draftUrl, effects, &effectError,
+                                   [&] { return aborted(); })) {
                 packagingDetails.append(QStringLiteral("特效「%1」").arg(title));
+            } else if (failIfAborted()) {
+                return false;
             } else {
                 qWarning() << "Video effect skipped:" << effectError;
                 packagingDetails.append(QStringLiteral("特效未写入"));
@@ -3292,6 +3464,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
         }
     }
     if (m_request.stickers) {
+        if (failIfAborted()) {
+            return false;
+        }
         const QVector<StickerPreset> &presets = stickerPresets();
         const StickerPreset preset =
             presets.at(QRandomGenerator::global()->bounded(int(presets.size())));
@@ -3306,10 +3481,12 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                    QString::fromLatin1(preset.stickerId),
                                    stickerStartUs, stickerEndUs, preset.scale,
                                    preset.transformX, preset.transformY,
-                                   &stickerError)) {
+                                   &stickerError, [&] { return aborted(); })) {
                 qInfo() << "Video sticker added:" << name << preset.stickerId
                         << stickerStartUs << stickerEndUs;
                 packagingDetails.append(QStringLiteral("贴纸「%1」").arg(name));
+            } else if (failIfAborted()) {
+                return false;
             } else {
                 qWarning() << "Video sticker skipped:" << stickerError;
                 packagingDetails.append(QStringLiteral("贴纸未写入"));
@@ -3321,6 +3498,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
         }
     }
     if (m_request.filters && offsetMs > 0) {
+        if (failIfAborted()) {
+            return false;
+        }
         const QStringList &titles = filterTitles();
         const QString title =
             titles.at(QRandomGenerator::global()->bounded(int(titles.size())));
@@ -3330,8 +3510,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
         const QVector<CapCutFilterInfo> filters = {
             {title, 0, offsetMs * 1000, intensity},
         };
-        if (capcut->addFilters(draft.draftUrl, filters, &filterError)) {
+        if (capcut->addFilters(draft.draftUrl, filters, &filterError,
+                               [&] { return aborted(); })) {
             packagingDetails.append(QStringLiteral("滤镜「%1」").arg(title));
+        } else if (failIfAborted()) {
+            return false;
         } else {
             qWarning() << "Video filter skipped:" << filterError;
             packagingDetails.append(QStringLiteral("滤镜未写入"));
@@ -3342,6 +3525,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     // 放在主轨之前会被完全不透明的主轨盖住，放在字幕之后会盖住字幕。
     // 取图或落轨失败都只降级记录，不阻断成片。
     if (m_request.dedup) {
+        if (failIfAborted()) {
+            return false;
+        }
         emitStep(3, PipelineUi::StepStatus::Running, 95,
                  QStringLiteral("正在叠加去重图片"));
         AssetsClient assets(http);
@@ -3352,7 +3538,10 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                     return assets.randomImages(kDedupImageCount, kDedupImageTag,
                                                &images, attemptError);
                 },
-                &imageError)) {
+                &imageError, abortFlag)) {
+            if (failIfAborted()) {
+                return false;
+            }
             qWarning() << "Dedup images skipped:" << imageError;
             packagingDetails.append(QStringLiteral("去重图片未获取"));
         } else if (images.isEmpty()) {
@@ -3363,6 +3552,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 buildDedupPlacements(images, offsetMs * 1000);
             int applied = 0;
             for (const DedupImagePlacement &placement : placements) {
+                if (failIfAborted()) {
+                    return false;
+                }
                 // 去重图片链接同样只有 24 小时有效期：如果素材服务返回了
                 // resource_id，就在真正写轨前通过 AK/SK 再取一次最新签名地址。
                 QString freshUrl = placement.url;
@@ -3375,9 +3567,12 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                                           &resolved,
                                                           attemptError);
                             },
-                            &resolveError)) {
+                            &resolveError, abortFlag)) {
                         freshUrl = resolved;
                     } else {
+                        if (failIfAborted()) {
+                            return false;
+                        }
                         qWarning() << "Dedup image refresh failed:" << resolveError;
                         continue;
                     }
@@ -3391,8 +3586,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 if (capcut->addImages(draft.draftUrl, imageInfos,
                                       kDedupImageScale, kDedupImageScale,
                                       placement.transformX, placement.transformY,
-                                      kDedupImageAlpha, &addError)) {
+                                      kDedupImageAlpha, &addError,
+                                      [&] { return aborted(); })) {
                     ++applied;
+                } else if (failIfAborted()) {
+                    return false;
                 } else {
                     qWarning() << "Dedup image skipped:" << addError;
                 }
@@ -3421,7 +3619,14 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
              QStringLiteral("逐句写入 %1 条字幕").arg(captions.size()));
     // 字体、描边、入场动画与位置每条成片随机选择一套。
     const CapCutCaptionStyle captionStyle = randomCaptionStyle();
-    if (!capcut->addCaptions(draft.draftUrl, captions, captionStyle, error)) {
+    if (failIfAborted()) {
+        return false;
+    }
+    if (!capcut->addCaptions(draft.draftUrl, captions, captionStyle, error,
+                             [&] { return aborted(); })) {
+        if (failIfAborted()) {
+            return false;
+        }
         emitFailure(4, QStringLiteral("添加字幕失败"));
         return false;
     }
@@ -3433,6 +3638,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     if (m_request.sfx && captions.isEmpty()) {
         sfxNote = QStringLiteral("没有可配音效的字幕");
     } else if (m_request.sfx) {
+        if (failIfAborted()) {
+            return false;
+        }
         // 音效目录与 URL 只在本次草稿写入前实时获取：素材服务签名链接
         // 只有 24 小时有效期，不能复用上一轮/上一条草稿的地址。
         AssetsClient assets(http);
@@ -3443,10 +3651,13 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 [&](QString *attemptError) {
                     return assets.listSfx(&sfxAssets, attemptError);
                 },
-                &sfxCatalogError)) {
+                &sfxCatalogError, abortFlag)) {
             sfxCategories = buildSfxCategories(sfxAssets);
             qInfo() << "SFX catalog ready:" << sfxCategories.size();
         } else {
+            if (failIfAborted()) {
+                return false;
+            }
             qWarning() << "SFX catalog unavailable:" << sfxCatalogError;
             sfxNote = QStringLiteral("音效素材不可用");
         }
@@ -3475,7 +3686,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
             const auto onSfxStatus = [&emitStep](const QString &text) {
                 emitStep(4, PipelineUi::StepStatus::Running, 35, text);
             };
-            if (!llm->selectSfx(sfxRequest, &selections, &sfxError, onSfxStatus)) {
+            if (!llm->selectSfx(sfxRequest, &selections, &sfxError, onSfxStatus,
+                                [&] { return aborted(); })) {
+                if (failIfAborted()) {
+                    return false;
+                }
                 qWarning() << "SFX selection failed:" << sfxError;
                 sfxNote = QStringLiteral("音效未生成");
             } else {
@@ -3499,6 +3714,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 QVector<CapCutAudioInfo> sfxInfos;
                 sfxInfos.reserve(take);
                 for (int i = 0; i < take; ++i) {
+                    if (failIfAborted()) {
+                        return false;
+                    }
                     const int captionIndex = eligible.at(i);
                     const SfxCategory &category =
                         sfxCategories.at(selections.at(captionIndex));
@@ -3519,7 +3737,10 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                                           &freshUrl,
                                                           attemptError);
                             },
-                            &resolveError)) {
+                            &resolveError, abortFlag)) {
+                        if (failIfAborted()) {
+                            return false;
+                        }
                         qWarning() << "SFX resource refresh failed:"
                                    << category.name << category.resourceId
                                    << resolveError;
@@ -3539,6 +3760,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 int written = 0;
                 bool failed = false;
                 for (int batch = 0; batch < batches.size(); ++batch) {
+                    if (failIfAborted()) {
+                        return false;
+                    }
                     emitStep(4, PipelineUi::StepStatus::Running,
                              40 + 10 * batch / qMax(1, int(batches.size())),
                              QStringLiteral("正在写入 %1/%2 组音效")
@@ -3546,8 +3770,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                  .arg(batches.size()));
                     QString audioError;
                     if (capcut->addAudios(draft.draftUrl, batches.at(batch),
-                                          &audioError)) {
+                                          &audioError,
+                                          [&] { return aborted(); })) {
                         written += int(batches.at(batch).size());
+                    } else if (failIfAborted()) {
+                        return false;
                     } else {
                         failed = true;
                         qWarning() << "SFX batch failed:" << audioError;
@@ -3573,6 +3800,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     // 取曲或写轨失败都不阻断草稿，只在「添加字幕」步骤详情里提示。
     QString bgmNote;
     if (m_request.bgm && offsetMs > 0) {
+        if (failIfAborted()) {
+            return false;
+        }
         emitStep(4, PipelineUi::StepStatus::Running, 50,
                  QStringLiteral("正在随机匹配背景音乐"));
         AssetsClient assets(http);
@@ -3582,7 +3812,10 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 [&](QString *attemptError) {
                     return assets.randomBgm(&track, attemptError);
                 },
-                &bgmError)) {
+                &bgmError, abortFlag)) {
+            if (failIfAborted()) {
+                return false;
+            }
             // 随机接口返回的链接仅在本次使用；若带 resource_id 再刷新一次，
             // 确保写入草稿的是刚刚通过 AK/SK 获取的新签名地址。
             if (!track.resourceId.isEmpty()) {
@@ -3594,9 +3827,12 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                                       &freshUrl,
                                                       attemptError);
                         },
-                        &resolveError)) {
+                        &resolveError, abortFlag)) {
                     track.url = freshUrl;
                 } else {
+                    if (failIfAborted()) {
+                        return false;
+                    }
                     qWarning() << "BGM resource refresh failed:" << resolveError;
                 }
             }
@@ -3609,13 +3845,16 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 const QVector<CapCutAudioInfo> audios =
                     buildBgmAudioInfos(offsetMs * 1000, bgmMs * 1000, track.url);
                 QString audioError;
-                if (capcut->addAudios(draft.draftUrl, audios, &audioError)) {
+                if (capcut->addAudios(draft.draftUrl, audios, &audioError,
+                                      [&] { return aborted(); })) {
                     qInfo() << "BGM added:" << track.name << bgmMs << "ms, segments:"
                             << audios.size();
                     bgmNote = QStringLiteral("背景音乐「%1」").arg(track.name);
                     if (audios.size() > 1) {
                         bgmNote += QStringLiteral(" · 循环 %1 次").arg(audios.size());
                     }
+                } else if (failIfAborted()) {
+                    return false;
                 } else {
                     qWarning() << "BGM skipped:" << audioError;
                     bgmNote = QStringLiteral("背景音乐未写入");
@@ -3636,6 +3875,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     int englishCount = 0;
     QString englishNote;
     if (m_request.bilingualSubtitles && !captions.isEmpty()) {
+        if (failIfAborted()) {
+            return false;
+        }
         if (!llm) {
             englishNote = QStringLiteral("翻译服务不可用");
         } else {
@@ -3664,7 +3906,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                     emitStep(4, PipelineUi::StepStatus::Running, 60, text);
                 };
                 if (!llm->translateCaptions(translationRequest, &translations,
-                                            &translationError, onTranslateStatus)) {
+                                            &translationError, onTranslateStatus,
+                                            [&] { return aborted(); })) {
+                    if (failIfAborted()) {
+                        return false;
+                    }
                     qWarning() << "Caption translation failed:" << translationError;
                     englishNote = QStringLiteral("英文译文生成失败");
                 } else {
@@ -3705,6 +3951,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                         int failedGroups = 0;
                         for (auto it = englishGroups.constBegin();
                              it != englishGroups.constEnd(); ++it) {
+                            if (failIfAborted()) {
+                                return false;
+                            }
                             emitStep(4, PipelineUi::StepStatus::Running,
                                      80 + 20 * writtenGroups
                                          / qMax(1, englishGroups.size()),
@@ -3714,8 +3963,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                             groupStyle.transformY = it.key();
                             QString englishError;
                             if (capcut->addCaptions(draft.draftUrl, it.value(),
-                                                    groupStyle, &englishError)) {
+                                                    groupStyle, &englishError,
+                                                    [&] { return aborted(); })) {
                                 englishCount += it.value().size();
+                            } else if (failIfAborted()) {
+                                return false;
                             } else {
                                 ++failedGroups;
                                 qWarning() << "Add English captions failed:"
@@ -3735,6 +3987,9 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
         }
     }
 
+    if (failIfAborted()) {
+        return false;
+    }
     QString captionDetail;
     if (englishCount > 0) {
         captionDetail = QStringLiteral("%1 条中文字幕 · %2 条英文译文 · %3")

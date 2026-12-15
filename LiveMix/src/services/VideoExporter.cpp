@@ -121,7 +121,18 @@ QString VideoExporter::targetPath() const
     if (name.isEmpty()) {
         name = QStringLiteral("成片");
     }
-    return QDir(m_exportDir).filePath(name + QStringLiteral(".mp4"));
+    // 批量导出最多多路并发；用「标题 + draft_id」命名，避免不同草稿标题
+    // 相同时互相覆盖，也保证同一草稿的成片文件名稳定可续传。
+    QString draftKey = m_draftName.trimmed();
+    if (!draftKey.isEmpty()) {
+        draftKey = MediaUtils::sanitizeFileComponent(draftKey, 80);
+    } else if (m_draftRowId >= 0) {
+        draftKey = QString::number(m_draftRowId);
+    } else {
+        draftKey = QStringLiteral("未命名");
+    }
+    return QDir(m_exportDir).filePath(
+        name + QLatin1Char('_') + draftKey + QStringLiteral(".mp4"));
 }
 
 void VideoExporter::report(bool force)
