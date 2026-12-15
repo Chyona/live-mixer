@@ -2,6 +2,7 @@
 
 #include "../core/AppConfig.h"
 #include "../core/MediaUtils.h"
+#include "../core/NotificationSound.h"
 #include "../media/FfmpegLocator.h"
 #include "../media/FfmpegUtils.h"
 #include "../oral/OralDraftDownloadTask.h"
@@ -5691,6 +5692,7 @@ void OralPage::onPipelineFinished(bool success, const QString &message,
         m_pipelineThread = nullptr;
     }
     emit taskStatusChanged(QString(), false);
+    NotificationSound::playIfEnabled(m_config);
 
     if (!success) {
         m_run.done = true;
@@ -6893,6 +6895,7 @@ void OralPage::onDraftFinished(bool success, const QString &localPath,
         m_draftThread = nullptr;
     }
     m_draftTask = nullptr;
+    NotificationSound::playIfEnabled(m_config);
     if (!success) {
         m_draftState = 0;
         if (m_resultDraftButton) {

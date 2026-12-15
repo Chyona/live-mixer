@@ -3,6 +3,7 @@
 #include "DigitalPageHelpers.h"
 
 #include "../core/AppConfig.h"
+#include "../core/NotificationSound.h"
 #include "../digital/DigitalPipelineService.h"
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
@@ -222,6 +223,7 @@ void DigitalPage::onPipelineFinished(
         m_pipelineThread = nullptr;
     }
     emit taskStatusChanged(QString(), false);
+    NotificationSound::playIfEnabled(m_config);
 
     if (!success) {
         m_hasRun = false;

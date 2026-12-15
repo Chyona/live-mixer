@@ -7,6 +7,7 @@
 #include "../core/CacheCleaner.h"
 #include "../core/FileManager.h"
 #include "../core/MediaUtils.h"
+#include "../core/NotificationSound.h"
 #include "../data/MediaRepository.h"
 #include "../media/FfmpegLocator.h"
 #include "../media/FfmpegUtils.h"
@@ -1021,6 +1022,9 @@ void MainWindow::wireSignals()
                 // 批量任务由批量弹窗与汇总 Toast 统一收尾，不逐条定位目录。
                 const bool inBatch = m_downloads && m_downloads->batchRunning()
                     && m_downloads->isBatchJob(job.draftRowId);
+                if (!inBatch) {
+                    NotificationSound::playIfEnabled(m_configStore.get());
+                }
                 if (job.status == DraftDownloadStatus::Done) {
                     if (inBatch) {
                         return;
@@ -1070,6 +1074,7 @@ void MainWindow::wireSignals()
                 refreshResults();
                 refreshMaterialLibrary();
                 updateDraftStatusBar();
+                NotificationSound::playIfEnabled(m_configStore.get());
                 const bool dialogOpen = m_batchDialog && m_batchDialog->isVisible()
                     && m_batchDialog->mode() == BatchExportDialog::Mode::Draft;
                 if (!dialogOpen) {
@@ -1219,6 +1224,7 @@ void MainWindow::wireSignals()
                 if (inBatch) {
                     return;
                 }
+                NotificationSound::playIfEnabled(m_configStore.get());
                 const bool dialogOpen = m_videoDialog
                     && m_videoDialogDraftId == job.draftRowId
                     && m_videoDialog->isVisible();
@@ -1250,6 +1256,7 @@ void MainWindow::wireSignals()
                     m_results->setVideoBatch(batch);
                 }
                 updateDraftStatusBar();
+                NotificationSound::playIfEnabled(m_configStore.get());
                 const bool dialogOpen = m_batchDialog && m_batchDialog->isVisible()
                     && m_batchDialog->mode() == BatchExportDialog::Mode::Video;
                 if (!dialogOpen) {
@@ -1389,9 +1396,7 @@ void MainWindow::wireSignals()
 
                 const AppConfig config =
                     m_configStore ? m_configStore->config() : AppConfig();
-                if (config.general.soundOnComplete) {
-                    QApplication::beep();
-                }
+                NotificationSound::playIfEnabled(m_configStore.get());
                 if (config.general.systemNotifications) {
                     ensureTray();
                     if (m_tray) {
@@ -2126,6 +2131,8 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
                 // 失败前可能已生成部分草稿，结果页与视频库入口统一刷新一次。
                 refreshResults();
                 refreshMaterialLibrary();
+                // 一键成片结束：无论成功失败都提示用户回来处理下一步。
+                NotificationSound::playIfEnabled(m_configStore.get());
                 if (success) {
                     showToast(message);
                 } else {
