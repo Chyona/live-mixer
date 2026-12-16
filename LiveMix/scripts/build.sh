@@ -34,7 +34,7 @@ LiveMix Studio 一键编译脚本（macOS / Linux）
   --release            编译 Release 版本
   --clean              编译前删除构建目录
   --run                编译成功后启动应用
-  -j, --jobs N         并行编译线程数（默认由 CMake 决定）
+  -j, --jobs N         并行编译线程数（默认: CPU 核心数）
   --qt PATH            指定 Qt 6 安装前缀
   --build-dir DIR      指定构建目录（默认: build）
   --ffmpeg-dir DIR     指定 ffmpeg/ffprobe 所在目录，编译时打入应用包
@@ -138,6 +138,17 @@ if [ -n "$JOBS" ]; then
         ''|*[!0-9]*) fail "--jobs 必须是正整数" ;;
     esac
     [ "$JOBS" -gt 0 ] || fail "--jobs 必须是正整数"
+else
+    # 不传 --parallel 的并行度时，CMake 会原样传给 make -j（不限并发），
+    # 在 CPU/内存较小的 CI 机器上会同时启动全部编译任务，导致内存抖动卡死。
+    if command -v nproc >/dev/null 2>&1; then
+        JOBS="$(nproc 2>/dev/null || true)"
+    elif command -v sysctl >/dev/null 2>&1; then
+        JOBS="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+    fi
+    case "$JOBS" in
+        ''|*[!0-9]*|0) JOBS="" ;;
+    esac
 fi
 
 case "$BUILD_DIR" in
@@ -254,9 +265,9 @@ if ! cmake "${configure_args[@]}"; then
 fi
 
 info "编译 LiveMix Studio ($BUILD_TYPE)"
-build_args=(--build "$BUILD_DIR" --config "$BUILD_TYPE" --parallel)
+build_args=(--build "$BUILD_DIR" --config "$BUILD_TYPE")
 if [ -n "$JOBS" ]; then
-    build_args+=("$JOBS")
+    build_args+=(--parallel "$JOBS")
 fi
 cmake "${build_args[@]}"
 
