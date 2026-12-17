@@ -76,19 +76,14 @@ jobs:
       - name: 准备代码
         uses: actions/checkout@v4
 
+      # 不启用 Actions cache：缓存按 tag ref 隔离，每个 tag 都会重复写入约 1.5 GB，
+      # 很快逼近单仓 10 GB 上限，反而导致 cache miss。Qt / FFmpeg 每次现装现下。
       - name: 安装 Qt
         uses: jurplel/install-qt-action@v4
         with:
           version: ${{ env.QT_VERSION }}
           arch: clang_64
           modules: qtmultimedia
-          cache: true
-
-      - name: 缓存 FFmpeg
-        uses: actions/cache@v4
-        with:
-          path: LiveMix/third_party/ffmpeg
-          key: ffmpeg-static-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('LiveMix/scripts/fetch-ffmpeg.sh') }}
 
       - name: 下载 FFmpeg
         run: ./scripts/fetch-ffmpeg.sh --output "third_party/ffmpeg/macos-${{ matrix.arch }}"
@@ -221,6 +216,8 @@ jobs:
             LiveMix/dist/*-setup.dmg
             LiveMix/dist/*-setup.dmg.sha256
           if-no-files-found: error
+          # 仅用于同一次 run 的 release job，发布后即被删除，留存时间保持最短
+          retention-days: 1
 
   windows:
     name: Windows x64 Installer
@@ -246,19 +243,12 @@ jobs:
           version: ${{ env.QT_VERSION }}
           arch: win64_msvc2022_64
           modules: qtmultimedia
-          cache: true
           # aqtinstall 3.3.0 不认识 Qt 6.11+ 在 Windows 上改用的仓库结构：
           # 现在的目录是 qt6_6120/qt6_6120_msvc2022_64/，它会去请求
           # qt6_6120/qt6_6120/Updates.xml，直接报
           # "Failed to locate XML data for Qt version '6.12.0'"。
           # 固定到包含修复（miurahr/aqtinstall#1000）的 master 提交。
           aqtsource: 'https://github.com/miurahr/aqtinstall/archive/5a49f2b391ae8ee1d3c0dd87f8b33c1d49a4deb7.tar.gz'
-
-      - name: 缓存 FFmpeg
-        uses: actions/cache@v4
-        with:
-          path: LiveMix/third_party/ffmpeg
-          key: ffmpeg-static-${{ runner.os }}-x64-${{ hashFiles('LiveMix/scripts/fetch-ffmpeg.ps1') }}
 
       - name: 下载 FFmpeg
         shell: pwsh
@@ -286,6 +276,7 @@ jobs:
             LiveMix/dist/*-setup.exe
             LiveMix/dist/*-setup.exe.sha256
           if-no-files-found: error
+          retention-days: 1
 
   release:
     name: Publish GitHub Release
@@ -294,6 +285,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - name: 下载安装包
         uses: actions/download-artifact@v4
@@ -327,3 +319,16 @@ jobs:
               --generate-notes
           fi
           echo "已发布 ${#assets[@]} 个文件到 Release $tag"
+
+      - name: 清理本次运行的 Artifacts
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts" --paginate --jq '.artifacts[].id')"
+          for id in $ids; do
+            echo "删除 Artifact: $id"
+            gh api -X DELETE "repos/${GH_REPO}/actions/artifacts/${id}" || true
+          done
