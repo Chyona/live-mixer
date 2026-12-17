@@ -124,6 +124,69 @@ function Get-ToolVersion {
     return ($stdout -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
 }
 
+# 查找 MSVC 运行库（Microsoft.VC143.CRT）目录，优先使用 VS 开发者环境变量，
+# 其次通过 vswhere / 常见安装路径查找最新的 Redist 版本。
+# 目标机器可能只有旧版 VC++ 运行库（例如 MSVCP140.dll 14.32），与 Qt 6.12 /
+# 新版 MSVC 2022 构建产物不兼容会在启动时崩溃，因此必须随安装包分发应用本地副本。
+function Find-VcRuntimeDir {
+    $found = @()
+
+    if (-not [string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
+        $direct = Join-Path $env:VCToolsRedistDir 'x64\Microsoft.VC143.CRT'
+        if (Test-Path -LiteralPath (Join-Path $direct 'msvcp140.dll')) {
+            $found += Get-Item -LiteralPath $direct
+        }
+    }
+
+    $searchRoots = @()
+    $vswhere = $null
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ([string]::IsNullOrWhiteSpace($base)) {
+            continue
+        }
+        $candidate = Join-Path $base 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $candidate) {
+            $vswhere = $candidate
+            break
+        }
+    }
+    if ($vswhere) {
+        $installPaths = & $vswhere -all -products * -property installationPath -nologo 2>$null
+        foreach ($installPath in @($installPaths)) {
+            if (-not [string]::IsNullOrWhiteSpace($installPath)) {
+                $searchRoots += (Join-Path $installPath 'VC\Redist\MSVC')
+            }
+        }
+    }
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ([string]::IsNullOrWhiteSpace($base)) {
+            continue
+        }
+        foreach ($edition in @('BuildTools', 'Community', 'Professional', 'Enterprise')) {
+            $searchRoots += (Join-Path $base "Microsoft Visual Studio\2022\$edition\VC\Redist\MSVC")
+        }
+    }
+    foreach ($root in $searchRoots) {
+        if (-not (Test-Path -LiteralPath $root)) {
+            continue
+        }
+        $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue
+        foreach ($version in $versions) {
+            $crtDir = Join-Path $version.FullName 'x64\Microsoft.VC143.CRT'
+            if (Test-Path -LiteralPath (Join-Path $crtDir 'msvcp140.dll')) {
+                $found += Get-Item -LiteralPath $crtDir
+            }
+        }
+    }
+    if ($found.Count -eq 0) {
+        return $null
+    }
+    $latest = $found | Sort-Object {
+        try { [version]$_.Parent.Parent.Name } catch { [version]'0.0.0.0' }
+    } -Descending | Select-Object -First 1
+    return $latest.FullName
+}
+
 # --- resolve ffmpeg ---------------------------------------------------------
 
 if ([string]::IsNullOrWhiteSpace($FFmpegDir) -and
@@ -239,6 +302,20 @@ if ($LASTEXITCODE -ne 0) {
     throw "windeployqt 部署失败（退出码 $LASTEXITCODE）。"
 }
 
+Write-Step '部署 Visual C++ 运行库'
+$vcRuntimeDir = Find-VcRuntimeDir
+if (-not $vcRuntimeDir) {
+    throw '未找到 Visual C++ 运行库目录（Microsoft.VC143.CRT）。请安装 Visual Studio 2022 的 C++ 生成工具后重试。'
+}
+Write-Host "  运行库目录: $vcRuntimeDir"
+$crtDlls = @(Get-ChildItem -LiteralPath $vcRuntimeDir -Filter '*.dll' -File)
+if ($crtDlls.Count -eq 0) {
+    throw "Visual C++ 运行库目录中没有 DLL：$vcRuntimeDir"
+}
+foreach ($dll in $crtDlls) {
+    Copy-Item -LiteralPath $dll.FullName -Destination $stageDir -Force
+}
+
 # The desktop app needs no input-context plugins; removing them also prevents
 # accidentally shipping Qt Virtual Keyboard components.
 $inputContexts = Join-Path $stageDir 'platforminputcontexts'
@@ -265,14 +342,14 @@ foreach ($required in @(
         'Qt6Multimedia.dll',
         'Qt6MultimediaWidgets.dll',
         'platforms\qwindows.dll',
-        'sqldrivers\qsqlite.dll')) {
+        'sqldrivers\qsqlite.dll',
+        'msvcp140.dll',
+        'msvcp140_1.dll',
+        'vcruntime140.dll',
+        'vcruntime140_1.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $stageDir $required))) {
         throw "部署结果缺少 $required：$stageDir"
     }
-}
-
-if (-not (Test-Path -LiteralPath (Join-Path $stageDir 'vcruntime140.dll'))) {
-    Write-Warning '未复制 vcruntime140.dll，目标机器可能需要安装 VC++ 运行库。'
 }
 
 $ffmpegVersion = Get-ToolVersion -Exe (Join-Path $stageDir 'ffmpeg.exe') -Label '安装包中的 ffmpeg.exe'
