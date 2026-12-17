@@ -136,14 +136,14 @@ HttpResponse HttpClient::get(const QUrl &url, int timeoutMs,
 
 HttpResponse HttpClient::getWithHeaders(
     const QUrl &url, const QVector<QPair<QByteArray, QByteArray>> &headers,
-    int timeoutMs)
+    int timeoutMs, const std::function<bool()> &shouldAbort)
 {
     QNetworkRequest request(url);
     applyCommonHeaders(&request);
     for (const QPair<QByteArray, QByteArray> &header : headers) {
         request.setRawHeader(header.first, header.second);
     }
-    return waitForReply(m_manager.get(request), timeoutMs);
+    return waitForReply(m_manager.get(request), timeoutMs, shouldAbort);
 }
 
 HttpResponse HttpClient::postJson(const QUrl &url, const QJsonObject &payload,
