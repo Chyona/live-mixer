@@ -46,10 +46,12 @@ public:
                      const std::function<bool()> &shouldAbort = {});
 
     // 带自定义请求头的 GET；素材服务的 HMAC 签名头由调用方生成。
+    // shouldAbort 非空时用于取消长时间等待中的请求（例如异步任务轮询）。
     HttpResponse getWithHeaders(
         const QUrl &url,
         const QVector<QPair<QByteArray, QByteArray>> &headers,
-        int timeoutMs = 30000);
+        int timeoutMs = 30000,
+        const std::function<bool()> &shouldAbort = {});
 
     HttpResponse postJson(const QUrl &url, const QJsonObject &payload,
                           const QByteArray &authorization = QByteArray(),

@@ -686,10 +686,13 @@ AsrChunkJobResult executeAsrChunkJob(
             int retryAfterMs = 0;
             AsrTranscript candidate;
             QString attemptError;
-            if (asr.transcribe(
+            bool taskSubmitted = false;
+            bool taskTerminalFailure = false;
+            if (asr.transcribeAsync(
                     audioUrl, input.gatewayBaseUrl, input.apiKey, &candidate,
                     &attemptError, &httpStatus, &retryAfterMs,
-                    [&] { return aborted(); })) {
+                    [&] { return aborted(); }, &taskSubmitted,
+                    &taskTerminalFailure)) {
                 QString validationError;
                 if (validateChunkTranscript(candidate, slice,
                                             &validationError)) {
@@ -709,6 +712,12 @@ AsrChunkJobResult executeAsrChunkJob(
                 return false;
             }
             transcribeError = attemptError;
+            // 异步任务已经在网关侧创建：查询阶段的瞬时错误/等待超时不能再
+            // 重发或二分（服务端任务可能仍在执行并计费）；只有任务明确进入
+            // 终态失败时才允许沿用原来的重试/二分策略。
+            if (taskSubmitted && !taskTerminalFailure) {
+                break;
+            }
             const bool rateLimited =
                 isRateLimitError(httpStatus, attemptError);
             if (!rateLimited && isSplitWorthyAsrError(attemptError)) {
