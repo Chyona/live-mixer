@@ -41,6 +41,7 @@ private:
     bool selectPlatformAsset(const QJsonObject &data, UpdateInfo *info) const;
     void promptUpdate(const UpdateInfo &info, QWidget *parent);
     void promptManualDownload(const QString &version, QWidget *parent);
+    void promptCheckFailure(const QString &reason, QWidget *parent);
     void startDownload(const UpdateInfo &info, QWidget *parent);
     void beginInstall(const UpdateInfo &info, const QString &filePath, QWidget *parent);
     void reportFailure(const QString &message, const QString &detail = QString());

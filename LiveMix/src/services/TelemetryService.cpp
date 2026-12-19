@@ -30,6 +30,8 @@
 namespace {
 
 constexpr int kHeartbeatIntervalMs = 6 * 60 * 60 * 1000;
+constexpr int kHeartbeatRetryMs = 5 * 60 * 1000;
+constexpr int kReportRetryMs = 60 * 1000;
 constexpr int kStartupDelayMs = 1500;
 constexpr int kReportTimeoutMs = 15000;
 constexpr int kMaxPendingReports = 50;
@@ -100,6 +102,20 @@ public:
                 flushPending();
             });
         }
+        if (!m_heartbeatRetryTimer) {
+            m_heartbeatRetryTimer = new QTimer(this);
+            m_heartbeatRetryTimer->setSingleShot(true);
+            m_heartbeatRetryTimer->setInterval(kHeartbeatRetryMs);
+            connect(m_heartbeatRetryTimer, &QTimer::timeout, this, [this] {
+                sendHeartbeat();
+            });
+        }
+        if (!m_retryTimer) {
+            m_retryTimer = new QTimer(this);
+            m_retryTimer->setSingleShot(true);
+            m_retryTimer->setInterval(kReportRetryMs);
+            connect(m_retryTimer, &QTimer::timeout, this, [this] { flushPending(); });
+        }
 
         QTimer::singleShot(kStartupDelayMs, this, [this] {
             sendHeartbeat();
@@ -112,6 +128,12 @@ public:
     {
         if (m_heartbeatTimer) {
             m_heartbeatTimer->stop();
+        }
+        if (m_heartbeatRetryTimer) {
+            m_heartbeatRetryTimer->stop();
+        }
+        if (m_retryTimer) {
+            m_retryTimer->stop();
         }
         m_config = nullptr;
     }
@@ -132,9 +154,11 @@ public:
 
         const QString trimmedMessage =
             message.trimmed().isEmpty() ? QStringLiteral("未知错误") : message.trimmed();
-        const QString signature = category + QLatin1Char('|') + module
-            + QLatin1Char('|') + trimmedMessage;
-        const QDateTime now = QDateTime::currentDateTime();
+        // 签名包含任务标识：同一任务重复报同一错误时去重，不同任务失败分别上报。
+        const QString signature = category + QLatin1Char('|') + module + QLatin1Char('|')
+            + taskId + QLatin1Char('|') + step + QLatin1Char('|') + trimmedMessage;
+        // 使用 UTC 时间（RFC3339 带 Z 后缀），避免本地时间缺少时区偏移被服务端拒绝。
+        const QDateTime now = QDateTime::currentDateTimeUtc();
         if (!force) {
             const auto it = m_recentSignatures.constFind(signature);
             if (it != m_recentSignatures.constEnd()
@@ -186,7 +210,7 @@ public:
 private:
     void sendHeartbeat()
     {
-        if (!m_network) {
+        if (!m_network || !m_config) {
             return;
         }
         const ClientInfo::OsInfo os = ClientInfo::collect();
@@ -202,9 +226,16 @@ private:
             QStringLiteral("/openapi/webui/v1/clients/heartbeat"));
         QNetworkReply *reply = m_network->post(
             jsonRequest(url), QJsonDocument(payload).toJson(QJsonDocument::Compact));
-        connect(reply, &QNetworkReply::finished, this, [reply] {
-            if (reply->error() != QNetworkReply::NoError) {
-                qDebug() << "Telemetry heartbeat failed:" << reply->errorString();
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            const int status =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const bool ok = reply->error() == QNetworkReply::NoError && status >= 200
+                && status < 300;
+            if (!ok) {
+                qDebug() << "Telemetry heartbeat failed:" << reply->errorString() << status;
+                if (m_heartbeatRetryTimer && !m_heartbeatRetryTimer->isActive()) {
+                    m_heartbeatRetryTimer->start();
+                }
             }
             reply->deleteLater();
         });
@@ -247,7 +278,7 @@ private:
 
     void flushPending()
     {
-        if (!m_network) {
+        if (!m_network || !m_config) {
             return;
         }
         QDir pending(pendingDir());
@@ -296,10 +327,17 @@ private:
             // 2xx 表示已接收；400/413 说明内容永久无效，删除避免无限重试。
             const bool drop = ok || status == 400 || status == 413;
             if (drop) {
+                if (!ok) {
+                    qWarning() << "Telemetry report rejected and dropped:" << status
+                               << reply->errorString();
+                }
                 QFile::remove(path);
             } else {
                 qDebug() << "Telemetry report failed, will retry later:" << reply->errorString()
                          << status;
+                if (m_retryTimer && !m_retryTimer->isActive()) {
+                    m_retryTimer->start();
+                }
             }
             m_inFlight.remove(path);
             reply->deleteLater();
@@ -310,6 +348,8 @@ private:
     ConfigStore *m_config = nullptr;
     QNetworkAccessManager *m_network = nullptr;
     QTimer *m_heartbeatTimer = nullptr;
+    QTimer *m_heartbeatRetryTimer = nullptr;
+    QTimer *m_retryTimer = nullptr;
     QHash<QString, QDateTime> m_recentSignatures;
     QSet<QString> m_inFlight;
 };

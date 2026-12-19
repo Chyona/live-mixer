@@ -71,7 +71,7 @@ LiveMix Studio 把最耗时的部分交给 AI：**自动转写整场内容 → �
 ## 下载安装
 
 <p align="center">
-  <a href="https://gogoshine.com"><strong>前往官方网站下载 →</strong></a><br>
+  <a href="https://www.gogoshine.com/livemix"><strong>前往官方网站下载 →</strong></a><br>
   <sub>支持 macOS 与 Windows</sub>
 </p>
 

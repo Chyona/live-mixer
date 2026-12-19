@@ -71,7 +71,7 @@ Built for **live commerce, knowledge sharing, and gaming & entertainment** teams
 ## Download & install
 
 <p align="center">
-  <a href="https://gogoshine.com"><strong>Download from the official website →</strong></a><br>
+  <a href="https://www.gogoshine.com/livemix"><strong>Download from the official website →</strong></a><br>
   <sub>Available for macOS and Windows</sub>
 </p>
 

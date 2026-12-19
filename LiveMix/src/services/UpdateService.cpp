@@ -10,10 +10,13 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
 #include <QMessageBox>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -23,6 +26,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QStringList>
 #include <QSysInfo>
 #include <QTimer>
 #include <QUrl>
@@ -78,6 +82,114 @@ QString shellQuote(const QString &value)
     QString escaped = value;
     escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
     return QLatin1Char('\'') + escaped + QLatin1Char('\'');
+}
+#endif
+
+#if defined(Q_OS_WIN)
+QString powerShellQuote(const QString &value)
+{
+    QString escaped = value;
+    escaped.replace(QLatin1Char('\''), QStringLiteral("''"));
+    return escaped;
+}
+
+bool runProcessAndWait(QProcess &process, const QString &program, const QStringList &arguments,
+                       QString *error)
+{
+    process.start(program, arguments);
+    if (!process.waitForStarted(5000)) {
+        *error = QStringLiteral("%1 启动失败：%2").arg(program, process.errorString());
+        return false;
+    }
+    if (!process.waitForFinished(180000)) {
+        process.kill();
+        process.waitForFinished(3000);
+        *error = QStringLiteral("%1 执行超时").arg(program);
+        return false;
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        QString detail = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+        if (detail.isEmpty()) {
+            detail = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
+        }
+        if (detail.isEmpty()) {
+            detail = QStringLiteral("退出码 %1").arg(process.exitCode());
+        }
+        *error = detail;
+        return false;
+    }
+    return true;
+}
+
+// 服务端 Windows 资产可能是 NSIS 安装程序本身，也可能是包含安装程序的 zip 压缩包。
+// 这里统一解压 zip 并返回其中 setup 可执行文件的路径。
+bool extractWindowsInstaller(const QString &zipPath, const QString &destDir, QString *exePath,
+                             QString *error)
+{
+    QDir dest(destDir);
+    if (dest.exists() && !dest.removeRecursively()) {
+        *error = QStringLiteral("无法清理旧的解压目录");
+        return false;
+    }
+    if (!QDir().mkpath(destDir)) {
+        *error = QStringLiteral("无法创建解压目录");
+        return false;
+    }
+
+    QString tarError = QStringLiteral("未找到 tar");
+    bool extracted = false;
+    const QString tar = QStandardPaths::findExecutable(QStringLiteral("tar"));
+    if (!tar.isEmpty()) {
+        QProcess process;
+        extracted = runProcessAndWait(
+            process, tar,
+            {QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), destDir}, &tarError);
+    }
+    if (!extracted) {
+        QString powerShell = QStandardPaths::findExecutable(QStringLiteral("powershell"));
+        if (powerShell.isEmpty()) {
+            powerShell = QStandardPaths::findExecutable(QStringLiteral("powershell.exe"));
+        }
+        if (powerShell.isEmpty()) {
+            *error = QStringLiteral("解压失败：%1").arg(tarError);
+            return false;
+        }
+        QProcess process;
+        const QString script =
+            QStringLiteral("Expand-Archive -LiteralPath '%1' -DestinationPath '%2' -Force")
+                .arg(powerShellQuote(QDir::toNativeSeparators(zipPath)),
+                     powerShellQuote(QDir::toNativeSeparators(destDir)));
+        QString powerShellError;
+        if (!runProcessAndWait(
+                process, powerShell,
+                {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
+                 QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"),
+                 QStringLiteral("-Command"), script},
+                &powerShellError)) {
+            *error = QStringLiteral("解压失败：%1；%2").arg(tarError, powerShellError);
+            return false;
+        }
+    }
+
+    QString fallback;
+    QDirIterator it(destDir, QStringList{QStringLiteral("*.exe")}, QDir::Files,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString candidate = it.next();
+        if (candidate.contains(QStringLiteral("setup"), Qt::CaseInsensitive)) {
+            *exePath = candidate;
+            return true;
+        }
+        if (fallback.isEmpty()) {
+            fallback = candidate;
+        }
+    }
+    if (fallback.isEmpty()) {
+        *error = QStringLiteral("压缩包中未找到安装程序");
+        return false;
+    }
+    *exePath = fallback;
+    return true;
 }
 #endif
 
@@ -204,14 +316,17 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
     m_checking = false;
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray body = reply->readAll();
+    const QNetworkReply::NetworkError networkErrorCode = reply->error();
     const QString networkError = reply->errorString();
-    const bool networkOk = reply->error() == QNetworkReply::NoError;
     reply->deleteLater();
 
-    auto showManualError = [userInitiated, parent](const QString &message) {
-        if (userInitiated && parent) {
-            QMessageBox::warning(parent, QStringLiteral("检查更新"), message);
+    auto failCheck = [this, parent](const QString &reason) {
+        // 先上报再弹窗：服务端恢复后可从本地队列补发。
+        reportFailure(QStringLiteral("检查更新失败"), reason);
+        if (!parent) {
+            return;
         }
+        promptCheckFailure(reason, parent);
     };
 
     if (status == 404) {
@@ -222,21 +337,36 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
         }
         return;
     }
-    if (!networkOk || status != 200) {
-        showManualError(QStringLiteral("检查更新失败：%1").arg(networkError));
+    if (networkErrorCode != QNetworkReply::NoError || status != 200) {
+        QString reason;
+        if (status != 0 && status != 200) {
+            reason = QStringLiteral("服务端暂不可用（HTTP %1）").arg(status);
+        } else if (networkErrorCode == QNetworkReply::TimeoutError) {
+            reason = QStringLiteral("连接更新服务超时");
+        } else if (networkErrorCode == QNetworkReply::HostNotFoundError) {
+            reason = QStringLiteral("无法解析更新服务器地址");
+        } else if (networkErrorCode == QNetworkReply::ConnectionRefusedError) {
+            reason = QStringLiteral("无法连接更新服务器");
+        } else if (networkErrorCode == QNetworkReply::RemoteHostClosedError) {
+            reason = QStringLiteral("更新服务器中断了连接");
+        } else {
+            reason = networkError.isEmpty() ? QStringLiteral("网络异常") : networkError;
+        }
+        failCheck(reason);
         return;
     }
 
-    const QJsonDocument document = QJsonDocument::fromJson(body);
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
     const QJsonObject root = document.object();
     if (!document.isObject() || root.value(QStringLiteral("code")).toInt(-1) != 0) {
-        showManualError(QStringLiteral("检查更新失败：服务端返回异常"));
+        failCheck(QStringLiteral("服务端返回异常"));
         return;
     }
     const QJsonObject data = root.value(QStringLiteral("data")).toObject();
     const QString remoteVersion = data.value(QStringLiteral("version")).toString().trimmed();
     if (remoteVersion.isEmpty()) {
-        showManualError(QStringLiteral("检查更新失败：缺少版本信息"));
+        failCheck(QStringLiteral("缺少版本信息"));
         return;
     }
 
@@ -294,7 +424,7 @@ void UpdateService::promptManualDownload(const QString &version, QWidget *parent
 
     const QAbstractButton *clicked = box.clickedButton();
     if (clicked == downloadButton) {
-        QDesktopServices::openUrl(QUrl(Brand::website()));
+        QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
     } else if (clicked == skipButton && m_config) {
         AppConfig config = m_config->config();
         config.update.skippedVersion = version;
@@ -302,6 +432,28 @@ void UpdateService::promptManualDownload(const QString &version, QWidget *parent
         m_config->save();
     }
     Q_UNUSED(laterButton);
+}
+
+void UpdateService::promptCheckFailure(const QString &reason, QWidget *parent)
+{
+    if (!parent) {
+        return;
+    }
+    QMessageBox box(QMessageBox::Warning, QStringLiteral("检查更新"),
+                    QStringLiteral("检查更新失败：%1\n\n暂时无法获取最新版本信息，"
+                                   "可前往官网手动下载最新版本安装包升级。")
+                        .arg(reason),
+                    QMessageBox::NoButton, parent);
+    QPushButton *downloadButton = box.addButton(QStringLiteral("前往官网下载"),
+                                               QMessageBox::AcceptRole);
+    QPushButton *closeButton = box.addButton(QStringLiteral("关闭"),
+                                             QMessageBox::RejectRole);
+    Q_UNUSED(closeButton);
+    box.setDefaultButton(downloadButton);
+    box.exec();
+    if (box.clickedButton() == downloadButton) {
+        QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
+    }
 }
 
 void UpdateService::promptUpdate(const UpdateInfo &info, QWidget *parent)
@@ -392,23 +544,26 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
 
     QNetworkReply *reply = m_network->get(request);
     m_downloadReply = reply;
-    connect(progress, &QProgressDialog::canceled, this, [this, reply] {
+    const QPointer<QNetworkReply> replyGuard(reply);
+    const QPointer<QProgressDialog> progressGuard(progress);
+    const QPointer<QWidget> parentGuard(parent);
+    connect(progress, &QProgressDialog::canceled, this, [this, replyGuard] {
         m_downloadCancelled = true;
-        if (reply) {
-            reply->abort();
+        if (replyGuard) {
+            replyGuard->abort();
         }
     });
 
     connect(reply, &QNetworkReply::downloadProgress, this,
-            [progress](qint64 received, qint64 total) {
-                if (!progress) {
+            [progressGuard](qint64 received, qint64 total) {
+                if (!progressGuard) {
                     return;
                 }
                 if (total > 0) {
-                    progress->setRange(0, 100);
-                    progress->setValue(static_cast<int>(received * 100 / total));
+                    progressGuard->setRange(0, 100);
+                    progressGuard->setValue(static_cast<int>(received * 100 / total));
                 } else {
-                    progress->setRange(0, 0);
+                    progressGuard->setRange(0, 0);
                 }
             });
     connect(reply, &QNetworkReply::readyRead, this, [this, reply, file] {
@@ -422,7 +577,7 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
         }
     });
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, file, filePath, info, progress, parent] {
+            [this, reply, file, filePath, info, progressGuard, parentGuard] {
                 const bool cancelled = m_downloadCancelled;
                 const int status =
                     reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -431,14 +586,17 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
                 file->flush();
                 file->close();
                 delete file;
-                if (m_progress == progress) {
+                if (m_progress == progressGuard) {
                     m_progress = nullptr;
                 }
-                progress->close();
-                progress->deleteLater();
+                if (progressGuard) {
+                    progressGuard->close();
+                    progressGuard->deleteLater();
+                }
                 m_downloadReply = nullptr;
                 reply->deleteLater();
 
+                QWidget *parent = parentGuard.data();
                 if (cancelled) {
                     QFile::remove(filePath);
                     return;
@@ -469,13 +627,44 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
 
 void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath, QWidget *parent)
 {
-#if defined(Q_OS_WIN)
     Q_UNUSED(info);
+#if defined(Q_OS_WIN)
+    QString installerPath = filePath;
+    QByteArray magic;
+    {
+        QFile package(filePath);
+        if (package.open(QIODevice::ReadOnly)) {
+            magic = package.read(4);
+        }
+    }
+    if (magic.startsWith(QByteArrayLiteral("PK\x03\x04"))
+        || magic.startsWith(QByteArrayLiteral("PK\x05\x06"))) {
+        const QString extractDir =
+            QDir(QFileInfo(filePath).absolutePath()).filePath(QStringLiteral("extracted"));
+        QString exePath;
+        QString error;
+        QGuiApplication::setOverrideCursor(Qt::WaitCursor);
+        const bool extracted = extractWindowsInstaller(filePath, extractDir, &exePath, &error);
+        QGuiApplication::restoreOverrideCursor();
+        if (!extracted) {
+            QFile::remove(filePath);
+            const QString message = QStringLiteral("解压更新包失败");
+            failUpdate(parent, message, error,
+                       QStringLiteral("%1：%2").arg(message, error));
+            return;
+        }
+        installerPath = exePath;
+    } else if (!magic.startsWith(QByteArrayLiteral("MZ"))) {
+        QFile::remove(filePath);
+        const QString message = QStringLiteral("更新包格式无法识别");
+        failUpdate(parent, message, filePath, message);
+        return;
+    }
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
     sei.lpVerb = L"runas";
-    sei.lpFile = reinterpret_cast<LPCWSTR>(filePath.utf16());
+    sei.lpFile = reinterpret_cast<LPCWSTR>(installerPath.utf16());
     sei.lpParameters = L"/S";
     sei.nShow = SW_HIDE;
     if (!ShellExecuteExW(&sei)) {
@@ -486,13 +675,13 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
             return;
         }
         const QString message = QStringLiteral("启动安装程序失败（错误码 %1）").arg(error);
-        failUpdate(parent, message, filePath, message);
+        failUpdate(parent, message, installerPath, message);
         return;
     }
     if (sei.hProcess) {
         CloseHandle(sei.hProcess);
     }
-    qInfo() << "Starting silent update installer" << filePath;
+    qInfo() << "Starting silent update installer" << installerPath;
     QTimer::singleShot(300, [] { QCoreApplication::quit(); });
 #elif defined(Q_OS_MACOS)
     QString appPath;
@@ -510,8 +699,8 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         QMessageBox::information(
             parent, QStringLiteral("无法自动安装"),
             QStringLiteral("当前运行环境不是 .app 应用包，无法自动覆盖安装。"
-                           "请在浏览器中打开下载地址手动安装。"));
-        QDesktopServices::openUrl(QUrl(info.url));
+                           "请在浏览器中打开官网手动下载安装包。"));
+        QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
         return;
     }
 
@@ -544,6 +733,7 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "  rmdir \"$MOUNT\" >/dev/null 2>&1\n"
         "}\n"
         "trap cleanup EXIT\n"
+        "/usr/bin/hdiutil verify \"$DMG\" >/dev/null 2>&1 || exit 7\n"
         "mkdir -p \"$MOUNT\" || exit 1\n"
         "/usr/bin/hdiutil attach \"$DMG\" -nobrowse -noautoopen -mountpoint \"$MOUNT\" "
         ">/dev/null 2>&1 || exit 2\n"
@@ -574,7 +764,7 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "  /bin/rm -rf \"$APP.updating\" >/dev/null 2>&1\n"
         "  /usr/bin/open \"$APP\" >/dev/null 2>&1\n"
         "  ( /usr/bin/osascript -e 'display dialog \"自动升级失败，已恢复并重新打开旧版本。"
-        "请前往 https://gogoshine.com 手动下载新版本。\" buttons {\"知道了\"} "
+        "请前往 %5 手动下载新版本。\" buttons {\"知道了\"} "
         "default button 1 with title \"LiveMix Studio\"' >/dev/null 2>&1 & )\n"
         "  /bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
         "  exit 1\n"
@@ -591,7 +781,8 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "/bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
         "exit 0\n")
                                       .arg(QString::number(getpid()), shellQuote(appPath),
-                                           shellQuote(installPath), shellQuote(updateDir));
+                                           shellQuote(installPath), shellQuote(updateDir),
+                                           Brand::downloadPage());
 
     auto writeScript = [](const QString &path, const QString &content) -> bool {
         QFile file(path);
@@ -656,6 +847,6 @@ void UpdateService::failUpdate(QWidget *parent, const QString &reportMessage,
     box.setDefaultButton(closeButton);
     box.exec();
     if (box.clickedButton() == manualButton) {
-        QDesktopServices::openUrl(QUrl(Brand::website()));
+        QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
     }
 }
