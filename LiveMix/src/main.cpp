@@ -116,6 +116,11 @@ int main(int argc, char *argv[])
     }
 
     MainWindow window;
+    const bool previewMode = parser.isSet(pageOption) || parser.isSet(modalOption)
+        || parser.isSet(fullscreenOption) || parser.isSet(pipelineStepOption)
+        || parser.isSet(clickOption) || parser.isSet(scrollBottomOption)
+        || parser.isSet(screenshotOption) || parser.isSet(localFileOption);
+    window.initializeBackgroundServices(!previewMode);
     window.setPreviewLocalFile(parser.value(localFileOption));
     if (parser.isSet(pageOption)) {
         window.showPageForPreview(parser.value(pageOption));

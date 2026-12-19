@@ -52,9 +52,30 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) LiveMix"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+; 静默自动升级时等待旧版本进程退出，避免覆盖正在运行的可执行文件。
+Function WaitForOldAppExit
+  StrCpy $0 0
+  wait_loop:
+    nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq LiveMixStudio.exe" /NH | find /I "LiveMixStudio.exe" >nul'
+    Pop $1
+    Pop $2
+    StrCmp $1 "0" 0 wait_done
+    IntOp $0 $0 + 1
+    IntCmp $0 60 wait_done
+    Sleep 500
+    Goto wait_loop
+  wait_done:
+FunctionEnd
+
 Section "LiveMix Studio" SecMain
   SetShellVarContext all
   SetRegView 64
+
+  IfSilent silent_install
+    Goto wait_done
+  silent_install:
+    Call WaitForOldAppExit
+  wait_done:
 
   SetOutPath "$INSTDIR"
   File /r "${APP_SOURCE_DIR}\*"
@@ -79,6 +100,13 @@ Section "LiveMix Studio" SecMain
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LiveMixStudio" "EstimatedSize" "$0"
+
+  ; 静默升级完成后自动启动新版本。
+  IfSilent silent_relaunch
+    Goto relaunch_done
+  silent_relaunch:
+    ExecShell "open" "$INSTDIR\LiveMixStudio.exe"
+  relaunch_done:
 SectionEnd
 
 Section "Uninstall"

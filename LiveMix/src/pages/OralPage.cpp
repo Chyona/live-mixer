@@ -7,6 +7,7 @@
 #include "../media/FfmpegUtils.h"
 #include "../oral/OralDraftDownloadTask.h"
 #include "../oral/OralPipelineService.h"
+#include "../services/TelemetryService.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
 #include "../ui/StudioPosters.h"
@@ -5697,6 +5698,7 @@ void OralPage::onPipelineFinished(bool success, const QString &message,
     if (!success) {
         m_run.done = true;
         updateProcessing();
+        Telemetry::reportTaskFailure(QStringLiteral("oral"), message);
         QMessageBox::warning(this, QStringLiteral("智能口播生成失败"),
                              message);
         emit toastRequested(QStringLiteral("智能口播生成失败：%1").arg(message));

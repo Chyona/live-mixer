@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr int kConfigVersion = 5;
+constexpr int kConfigVersion = 6;
 
 // 旧版本的默认缓存上限；升级到 v2 时把仍为该值的配置迁移到新的 100GB 默认。
 constexpr int kLegacyCacheLimitGb = 10;
@@ -156,6 +156,10 @@ QJsonObject toJson(const AppConfig &config)
     general.insert(QStringLiteral("soundOnComplete"), config.general.soundOnComplete);
     general.insert(QStringLiteral("systemNotifications"),
                    config.general.systemNotifications);
+    general.insert(QStringLiteral("errorReporting"), config.general.errorReporting);
+
+    QJsonObject update;
+    update.insert(QStringLiteral("skippedVersion"), config.update.skippedVersion);
 
     QJsonObject root;
     root.insert(QStringLiteral("version"), config.version);
@@ -165,6 +169,7 @@ QJsonObject toJson(const AppConfig &config)
     root.insert(QStringLiteral("ai"), ai);
     root.insert(QStringLiteral("finish"), finish);
     root.insert(QStringLiteral("general"), general);
+    root.insert(QStringLiteral("update"), update);
     return root;
 }
 
@@ -250,6 +255,7 @@ AppConfig ConfigStore::normalized(const AppConfig &config)
     if (result.general.theme != QLatin1String("system")) {
         result.general.theme = QStringLiteral("dark");
     }
+    result.update.skippedVersion = result.update.skippedVersion.trimmed();
     return result;
 }
 
@@ -296,6 +302,7 @@ bool ConfigStore::load(QString *error)
     const QJsonObject ai = root.value(QStringLiteral("ai")).toObject();
     const QJsonObject finish = root.value(QStringLiteral("finish")).toObject();
     const QJsonObject general = root.value(QStringLiteral("general")).toObject();
+    const QJsonObject update = root.value(QStringLiteral("update")).toObject();
 
     AppConfig loaded = defaults();
     loaded.storage.recordingDir =
@@ -381,6 +388,10 @@ bool ConfigStore::load(QString *error)
         general, QStringLiteral("soundOnComplete"), loaded.general.soundOnComplete);
     loaded.general.systemNotifications = boolValue(
         general, QStringLiteral("systemNotifications"), loaded.general.systemNotifications);
+    loaded.general.errorReporting = boolValue(
+        general, QStringLiteral("errorReporting"), loaded.general.errorReporting);
+    loaded.update.skippedVersion = stringValue(
+        update, QStringLiteral("skippedVersion"), loaded.update.skippedVersion);
 
     m_config = normalized(loaded);
     if (detectDraftDirectoryIfPossible(&m_config)) {

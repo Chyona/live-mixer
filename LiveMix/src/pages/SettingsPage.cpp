@@ -3,6 +3,8 @@
 #include "../core/AppConfig.h"
 #include "../core/Brand.h"
 #include "../core/DraftDirectory.h"
+#include "../services/TelemetryService.h"
+#include "../services/UpdateService.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
 
@@ -13,6 +15,7 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
@@ -1110,13 +1113,15 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
     QVector<CheckBox *> generalChecks;
     auto *startup = makeCheckRow({QStringLiteral("开机时自动启动"), backgroundLabel,
                                   QStringLiteral("任务完成时播放提示音"),
-                                  QStringLiteral("系统通知")},
+                                  QStringLiteral("系统通知"),
+                                  QStringLiteral("自动上报错误日志（帮助排查任务失败）")},
                                  {}, generalPane.content, &generalChecks);
-    if (generalChecks.size() == 4) {
+    if (generalChecks.size() == 5) {
         generalChecks[0]->setChecked(config.general.launchAtLogin);
         generalChecks[1]->setChecked(config.general.minimizeToBackground);
         generalChecks[2]->setChecked(config.general.soundOnComplete);
         generalChecks[3]->setChecked(config.general.systemNotifications);
+        generalChecks[4]->setChecked(config.general.errorReporting);
     }
     auto *startupField = makeField(QStringLiteral("启动与后台"), startup, QString(), false,
                                    generalPane.content);
@@ -1186,9 +1191,24 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
     aboutNamesLayout->addWidget(companyRow);
     aboutTopLayout->addWidget(aboutNames, 1);
 
+    auto *feedbackButton = new Button(QStringLiteral("反馈问题"), Button::Default, aboutTop);
+    connect(feedbackButton, &QAbstractButton::clicked, this, [this] {
+        bool ok = false;
+        const QString text = QInputDialog::getMultiLineText(
+            this, QStringLiteral("反馈问题"),
+            QStringLiteral("请描述遇到的问题（将附带当前版本、系统信息与近期日志）："),
+            QString(), &ok);
+        if (!ok || text.trimmed().isEmpty()) {
+            return;
+        }
+        Telemetry::reportManual(text.trimmed());
+        emit toastRequested(QStringLiteral("问题反馈已提交，感谢反馈"));
+    });
+    aboutTopLayout->addWidget(feedbackButton, 0, Qt::AlignVCenter);
+
     auto *checkUpdate = new Button(QStringLiteral("检查更新"), Button::Default, aboutTop);
     connect(checkUpdate, &QAbstractButton::clicked, this,
-            [this] { emit toastRequested(QStringLiteral("已是最新版本")); });
+            [this] { UpdateService::instance().check(true, this); });
     aboutTopLayout->addWidget(checkUpdate, 0, Qt::AlignVCenter);
     aboutLayout->addWidget(aboutTop);
     aboutLayout->addSpacing(12);
@@ -1285,11 +1305,12 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
         updated.general.theme = themeTabs->currentIndex() == 1
             ? QStringLiteral("system")
             : QStringLiteral("dark");
-        if (generalChecks.size() == 4) {
+        if (generalChecks.size() == 5) {
             updated.general.launchAtLogin = generalChecks[0]->isChecked();
             updated.general.minimizeToBackground = generalChecks[1]->isChecked();
             updated.general.soundOnComplete = generalChecks[2]->isChecked();
             updated.general.systemNotifications = generalChecks[3]->isChecked();
+            updated.general.errorReporting = generalChecks[4]->isChecked();
         }
 
         m_config->setConfig(updated);

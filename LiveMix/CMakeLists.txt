@@ -91,6 +91,8 @@ qt_add_executable(LiveMixStudio
     src/core/AppConfig.h
     src/core/AppConfig.cpp
     src/core/Brand.h
+    src/core/ClientIdentity.h
+    src/core/ClientIdentity.cpp
     src/core/DraftDirectory.h
     src/core/DraftDirectory.cpp
     src/core/AutoStart.h
@@ -151,6 +153,10 @@ qt_add_executable(LiveMixStudio
     src/services/DraftDownloadManager.cpp
     src/services/LiveClipService.h
     src/services/LiveClipService.cpp
+    src/services/TelemetryService.h
+    src/services/TelemetryService.cpp
+    src/services/UpdateService.h
+    src/services/UpdateService.cpp
     src/services/CaptionTiming.h
     src/services/CaptionTiming.cpp
     src/services/VideoExportJob.h
