@@ -305,6 +305,15 @@ case "$(uname -s)" in
         ;;
 esac
 
+if [ "$(uname -s)" = "Darwin" ] && [ -n "$APP_PATH" ]; then
+    # 自动更新可能把构建目录中的 App 替换成正式版（内含 macdeployqt 部署的 Qt）。
+    # 重新链接后的开发构建链接的是开发机 Qt，若保留这些产物会同时加载两套 Qt，
+    # 导致 TLS 插件初始化失败；每次编译后清理为纯开发构建。
+    rm -rf "$APP_PATH/Contents/Frameworks" \
+           "$APP_PATH/Contents/PlugIns" \
+           "$APP_PATH/Contents/_CodeSignature"
+fi
+
 info "编译完成"
 if [ -n "$APP_PATH" ]; then
     printf '  应用: %s\n' "$APP_PATH"

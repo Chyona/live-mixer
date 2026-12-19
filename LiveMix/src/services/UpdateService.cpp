@@ -83,6 +83,17 @@ QString shellQuote(const QString &value)
     escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
     return QLatin1Char('\'') + escaped + QLatin1Char('\'');
 }
+
+// 经 macdeployqt 打包的正式 App 同时带有 Qt 框架与平台插件。
+// 开发构建（链接开发机 Qt）缺少这些目录，不能自动覆盖安装，否则会混入两套 Qt。
+bool isPackagedAppBundle(const QString &appPath)
+{
+    const QString contents = QDir(appPath).filePath(QStringLiteral("Contents"));
+    return QFileInfo::exists(
+               QDir(contents).filePath(QStringLiteral("Frameworks/QtCore.framework/Versions/A/QtCore")))
+        && QFileInfo::exists(
+               QDir(contents).filePath(QStringLiteral("PlugIns/platforms/libqcocoa.dylib")));
+}
 #endif
 
 #if defined(Q_OS_WIN)
@@ -349,6 +360,10 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
             reason = QStringLiteral("无法连接更新服务器");
         } else if (networkErrorCode == QNetworkReply::RemoteHostClosedError) {
             reason = QStringLiteral("更新服务器中断了连接");
+        } else if (networkError.contains(QStringLiteral("TLS initialization failed"),
+                                         Qt::CaseInsensitive)
+                   || networkError.contains(QStringLiteral("TLS backend"), Qt::CaseInsensitive)) {
+            reason = QStringLiteral("安全连接组件初始化失败");
         } else {
             reason = networkError.isEmpty() ? QStringLiteral("网络异常") : networkError;
         }
@@ -627,8 +642,8 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
 
 void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath, QWidget *parent)
 {
-    Q_UNUSED(info);
 #if defined(Q_OS_WIN)
+    Q_UNUSED(info);
     QString installerPath = filePath;
     QByteArray magic;
     {
@@ -703,6 +718,19 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
         return;
     }
+    if (!isPackagedAppBundle(appPath)) {
+        QMessageBox::information(
+            parent, QStringLiteral("无法自动安装"),
+            QStringLiteral("当前为开发构建，不支持自动覆盖安装。"
+                           "请在浏览器中打开官网手动下载安装包。"));
+        QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
+        return;
+    }
+
+    QString expectedVersion = info.version.trimmed();
+    if (expectedVersion.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        expectedVersion.remove(0, 1);
+    }
 
     const QString updateDir =
         QDir(QStringLiteral("/tmp")).filePath(QStringLiteral("livemix-update-%1")
@@ -727,6 +755,7 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "DMG=%2\n"
         "APP=%3\n"
         "MOUNT=%4\n"
+        "EXPECTED=%5\n"
         "cleanup() {\n"
         "  /usr/bin/hdiutil detach \"$MOUNT\" -quiet >/dev/null 2>&1 || "
         "/usr/bin/hdiutil detach \"$MOUNT\" -force >/dev/null 2>&1\n"
@@ -742,6 +771,10 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "  if [ -d \"$candidate\" ]; then SRC=\"$candidate\"; break; fi\n"
         "done\n"
         "[ -n \"$SRC\" ] || exit 3\n"
+        "ACTUAL=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "
+        "\"$SRC/Contents/Info.plist\" 2>/dev/null)\n"
+        "[ \"$ACTUAL\" = \"$EXPECTED\" ] || exit 8\n"
+        "/usr/bin/codesign --verify --deep --strict \"$SRC\" >/dev/null 2>&1 || exit 9\n"
         "rm -rf \"$APP.updating\" \"$APP.old\"\n"
         "/usr/bin/ditto \"$SRC\" \"$APP.updating\" || exit 4\n"
         "/usr/bin/xattr -dr com.apple.quarantine \"$APP.updating\" >/dev/null 2>&1 || true\n"
@@ -750,7 +783,8 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "rm -rf \"$APP.old\"\n"
         "exit 0\n")
                                 .arg(shellQuote(updateDir), shellQuote(filePath),
-                                     shellQuote(appPath), shellQuote(mountPath));
+                                     shellQuote(appPath), shellQuote(mountPath),
+                                     shellQuote(expectedVersion));
     const QString launchScript = QStringLiteral(
         "#!/bin/sh\n"
         "PID=%1\n"

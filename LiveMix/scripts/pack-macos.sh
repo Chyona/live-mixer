@@ -198,7 +198,7 @@ fi
 
 [ "$(uname -s)" = "Darwin" ] || fail "DMG 打包仅支持 macOS。"
 
-for tool in cmake macdeployqt hdiutil codesign ditto lipo shasum; do
+for tool in cmake macdeployqt hdiutil codesign ditto lipo shasum otool; do
     command -v "$tool" >/dev/null 2>&1 || fail "缺少所需工具: $tool"
 done
 if [ "$DMG_STYLED" -eq 1 ]; then
@@ -333,6 +333,11 @@ info "复制应用包"
 STAGED_APP="$STAGING_DIR/LiveMixStudio.app"
 ditto "$APP_PATH" "$STAGED_APP"
 
+# 从干净状态重新部署，避免源构建目录残留的旧 Qt 框架/插件与本次构建混用。
+rm -rf "$STAGED_APP/Contents/Frameworks" \
+       "$STAGED_APP/Contents/PlugIns" \
+       "$STAGED_APP/Contents/_CodeSignature"
+
 info "部署 Qt 运行库和插件"
 DEPLOY_LOG="$LOG_DIR/macdeployqt.log"
 # Qt 6.11 起 macdeployqt 默认对应用做 ad-hoc 签名，并提供 -no-codesign；
@@ -347,6 +352,16 @@ if ! macdeployqt "${deploy_args[@]}" >"$DEPLOY_LOG" 2>&1; then
     cat "$DEPLOY_LOG" >&2
     fail "macdeployqt 部署失败。"
 fi
+
+# 主程序与 TLS 插件必须只依赖 App 内置的 @rpath Qt，禁止引用打包机上的外部 Qt 路径，
+# 否则运行时会同时加载两套 Qt 导致 TLS 初始化失败。
+for macho in "$STAGED_APP/Contents/MacOS/LiveMixStudio" \
+             "$STAGED_APP/Contents/PlugIns/tls/libqsecuretransportbackend.dylib"; do
+    if otool -L "$macho" | tail -n +2 \
+        | grep -qE '(^|[[:space:]])(/opt/homebrew|/usr/local|/Users/|/[^ ]*Cellar)'; then
+        fail "打包产物引用了外部 Qt 依赖: $macho"
+    fi
+done
 
 # macdeployqt deploys every optional plugin it finds. Keep imageformats: the
 # import dialog and video library save poster frames as PNG. Input contexts can

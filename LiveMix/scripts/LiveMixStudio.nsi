@@ -77,6 +77,17 @@ Section "LiveMix Studio" SecMain
     Call WaitForOldAppExit
   wait_done:
 
+  ; 覆盖升级时清理旧版插件目录，避免残留的 Qt 插件/DLL 与新版本混用。
+  RMDir /r "$INSTDIR\platforms"
+  RMDir /r "$INSTDIR\imageformats"
+  RMDir /r "$INSTDIR\multimedia"
+  RMDir /r "$INSTDIR\styles"
+  RMDir /r "$INSTDIR\sqldrivers"
+  RMDir /r "$INSTDIR\networkinformation"
+  RMDir /r "$INSTDIR\tls"
+  RMDir /r "$INSTDIR\generic"
+  RMDir /r "$INSTDIR\iconengines"
+
   SetOutPath "$INSTDIR"
   File /r "${APP_SOURCE_DIR}\*"
 
