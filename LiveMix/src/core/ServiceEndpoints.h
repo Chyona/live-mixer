@@ -22,4 +22,11 @@ QUrl capCutMateUrl(const QString &endpoint);
 // 素材服务 OpenAPI 的固定路径前缀；主机地址与凭证内置在 AssetsClient 中。
 QString assetsApiPrefix();
 
+// 后台站点基地址（客户端版本查询、心跳、问题上报与升级）。
+// 默认 https://gogoshine.com，可用环境变量 LIVEMIX_BACKEND_URL 覆盖便于本地联调。
+QString gogoshineBaseUrl();
+
+// 拼接后台客户端接口完整地址，例如 backendApiUrl("/openapi/webui/v1/clients/heartbeat")。
+QUrl backendApiUrl(const QString &path);
+
 } // namespace ServiceEndpoints

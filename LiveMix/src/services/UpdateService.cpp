@@ -1,0 +1,595 @@
+#include "UpdateService.h"
+
+#include "../core/AppConfig.h"
+#include "../core/ServiceEndpoints.h"
+#include "TelemetryService.h"
+
+#include <QAbstractButton>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMessageBox>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QProgressDialog>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <QSysInfo>
+#include <QTimer>
+#include <QUrl>
+#include <QUuid>
+#include <QVersionNumber>
+#include <QDebug>
+
+#if defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#elif defined(Q_OS_MACOS)
+#include <unistd.h>
+#endif
+
+namespace {
+
+constexpr int kCheckTimeoutMs = 15000;
+constexpr int kDownloadTimeoutMs = 60000;
+
+QString currentVersion()
+{
+    return QCoreApplication::applicationVersion();
+}
+
+QNetworkRequest apiRequest(const QUrl &url)
+{
+    QNetworkRequest request(url);
+    request.setRawHeader("Accept", "application/json");
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("LiveMixStudio/%1").arg(currentVersion()));
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(kCheckTimeoutMs);
+    return request;
+}
+
+QString safeFileName(QString value)
+{
+    static const QRegularExpression invalid(QStringLiteral("[^A-Za-z0-9._-]"));
+    value.replace(invalid, QStringLiteral("_"));
+    return value.isEmpty() ? QStringLiteral("update") : value;
+}
+
+#if defined(Q_OS_MACOS)
+QString shellQuote(const QString &value)
+{
+    QString escaped = value;
+    escaped.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + escaped + QLatin1Char('\'');
+}
+#endif
+
+} // namespace
+
+UpdateService &UpdateService::instance()
+{
+    static UpdateService *service = new UpdateService();
+    return *service;
+}
+
+UpdateService::UpdateService(QObject *parent)
+    : QObject(parent)
+{
+    m_network = new QNetworkAccessManager(this);
+}
+
+void UpdateService::setConfigStore(ConfigStore *configStore)
+{
+    m_config = configStore;
+}
+
+bool UpdateService::isNewerVersion(const QString &remote, const QString &current) const
+{
+    QString remoteRaw = remote.trimmed();
+    QString currentRaw = current.trimmed();
+    if (remoteRaw.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        remoteRaw.remove(0, 1);
+    }
+    if (currentRaw.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        currentRaw.remove(0, 1);
+    }
+
+    qsizetype remoteSuffixIndex = 0;
+    qsizetype currentSuffixIndex = 0;
+    const QVersionNumber remoteVersion = QVersionNumber::fromString(remoteRaw, &remoteSuffixIndex);
+    const QVersionNumber currentVersionNumber =
+        QVersionNumber::fromString(currentRaw, &currentSuffixIndex);
+    if (remoteVersion.isNull() || currentVersionNumber.isNull()) {
+        return false;
+    }
+
+    const int cmp = QVersionNumber::compare(remoteVersion, currentVersionNumber);
+    if (cmp != 0) {
+        return cmp > 0;
+    }
+
+    const bool remotePrerelease = remoteSuffixIndex < remoteRaw.size()
+        && remoteRaw.at(remoteSuffixIndex) == QLatin1Char('-');
+    const bool currentPrerelease = currentSuffixIndex < currentRaw.size()
+        && currentRaw.at(currentSuffixIndex) == QLatin1Char('-');
+    if (!remotePrerelease && currentPrerelease) {
+        return true;
+    }
+    if (remotePrerelease && !currentPrerelease) {
+        return false;
+    }
+    if (remotePrerelease && currentPrerelease) {
+        return remoteRaw.mid(remoteSuffixIndex) > currentRaw.mid(currentSuffixIndex);
+    }
+    return false;
+}
+
+bool UpdateService::selectPlatformAsset(const QJsonObject &data, UpdateInfo *info) const
+{
+    QString urlKey;
+    QString shaKey;
+#if defined(Q_OS_WIN)
+    urlKey = QStringLiteral("windowsX64Url");
+    shaKey = QStringLiteral("windowsX64Sha256");
+#elif defined(Q_OS_MACOS)
+    if (QSysInfo::currentCpuArchitecture().startsWith(QStringLiteral("arm"))) {
+        urlKey = QStringLiteral("macosAppleUrl");
+        shaKey = QStringLiteral("macosAppleSha256");
+    } else {
+        urlKey = QStringLiteral("macosIntelUrl");
+        shaKey = QStringLiteral("macosIntelSha256");
+    }
+#else
+    Q_UNUSED(data);
+    Q_UNUSED(info);
+    return false;
+#endif
+    const QString rawUrl = data.value(urlKey).toString().trimmed();
+    const QString sha = data.value(shaKey).toString().trimmed().toLower();
+    const QUrl url(rawUrl);
+    static const QRegularExpression shaPattern(QStringLiteral("^[0-9a-f]{64}$"));
+    if (!url.isValid() || (url.scheme() != QLatin1String("http")
+                           && url.scheme() != QLatin1String("https"))) {
+        return false;
+    }
+    if (!shaPattern.match(sha).hasMatch()) {
+        return false;
+    }
+    info->url = url.toString();
+    info->sha256 = sha;
+    return true;
+}
+
+void UpdateService::check(bool userInitiated, QWidget *parent)
+{
+    if (m_checking) {
+        if (userInitiated && parent) {
+            QMessageBox::information(parent, QStringLiteral("检查更新"),
+                                     QStringLiteral("正在检查更新，请稍候…"));
+        }
+        return;
+    }
+    m_checking = true;
+
+    const QUrl url = ServiceEndpoints::backendApiUrl(
+        QStringLiteral("/openapi/webui/v1/client-versions/latest"));
+    QPointer<QWidget> parentGuard(parent);
+    QNetworkReply *reply = m_network->get(apiRequest(url));
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, userInitiated, parentGuard] {
+                handleCheckReply(reply, userInitiated, parentGuard.data());
+            });
+}
+
+void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, QWidget *parent)
+{
+    m_checking = false;
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QByteArray body = reply->readAll();
+    const QString networkError = reply->errorString();
+    const bool networkOk = reply->error() == QNetworkReply::NoError;
+    reply->deleteLater();
+
+    auto showManualError = [userInitiated, parent](const QString &message) {
+        if (userInitiated && parent) {
+            QMessageBox::warning(parent, QStringLiteral("检查更新"), message);
+        }
+    };
+
+    if (status == 404) {
+        if (userInitiated && parent) {
+            QMessageBox::information(
+                parent, QStringLiteral("检查更新"),
+                QStringLiteral("当前已是最新版本（v%1）。").arg(currentVersion()));
+        }
+        return;
+    }
+    if (!networkOk || status != 200) {
+        showManualError(QStringLiteral("检查更新失败：%1").arg(networkError));
+        return;
+    }
+
+    const QJsonDocument document = QJsonDocument::fromJson(body);
+    const QJsonObject root = document.object();
+    if (!document.isObject() || root.value(QStringLiteral("code")).toInt(-1) != 0) {
+        showManualError(QStringLiteral("检查更新失败：服务端返回异常"));
+        return;
+    }
+    const QJsonObject data = root.value(QStringLiteral("data")).toObject();
+    const QString remoteVersion = data.value(QStringLiteral("version")).toString().trimmed();
+    if (remoteVersion.isEmpty()) {
+        showManualError(QStringLiteral("检查更新失败：缺少版本信息"));
+        return;
+    }
+
+    if (!isNewerVersion(remoteVersion, currentVersion())) {
+        if (userInitiated && parent) {
+            QMessageBox::information(
+                parent, QStringLiteral("检查更新"),
+                QStringLiteral("当前已是最新版本（v%1）。").arg(currentVersion()));
+        }
+        return;
+    }
+
+    if (!userInitiated && m_config
+        && m_config->config().update.skippedVersion == remoteVersion) {
+        return;
+    }
+
+    UpdateInfo info;
+    info.version = remoteVersion;
+    info.releaseNotes = data.value(QStringLiteral("releaseNotes")).toString().trimmed();
+    if (!selectPlatformAsset(data, &info)) {
+        showManualError(QStringLiteral("发现新版本 %1，但当前平台缺少可用的安装包或 SHA256 校验信息，"
+                                       "请前往官网手动下载。")
+                            .arg(remoteVersion));
+        return;
+    }
+
+    if (!parent) {
+        return;
+    }
+    promptUpdate(info, parent);
+}
+
+void UpdateService::promptUpdate(const UpdateInfo &info, QWidget *parent)
+{
+    const QString notes = info.releaseNotes.isEmpty()
+        ? QStringLiteral("暂无更新说明")
+        : info.releaseNotes;
+    QMessageBox box(QMessageBox::Question, QStringLiteral("发现新版本"),
+                    QStringLiteral("发现新版本 %1（当前 v%2）\n\n%3")
+                        .arg(info.version, currentVersion(), notes),
+                    QMessageBox::NoButton, parent);
+    QPushButton *updateButton = box.addButton(QStringLiteral("立即更新"),
+                                              QMessageBox::AcceptRole);
+    QPushButton *laterButton = box.addButton(QStringLiteral("稍后"),
+                                             QMessageBox::RejectRole);
+    QPushButton *skipButton = box.addButton(QStringLiteral("跳过此版本"),
+                                            QMessageBox::DestructiveRole);
+    box.setDefaultButton(updateButton);
+    box.exec();
+
+    const QAbstractButton *clicked = box.clickedButton();
+    if (clicked == updateButton) {
+        startDownload(info, parent);
+    } else if (clicked == skipButton) {
+        if (m_config) {
+            AppConfig config = m_config->config();
+            config.update.skippedVersion = info.version;
+            m_config->setConfig(config);
+            m_config->save();
+        }
+    }
+    Q_UNUSED(laterButton);
+}
+
+void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
+{
+    if (m_downloadReply) {
+        return;
+    }
+
+    QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (cacheDir.isEmpty()) {
+        cacheDir = QDir::tempPath();
+    }
+    const QString updatesDir = QDir(cacheDir).filePath(QStringLiteral("updates"));
+    QDir().mkpath(updatesDir);
+
+#if defined(Q_OS_WIN)
+    const QString extension = QStringLiteral(".exe");
+#elif defined(Q_OS_MACOS)
+    const QString extension = QStringLiteral(".dmg");
+#else
+    const QString extension = QStringLiteral(".bin");
+#endif
+    const QString fileName = QStringLiteral("LiveMixStudio-%1-setup%2")
+                                 .arg(safeFileName(info.version), extension);
+    const QString filePath = QDir(updatesDir).filePath(fileName);
+    QFile::remove(filePath);
+
+    auto *file = new QFile(filePath);
+    if (!file->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        const QString error = file->errorString();
+        delete file;
+        QMessageBox::warning(parent, QStringLiteral("更新失败"),
+                             QStringLiteral("无法写入更新文件：%1").arg(error));
+        reportFailure(QStringLiteral("无法写入更新文件"), error);
+        return;
+    }
+
+    m_downloadCancelled = false;
+    m_hash.reset();
+
+    auto *progress = new QProgressDialog(QStringLiteral("正在下载更新 %1…").arg(info.version),
+                                         QStringLiteral("取消"), 0, 100, parent);
+    progress->setWindowTitle(QStringLiteral("软件更新"));
+    progress->setWindowModality(Qt::WindowModal);
+    progress->setMinimumDuration(0);
+    progress->setAutoClose(false);
+    progress->setAutoReset(false);
+    progress->setValue(0);
+    m_progress = progress;
+
+    QNetworkRequest request(QUrl(info.url));
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("LiveMixStudio/%1").arg(currentVersion()));
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setTransferTimeout(kDownloadTimeoutMs);
+
+    QNetworkReply *reply = m_network->get(request);
+    m_downloadReply = reply;
+    connect(progress, &QProgressDialog::canceled, this, [this, reply] {
+        m_downloadCancelled = true;
+        if (reply) {
+            reply->abort();
+        }
+    });
+
+    connect(reply, &QNetworkReply::downloadProgress, this,
+            [progress](qint64 received, qint64 total) {
+                if (!progress) {
+                    return;
+                }
+                if (total > 0) {
+                    progress->setRange(0, 100);
+                    progress->setValue(static_cast<int>(received * 100 / total));
+                } else {
+                    progress->setRange(0, 0);
+                }
+            });
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, file] {
+        const QByteArray chunk = reply->readAll();
+        if (chunk.isEmpty()) {
+            return;
+        }
+        m_hash.addData(chunk);
+        if (file->write(chunk) != chunk.size()) {
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, file, filePath, info, progress, parent] {
+                const bool cancelled = m_downloadCancelled;
+                const int status =
+                    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const bool networkOk = reply->error() == QNetworkReply::NoError;
+                const QString errorString = reply->errorString();
+                file->flush();
+                file->close();
+                delete file;
+                if (m_progress == progress) {
+                    m_progress = nullptr;
+                }
+                progress->close();
+                progress->deleteLater();
+                m_downloadReply = nullptr;
+                reply->deleteLater();
+
+                if (cancelled) {
+                    QFile::remove(filePath);
+                    return;
+                }
+                if (!networkOk || status != 200) {
+                    QFile::remove(filePath);
+                    const QString message = QStringLiteral("更新包下载失败（HTTP %1）")
+                                                .arg(status);
+                    QMessageBox::warning(parent, QStringLiteral("更新失败"),
+                                         QStringLiteral("%1：%2").arg(message, errorString));
+                    reportFailure(message, errorString);
+                    return;
+                }
+                const QString digest = QString::fromLatin1(m_hash.result().toHex());
+                if (digest.compare(info.sha256, Qt::CaseInsensitive) != 0) {
+                    QFile::remove(filePath);
+                    const QString message = QStringLiteral("更新包校验失败，SHA256 不匹配");
+                    QMessageBox::warning(parent, QStringLiteral("更新失败"),
+                                         QStringLiteral("下载的安装包未通过完整性校验，"
+                                                        "已删除文件。请稍后重试。"));
+                    reportFailure(message, QStringLiteral("expected=%1 actual=%2")
+                                               .arg(info.sha256, digest));
+                    return;
+                }
+                beginInstall(info, filePath, parent);
+            });
+}
+
+void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath, QWidget *parent)
+{
+#if defined(Q_OS_WIN)
+    Q_UNUSED(info);
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"runas";
+    sei.lpFile = reinterpret_cast<LPCWSTR>(filePath.utf16());
+    sei.lpParameters = L"/S";
+    sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_CANCELLED) {
+            QMessageBox::information(parent, QStringLiteral("已取消升级"),
+                                     QStringLiteral("已取消系统权限确认，当前版本未更新。"));
+            return;
+        }
+        const QString message = QStringLiteral("启动安装程序失败（错误码 %1）").arg(error);
+        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
+        reportFailure(message, filePath);
+        return;
+    }
+    if (sei.hProcess) {
+        CloseHandle(sei.hProcess);
+    }
+    qInfo() << "Starting silent update installer" << filePath;
+    QTimer::singleShot(300, [] { QCoreApplication::quit(); });
+#elif defined(Q_OS_MACOS)
+    QString appPath;
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 6; ++i) {
+        if (dir.dirName().endsWith(QStringLiteral(".app"))) {
+            appPath = dir.absolutePath();
+            break;
+        }
+        if (!dir.cdUp()) {
+            break;
+        }
+    }
+    if (appPath.isEmpty()) {
+        QMessageBox::information(
+            parent, QStringLiteral("无法自动安装"),
+            QStringLiteral("当前运行环境不是 .app 应用包，无法自动覆盖安装。"
+                           "请在浏览器中打开下载地址手动安装。"));
+        QDesktopServices::openUrl(QUrl(info.url));
+        return;
+    }
+
+    const QString updateDir =
+        QDir(QStringLiteral("/tmp")).filePath(QStringLiteral("livemix-update-%1")
+                                                  .arg(QUuid::createUuid().toString(
+                                                      QUuid::WithoutBraces)));
+    if (!QDir().mkpath(updateDir)) {
+        const QString message = QStringLiteral("无法创建更新临时目录");
+        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
+        reportFailure(message, updateDir);
+        return;
+    }
+
+    const QString mountPath =
+        QDir(QStringLiteral("/tmp")).filePath(QStringLiteral("livemix-mount-%1")
+                                                  .arg(QUuid::createUuid().toString(
+                                                      QUuid::WithoutBraces)));
+    const QString installPath = QDir(updateDir).filePath(QStringLiteral("install.sh"));
+    const QString launchPath = QDir(updateDir).filePath(QStringLiteral("launch.sh"));
+
+    const QString installScript = QStringLiteral(
+        "#!/bin/sh\n"
+        "UPDATEDIR=%1\n"
+        "DMG=%2\n"
+        "APP=%3\n"
+        "MOUNT=%4\n"
+        "cleanup() {\n"
+        "  /usr/bin/hdiutil detach \"$MOUNT\" -quiet >/dev/null 2>&1 || "
+        "/usr/bin/hdiutil detach \"$MOUNT\" -force >/dev/null 2>&1\n"
+        "  rmdir \"$MOUNT\" >/dev/null 2>&1\n"
+        "}\n"
+        "trap cleanup EXIT\n"
+        "mkdir -p \"$MOUNT\" || exit 1\n"
+        "/usr/bin/hdiutil attach \"$DMG\" -nobrowse -noautoopen -mountpoint \"$MOUNT\" "
+        ">/dev/null 2>&1 || exit 2\n"
+        "SRC=\"\"\n"
+        "for candidate in \"$MOUNT\"/*.app; do\n"
+        "  if [ -d \"$candidate\" ]; then SRC=\"$candidate\"; break; fi\n"
+        "done\n"
+        "[ -n \"$SRC\" ] || exit 3\n"
+        "rm -rf \"$APP.updating\" \"$APP.old\"\n"
+        "/usr/bin/ditto \"$SRC\" \"$APP.updating\" || exit 4\n"
+        "/usr/bin/xattr -dr com.apple.quarantine \"$APP.updating\" >/dev/null 2>&1 || true\n"
+        "mv \"$APP\" \"$APP.old\" || { rm -rf \"$APP.updating\"; exit 5; }\n"
+        "mv \"$APP.updating\" \"$APP\" || { mv \"$APP.old\" \"$APP\"; exit 6; }\n"
+        "rm -rf \"$APP.old\"\n"
+        "exit 0\n")
+                                .arg(shellQuote(updateDir), shellQuote(filePath),
+                                     shellQuote(appPath), shellQuote(mountPath));
+    const QString launchScript = QStringLiteral(
+        "#!/bin/sh\n"
+        "PID=%1\n"
+        "APP=%2\n"
+        "INSTALL=%3\n"
+        "UPDATEDIR=%4\n"
+        "while kill -0 \"$PID\" 2>/dev/null; do /bin/sleep 0.2; done\n"
+        "PARENT=$(/usr/bin/dirname \"$APP\")\n"
+        "if [ -w \"$PARENT\" ]; then\n"
+        "  /bin/sh \"$INSTALL\" || exit 1\n"
+        "else\n"
+        "  /usr/bin/osascript -e \"do shell script \\\"/bin/sh $INSTALL\\\" "
+        "with administrator privileges\" || exit 2\n"
+        "fi\n"
+        "/usr/bin/open \"$APP\"\n"
+        "rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
+        "exit 0\n")
+                                      .arg(QString::number(getpid()), shellQuote(appPath),
+                                           shellQuote(installPath), shellQuote(updateDir));
+
+    auto writeScript = [](const QString &path, const QString &content) -> bool {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            return false;
+        }
+        const QByteArray data = content.toUtf8();
+        if (file.write(data) != data.size()) {
+            return false;
+        }
+        file.close();
+        QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        return true;
+    };
+    if (!writeScript(installPath, installScript) || !writeScript(launchPath, launchScript)) {
+        QFile::remove(installPath);
+        QFile::remove(launchPath);
+        QDir(updateDir).removeRecursively();
+        const QString message = QStringLiteral("写入更新脚本失败");
+        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
+        reportFailure(message, updateDir);
+        return;
+    }
+
+    if (!QProcess::startDetached(QStringLiteral("/bin/sh"), {launchPath})) {
+        QFile::remove(installPath);
+        QFile::remove(launchPath);
+        QDir(updateDir).removeRecursively();
+        const QString message = QStringLiteral("启动更新脚本失败");
+        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
+        reportFailure(message, installPath);
+        return;
+    }
+    qInfo() << "Starting macOS update helper" << launchPath;
+    QTimer::singleShot(200, [] { QCoreApplication::quit(); });
+#else
+    Q_UNUSED(info);
+    Q_UNUSED(filePath);
+    Q_UNUSED(parent);
+#endif
+}
+
+void UpdateService::reportFailure(const QString &message, const QString &detail)
+{
+    Telemetry::reportUpdateFailure(message, detail);
+}

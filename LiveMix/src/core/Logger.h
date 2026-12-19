@@ -20,4 +20,8 @@ bool install();
 // Directory holding the daily log files. Empty before install().
 QString logDirectory();
 
+// Returns the most recent log lines (bounded by maxBytes) kept in memory.
+// Used for error reports without re-reading log files from disk.
+QString recentLog(int maxBytes = 64 * 1024);
+
 } // namespace Logger

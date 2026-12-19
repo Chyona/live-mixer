@@ -5,6 +5,7 @@
 #include "../mixcut/MixcutPipelineService.h"
 #include "../mixcut/MixcutTypes.h"
 #include "../oral/OralDraftDownloadTask.h"
+#include "../services/TelemetryService.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
 #include "../ui/Overlays.h"
@@ -4107,6 +4108,7 @@ void MixcutPage::onPipelineFinished(bool success, const QString &message,
     if (!success) {
         m_run.done = true;
         updateProcessing();
+        Telemetry::reportTaskFailure(QStringLiteral("mixcut"), message);
         QMessageBox::warning(this, QStringLiteral("智能混剪生成失败"), message);
         emit toastRequested(QStringLiteral("智能混剪生成失败：%1").arg(message));
         showStudio();

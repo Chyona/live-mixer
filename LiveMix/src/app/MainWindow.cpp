@@ -16,6 +16,8 @@
 #include "../model/PromptCatalog.h"
 #include "../services/DraftDownloadManager.h"
 #include "../services/LiveClipService.h"
+#include "../services/TelemetryService.h"
+#include "../services/UpdateService.h"
 #include "../services/VideoExportManager.h"
 #include "../pages/DashboardPage.h"
 #include "../pages/MaterialPage.h"
@@ -737,6 +739,9 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow()
 {
+    Telemetry::stop();
+    UpdateService::instance().setConfigStore(nullptr);
+
     // 窗口销毁时后台任务无法继续，任务中心应显示为中断而不是永久运行中。
     if (m_clipTaskActive && m_repository && m_repository->isOpen()) {
         m_repository->finishClipTask(m_clipTaskId, ClipTaskStatus::Failed,
@@ -760,6 +765,20 @@ MainWindow::~MainWindow()
         if (!thread->wait(1500)) {
             qWarning() << "Background worker still running at exit; detaching";
         }
+    }
+}
+
+void MainWindow::initializeBackgroundServices(bool enableUpdateCheck)
+{
+    if (!m_configStore) {
+        return;
+    }
+    Telemetry::start(m_configStore.get());
+    UpdateService::instance().setConfigStore(m_configStore.get());
+    if (enableUpdateCheck) {
+        QTimer::singleShot(4000, this, [this] {
+            UpdateService::instance().check(false, this);
+        });
     }
 }
 
@@ -2120,6 +2139,10 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
                     m_pipeline->handleEvent(event);
                 }
                 if (m_clipTaskActive && m_repository) {
+                    if (!success) {
+                        Telemetry::reportTaskFailure(QStringLiteral("liveclip"), message,
+                                                     QString::number(m_clipTaskId));
+                    }
                     m_repository->finishClipTask(
                         m_clipTaskId,
                         success ? ClipTaskStatus::Completed : ClipTaskStatus::Failed,

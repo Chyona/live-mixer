@@ -5,6 +5,7 @@
 #include "../core/AppConfig.h"
 #include "../core/NotificationSound.h"
 #include "../digital/DigitalPipelineService.h"
+#include "../services/TelemetryService.h"
 #include "../ui/Controls.h"
 #include "../ui/DigitalPosters.h"
 #include "../ui/Icons.h"
@@ -228,6 +229,7 @@ void DigitalPage::onPipelineFinished(
     if (!success) {
         m_hasRun = false;
         if (!message.isEmpty()) {
+            Telemetry::reportTaskFailure(QStringLiteral("digital"), message);
             QMessageBox::warning(this, QStringLiteral("数字人口播生成失败"),
                                  message);
             emit toastRequested(

@@ -29,4 +29,24 @@ QString assetsApiPrefix()
     return QStringLiteral("/openapi/assets/v1");
 }
 
+QString gogoshineBaseUrl()
+{
+    const QString overrideUrl = qEnvironmentVariable("LIVEMIX_BACKEND_URL").trimmed();
+    QString base = overrideUrl.isEmpty() ? QStringLiteral("https://gogoshine.com")
+                                         : overrideUrl;
+    while (base.endsWith(QLatin1Char('/'))) {
+        base.chop(1);
+    }
+    return base;
+}
+
+QUrl backendApiUrl(const QString &path)
+{
+    QString suffix = path;
+    if (!suffix.startsWith(QLatin1Char('/'))) {
+        suffix.prepend(QLatin1Char('/'));
+    }
+    return QUrl(gogoshineBaseUrl() + suffix);
+}
+
 } // namespace ServiceEndpoints

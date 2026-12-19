@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://gogoshine.com">
-    <img src="LiveMix/resources/brand/logo.png" width="88" alt="LiveMix Studio">
+  <a href="https://gogoshine.com" title="Official website" aria-label="LiveMix Studio official website">
+    <img src="LiveMix/resources/brand/logo.png" width="88" alt="LiveMix Studio official website">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gogoshine.com"><strong>Download client</strong></a>
+  <a href="https://gogoshine.com"><strong>Official website</strong></a>
   &nbsp;·&nbsp;
   <a href="#three-steps-to-clips">Quick start</a>
   &nbsp;·&nbsp;
@@ -71,7 +71,7 @@ Built for **live commerce, knowledge sharing, and gaming & entertainment** teams
 ## Download & install
 
 <p align="center">
-  <a href="https://gogoshine.com"><strong>Download from gogoshine.com →</strong></a><br>
+  <a href="https://gogoshine.com"><strong>Download from the official website →</strong></a><br>
   <sub>Available for macOS and Windows</sub>
 </p>
 

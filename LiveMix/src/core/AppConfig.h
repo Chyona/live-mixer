@@ -42,6 +42,14 @@ struct GeneralConfig
     bool minimizeToBackground = false;
     bool soundOnComplete = true;
     bool systemNotifications = true;
+    // 自动上报任务失败/异常日志（可在设置中关闭）。
+    bool errorReporting = true;
+};
+
+struct UpdateConfig
+{
+    // 用户选择「跳过此版本」后不再自动提示该版本。
+    QString skippedVersion;
 };
 
 // 成片设置：自动包装开关（含中英文双字幕与平台去重）与视频倍速，
@@ -72,6 +80,7 @@ struct AppConfig
     AiConfig ai;
     FinishConfig finish;
     GeneralConfig general;
+    UpdateConfig update;
 };
 
 class ConfigStore

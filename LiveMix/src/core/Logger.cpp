@@ -14,10 +14,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <deque>
 
 namespace {
 
 constexpr int kMaxLogFiles = 30;
+constexpr int kMaxMemoryLogBytes = 128 * 1024;
+constexpr int kMaxMemoryLogLines = 1500;
 
 QMutex g_mutex;
 QFile g_file;
@@ -25,6 +28,8 @@ QDate g_fileDate; // Date the current file targets; set even when opening fails.
 bool g_openFailed = false;
 bool g_installed = false;
 QString g_logDir;
+std::deque<QString> g_recentLines;
+int g_recentBytes = 0;
 
 const char *levelName(QtMsgType type)
 {
@@ -154,6 +159,19 @@ void messageHandler(QtMsgType type, const QMessageLogContext &context,
 {
     const QDateTime now = QDateTime::currentDateTime();
     const QByteArray line = formatLine(now, type, context, message);
+    const QString lineText = QString::fromUtf8(line);
+
+    {
+        QMutexLocker locker(&g_mutex);
+        g_recentLines.push_back(lineText);
+        g_recentBytes += lineText.size();
+        while ((g_recentBytes > kMaxMemoryLogBytes
+                || static_cast<int>(g_recentLines.size()) > kMaxMemoryLogLines)
+               && g_recentLines.size() > 1) {
+            g_recentBytes -= g_recentLines.front().size();
+            g_recentLines.pop_front();
+        }
+    }
 
     {
         QMutexLocker locker(&g_mutex);
@@ -202,4 +220,22 @@ QString Logger::logDirectory()
 {
     QMutexLocker locker(&g_mutex);
     return g_logDir;
+}
+
+QString Logger::recentLog(int maxBytes)
+{
+    if (maxBytes <= 0) {
+        return QString();
+    }
+    QMutexLocker locker(&g_mutex);
+    QString result;
+    int bytes = 0;
+    for (auto it = g_recentLines.rbegin(); it != g_recentLines.rend(); ++it) {
+        if (bytes + it->size() > maxBytes && !result.isEmpty()) {
+            break;
+        }
+        result.prepend(*it);
+        bytes += it->size();
+    }
+    return result;
 }
