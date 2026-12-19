@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://gogoshine.com">
-    <img src="LiveMix/resources/brand/logo.png" width="88" alt="LiveMix Studio">
+  <a href="https://gogoshine.com" title="官方网站" aria-label="LiveMix Studio 官方网站">
+    <img src="LiveMix/resources/brand/logo.png" width="88" alt="LiveMix Studio 官方网站">
   </a>
 </p>
 
@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gogoshine.com"><strong>下载客户端</strong></a>
+  <a href="https://gogoshine.com"><strong>官方网站</strong></a>
   &nbsp;·&nbsp;
   <a href="#三步出片">快速上手</a>
   &nbsp;·&nbsp;
@@ -71,7 +71,7 @@ LiveMix Studio 把最耗时的部分交给 AI：**自动转写整场内容 → �
 ## 下载安装
 
 <p align="center">
-  <a href="https://gogoshine.com"><strong>前往官网下载 →</strong></a><br>
+  <a href="https://gogoshine.com"><strong>前往官方网站下载 →</strong></a><br>
   <sub>支持 macOS 与 Windows</sub>
 </p>
 
