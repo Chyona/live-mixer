@@ -40,9 +40,12 @@ private:
     bool isNewerVersion(const QString &remote, const QString &current) const;
     bool selectPlatformAsset(const QJsonObject &data, UpdateInfo *info) const;
     void promptUpdate(const UpdateInfo &info, QWidget *parent);
+    void promptManualDownload(const QString &version, QWidget *parent);
     void startDownload(const UpdateInfo &info, QWidget *parent);
     void beginInstall(const UpdateInfo &info, const QString &filePath, QWidget *parent);
     void reportFailure(const QString &message, const QString &detail = QString());
+    void failUpdate(QWidget *parent, const QString &reportMessage, const QString &detail,
+                    const QString &displayMessage);
 
     ConfigStore *m_config = nullptr;
     QNetworkAccessManager *m_network = nullptr;

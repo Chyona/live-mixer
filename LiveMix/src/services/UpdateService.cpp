@@ -1,6 +1,7 @@
 #include "UpdateService.h"
 
 #include "../core/AppConfig.h"
+#include "../core/Brand.h"
 #include "../core/ServiceEndpoints.h"
 #include "TelemetryService.h"
 
@@ -168,7 +169,8 @@ bool UpdateService::selectPlatformAsset(const QJsonObject &data, UpdateInfo *inf
                            && url.scheme() != QLatin1String("https"))) {
         return false;
     }
-    if (!shaPattern.match(sha).hasMatch()) {
+    // SHA256 为选填项：留空时跳过下载后的完整性校验。
+    if (!sha.isEmpty() && !shaPattern.match(sha).hasMatch()) {
         return false;
     }
     info->url = url.toString();
@@ -256,9 +258,12 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
     info.version = remoteVersion;
     info.releaseNotes = data.value(QStringLiteral("releaseNotes")).toString().trimmed();
     if (!selectPlatformAsset(data, &info)) {
-        showManualError(QStringLiteral("发现新版本 %1，但当前平台缺少可用的安装包或 SHA256 校验信息，"
-                                       "请前往官网手动下载。")
-                            .arg(remoteVersion));
+        // 无法自动升级（缺少当前平台安装包或校验信息）时，无论自动检查还是
+        // 手动检查，都要提示用户前往官网手动下载。
+        if (!parent) {
+            return;
+        }
+        promptManualDownload(remoteVersion, parent);
         return;
     }
 
@@ -266,6 +271,37 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
         return;
     }
     promptUpdate(info, parent);
+}
+
+void UpdateService::promptManualDownload(const QString &version, QWidget *parent)
+{
+    if (!parent) {
+        return;
+    }
+    QMessageBox box(QMessageBox::Information, QStringLiteral("发现新版本"),
+                    QStringLiteral("发现新版本 %1，但当前平台缺少可用的安装包或下载地址配置有误，"
+                                   "无法自动升级。\n\n请前往官网手动下载新版本安装包。")
+                        .arg(version),
+                    QMessageBox::NoButton, parent);
+    QPushButton *downloadButton = box.addButton(QStringLiteral("前往官网下载"),
+                                               QMessageBox::AcceptRole);
+    QPushButton *laterButton = box.addButton(QStringLiteral("稍后"),
+                                             QMessageBox::RejectRole);
+    QPushButton *skipButton = box.addButton(QStringLiteral("跳过此版本"),
+                                            QMessageBox::DestructiveRole);
+    box.setDefaultButton(downloadButton);
+    box.exec();
+
+    const QAbstractButton *clicked = box.clickedButton();
+    if (clicked == downloadButton) {
+        QDesktopServices::openUrl(QUrl(Brand::website()));
+    } else if (clicked == skipButton && m_config) {
+        AppConfig config = m_config->config();
+        config.update.skippedVersion = version;
+        m_config->setConfig(config);
+        m_config->save();
+    }
+    Q_UNUSED(laterButton);
 }
 
 void UpdateService::promptUpdate(const UpdateInfo &info, QWidget *parent)
@@ -329,9 +365,8 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
     if (!file->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         const QString error = file->errorString();
         delete file;
-        QMessageBox::warning(parent, QStringLiteral("更新失败"),
-                             QStringLiteral("无法写入更新文件：%1").arg(error));
-        reportFailure(QStringLiteral("无法写入更新文件"), error);
+        failUpdate(parent, QStringLiteral("无法写入更新文件"), error,
+                   QStringLiteral("无法写入更新文件：%1").arg(error));
         return;
     }
 
@@ -412,20 +447,20 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
                     QFile::remove(filePath);
                     const QString message = QStringLiteral("更新包下载失败（HTTP %1）")
                                                 .arg(status);
-                    QMessageBox::warning(parent, QStringLiteral("更新失败"),
-                                         QStringLiteral("%1：%2").arg(message, errorString));
-                    reportFailure(message, errorString);
+                    failUpdate(parent, message, errorString,
+                               QStringLiteral("%1：%2").arg(message, errorString));
                     return;
                 }
                 const QString digest = QString::fromLatin1(m_hash.result().toHex());
-                if (digest.compare(info.sha256, Qt::CaseInsensitive) != 0) {
+                if (!info.sha256.isEmpty()
+                    && digest.compare(info.sha256, Qt::CaseInsensitive) != 0) {
                     QFile::remove(filePath);
                     const QString message = QStringLiteral("更新包校验失败，SHA256 不匹配");
-                    QMessageBox::warning(parent, QStringLiteral("更新失败"),
-                                         QStringLiteral("下载的安装包未通过完整性校验，"
-                                                        "已删除文件。请稍后重试。"));
-                    reportFailure(message, QStringLiteral("expected=%1 actual=%2")
-                                               .arg(info.sha256, digest));
+                    failUpdate(parent, message,
+                               QStringLiteral("expected=%1 actual=%2")
+                                   .arg(info.sha256, digest),
+                               QStringLiteral("下载的安装包未通过完整性校验，"
+                                              "已删除文件。请稍后重试。"));
                     return;
                 }
                 beginInstall(info, filePath, parent);
@@ -451,8 +486,7 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
             return;
         }
         const QString message = QStringLiteral("启动安装程序失败（错误码 %1）").arg(error);
-        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
-        reportFailure(message, filePath);
+        failUpdate(parent, message, filePath, message);
         return;
     }
     if (sei.hProcess) {
@@ -487,8 +521,7 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
                                                       QUuid::WithoutBraces)));
     if (!QDir().mkpath(updateDir)) {
         const QString message = QStringLiteral("无法创建更新临时目录");
-        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
-        reportFailure(message, updateDir);
+        failUpdate(parent, message, updateDir, message);
         return;
     }
 
@@ -534,16 +567,28 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "APP=%2\n"
         "INSTALL=%3\n"
         "UPDATEDIR=%4\n"
+        "fallback() {\n"
+        "  if [ ! -d \"$APP\" ] && [ -d \"$APP.old\" ]; then\n"
+        "    /bin/mv \"$APP.old\" \"$APP\" >/dev/null 2>&1\n"
+        "  fi\n"
+        "  /bin/rm -rf \"$APP.updating\" >/dev/null 2>&1\n"
+        "  /usr/bin/open \"$APP\" >/dev/null 2>&1\n"
+        "  ( /usr/bin/osascript -e 'display dialog \"自动升级失败，已恢复并重新打开旧版本。"
+        "请前往 https://gogoshine.com 手动下载新版本。\" buttons {\"知道了\"} "
+        "default button 1 with title \"LiveMix Studio\"' >/dev/null 2>&1 & )\n"
+        "  /bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
+        "  exit 1\n"
+        "}\n"
         "while kill -0 \"$PID\" 2>/dev/null; do /bin/sleep 0.2; done\n"
         "PARENT=$(/usr/bin/dirname \"$APP\")\n"
         "if [ -w \"$PARENT\" ]; then\n"
-        "  /bin/sh \"$INSTALL\" || exit 1\n"
+        "  /bin/sh \"$INSTALL\" || fallback\n"
         "else\n"
         "  /usr/bin/osascript -e \"do shell script \\\"/bin/sh $INSTALL\\\" "
-        "with administrator privileges\" || exit 2\n"
+        "with administrator privileges\" || fallback\n"
         "fi\n"
         "/usr/bin/open \"$APP\"\n"
-        "rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
+        "/bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
         "exit 0\n")
                                       .arg(QString::number(getpid()), shellQuote(appPath),
                                            shellQuote(installPath), shellQuote(updateDir));
@@ -566,8 +611,7 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         QFile::remove(launchPath);
         QDir(updateDir).removeRecursively();
         const QString message = QStringLiteral("写入更新脚本失败");
-        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
-        reportFailure(message, updateDir);
+        failUpdate(parent, message, updateDir, message);
         return;
     }
 
@@ -576,8 +620,7 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         QFile::remove(launchPath);
         QDir(updateDir).removeRecursively();
         const QString message = QStringLiteral("启动更新脚本失败");
-        QMessageBox::warning(parent, QStringLiteral("更新失败"), message);
-        reportFailure(message, installPath);
+        failUpdate(parent, message, installPath, message);
         return;
     }
     qInfo() << "Starting macOS update helper" << launchPath;
@@ -592,4 +635,27 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
 void UpdateService::reportFailure(const QString &message, const QString &detail)
 {
     Telemetry::reportUpdateFailure(message, detail);
+}
+
+void UpdateService::failUpdate(QWidget *parent, const QString &reportMessage,
+                               const QString &detail, const QString &displayMessage)
+{
+    // 先上报再弹窗：即使用户不关闭弹窗或直接退出，错误也已经进入发送队列。
+    reportFailure(reportMessage, detail);
+    if (!parent) {
+        return;
+    }
+    QMessageBox box(QMessageBox::Warning, QStringLiteral("更新失败"),
+                    QStringLiteral("%1\n\n可以前往官网手动下载新版本安装包。")
+                        .arg(displayMessage),
+                    QMessageBox::NoButton, parent);
+    QPushButton *manualButton = box.addButton(QStringLiteral("前往官网下载"),
+                                              QMessageBox::AcceptRole);
+    QPushButton *closeButton = box.addButton(QStringLiteral("关闭"),
+                                             QMessageBox::RejectRole);
+    box.setDefaultButton(closeButton);
+    box.exec();
+    if (box.clickedButton() == manualButton) {
+        QDesktopServices::openUrl(QUrl(Brand::website()));
+    }
 }
