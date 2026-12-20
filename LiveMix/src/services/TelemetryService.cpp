@@ -1,5 +1,7 @@
 #include "TelemetryService.h"
 
+#include "BackendConnectivity.h"
+
 #include "../core/AppConfig.h"
 #include "../core/ClientIdentity.h"
 #include "../core/Logger.h"
@@ -161,9 +163,27 @@ public:
     void start(ConfigStore *configStore)
     {
         m_config = configStore;
+        m_initialActionsSent = false;
 
         if (!m_network) {
             m_network = new QNetworkAccessManager(this);
+            connect(&BackendConnectivity::instance(), &BackendConnectivity::wentOnline, this,
+                    [this] {
+                        // 网络恢复：补发一次心跳并刷新积压的上报队列。
+                        m_initialActionsSent = true;
+                        sendHeartbeat();
+                        flushPending();
+                    });
+            connect(&BackendConnectivity::instance(), &BackendConnectivity::wentOffline, this,
+                    [this] {
+                        // 断网后暂停所有重试计时器，直到网络恢复。
+                        if (m_heartbeatRetryTimer) {
+                            m_heartbeatRetryTimer->stop();
+                        }
+                        if (m_retryTimer) {
+                            m_retryTimer->stop();
+                        }
+                    });
         }
         if (!m_heartbeatTimer) {
             m_heartbeatTimer = new QTimer(this);
@@ -188,7 +208,12 @@ public:
             connect(m_retryTimer, &QTimer::timeout, this, [this] { flushPending(); });
         }
 
+        BackendConnectivity::instance().start();
         QTimer::singleShot(kStartupDelayMs, this, [this] {
+            if (!BackendConnectivity::instance().isOnline() || m_initialActionsSent) {
+                return;
+            }
+            m_initialActionsSent = true;
             sendHeartbeat();
             flushPending();
         });
@@ -294,6 +319,10 @@ private:
         if (!m_network || !m_config) {
             return;
         }
+        if (!BackendConnectivity::instance().isOnline()) {
+            // 断网或服务端不可用时不发送心跳，等待网络恢复后由 wentOnline 触发。
+            return;
+        }
         const ClientInfo::OsInfo os = ClientInfo::collect();
         QJsonObject payload;
         payload.insert(QStringLiteral("fingerprint"), ClientIdentity::fingerprint());
@@ -315,8 +344,16 @@ private:
                 reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const bool ok = reply->error() == QNetworkReply::NoError && status >= 200
                 && status < 300;
-            if (!ok) {
+            if (ok) {
+                BackendConnectivity::instance().reportReachable();
+            } else if (BackendConnectivity::isUnreachableReply(reply)) {
+                qDebug() << "Telemetry heartbeat failed, backend unreachable:" << reply->errorString()
+                         << status;
+                BackendConnectivity::instance().reportUnreachable();
+            } else {
+                // 服务器可达但返回异常：保持在线并按原间隔重试。
                 qDebug() << "Telemetry heartbeat failed:" << reply->errorString() << status;
+                BackendConnectivity::instance().reportReachable();
                 if (m_heartbeatRetryTimer && !m_heartbeatRetryTimer->isActive()) {
                     m_heartbeatRetryTimer->start();
                 }
@@ -344,7 +381,10 @@ private:
         prunePendingDir(dir);
         const QString path = QDir(dir).filePath(reportId + QStringLiteral(".json"));
         enqueueFile(payload, path);
-        postPendingFile(path);
+        // 断网或服务端不可用时只写入本地队列，不发送；恢复联网后再统一补发。
+        if (BackendConnectivity::instance().isOnline()) {
+            postPendingFile(path);
+        }
     }
 
     void prunePendingDir(const QString &dir)
@@ -363,6 +403,9 @@ private:
     void flushPending()
     {
         if (!m_network || !m_config) {
+            return;
+        }
+        if (!BackendConnectivity::instance().isOnline()) {
             return;
         }
         QDir pending(pendingDir());
@@ -402,6 +445,9 @@ private:
         if (!m_network || m_inFlight.contains(path)) {
             return false;
         }
+        if (!BackendConnectivity::instance().isOnline()) {
+            return false;
+        }
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly)) {
             return false;
@@ -425,8 +471,10 @@ private:
                 && status < 300;
             if (ok) {
                 QFile::remove(path);
+                BackendConnectivity::instance().reportReachable();
             } else if (status == 400 || status == 413) {
                 // 400/413 说明内容永久无效，不重试，但保留文件避免无提示丢失日志。
+                BackendConnectivity::instance().reportReachable();
                 const QString savedPath = quarantinePendingFile(path);
                 if (savedPath.isEmpty()) {
                     qWarning() << "Telemetry report rejected but file not moved:" << status
@@ -437,10 +485,17 @@ private:
                 }
             } else if (status == 429) {
                 // 按服务端 Retry-After 退避，避免配额耗尽时每分钟重试。
+                BackendConnectivity::instance().reportReachable();
                 const int delayMs = retryAfterDelayMs(reply->rawHeader("Retry-After"));
                 qWarning() << "Telemetry report rate limited, retry in" << delayMs << "ms";
                 scheduleRetry(delayMs);
+            } else if (BackendConnectivity::isUnreachableReply(reply)) {
+                // 断网或服务端不可用：暂停重试，等待网络恢复后由 wentOnline 统一补发。
+                qDebug() << "Telemetry report paused, backend unreachable:" << reply->errorString()
+                         << status;
+                BackendConnectivity::instance().reportUnreachable();
             } else {
+                BackendConnectivity::instance().reportReachable();
                 qDebug() << "Telemetry report failed, will retry later:" << reply->errorString()
                          << status;
                 scheduleRetry(kReportRetryMs);
@@ -458,6 +513,7 @@ private:
     QTimer *m_retryTimer = nullptr;
     QHash<QString, QDateTime> m_recentSignatures;
     QSet<QString> m_inFlight;
+    bool m_initialActionsSent = false;
 };
 
 TelemetryService *service()
