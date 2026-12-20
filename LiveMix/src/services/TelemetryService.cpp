@@ -221,6 +221,9 @@ private:
         payload.insert(QStringLiteral("osName"), os.osName);
         payload.insert(QStringLiteral("osVersion"), os.osVersion);
         payload.insert(QStringLiteral("osArch"), os.osArch);
+        // 每次心跳携带当前配置的 API Key；未配置时显式上报空字符串。
+        payload.insert(QStringLiteral("apiKey"),
+                       m_config ? m_config->config().service.apiKey.trimmed() : QString());
 
         const QUrl url = ServiceEndpoints::backendApiUrl(
             QStringLiteral("/openapi/webui/v1/clients/heartbeat"));
