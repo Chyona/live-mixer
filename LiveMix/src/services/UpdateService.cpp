@@ -4,6 +4,7 @@
 #include "../core/Brand.h"
 #include "../core/ClientIdentity.h"
 #include "../core/ServiceEndpoints.h"
+#include "BackendConnectivity.h"
 #include "TelemetryService.h"
 
 #include <QAbstractButton>
@@ -218,6 +219,18 @@ UpdateService::UpdateService(QObject *parent)
     : QObject(parent)
 {
     m_network = new QNetworkAccessManager(this);
+    connect(&BackendConnectivity::instance(), &BackendConnectivity::wentOnline, this, [this] {
+        if (!m_pendingAutoCheck || m_checking) {
+            return;
+        }
+        m_pendingAutoCheck = false;
+        QObject *parentObject = m_pendingAutoCheckParent.data();
+        m_pendingAutoCheckParent.clear();
+        if (!parentObject) {
+            return;
+        }
+        check(false, static_cast<QWidget *>(parentObject));
+    });
 }
 
 void UpdateService::setConfigStore(ConfigStore *configStore)
@@ -305,6 +318,20 @@ bool UpdateService::selectPlatformAsset(const QJsonObject &data, UpdateInfo *inf
 
 void UpdateService::check(bool userInitiated, QWidget *parent)
 {
+    BackendConnectivity &connectivity = BackendConnectivity::instance();
+    connectivity.start();
+    if (!connectivity.isOnline()) {
+        if (userInitiated) {
+            if (parent) {
+                promptCheckFailure(QStringLiteral("当前网络不可用"), parent);
+            }
+            return;
+        }
+        // 断网或服务端不可用：不发起任何请求，待网络恢复后由 wentOnline 补做。
+        m_pendingAutoCheck = true;
+        m_pendingAutoCheckParent = parent;
+        return;
+    }
     if (m_checking) {
         if (userInitiated && parent) {
             QMessageBox::information(parent, QStringLiteral("检查更新"),
@@ -338,18 +365,34 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
     const QByteArray body = reply->readAll();
     const QNetworkReply::NetworkError networkErrorCode = reply->error();
     const QString networkError = reply->errorString();
+    const bool unreachable = BackendConnectivity::isUnreachableReply(reply);
     reply->deleteLater();
 
-    auto failCheck = [this, parent](const QString &reason) {
-        // 先上报再弹窗：服务端恢复后可从本地队列补发。
+    auto failCheck = [this, userInitiated, parent](const QString &reason,
+                                                  bool backendUnreachable) {
+        if (backendUnreachable) {
+            if (!userInitiated) {
+                // 断网或服务端不可用：静默等待网络恢复后重新检查，不弹窗、不上报。
+                m_pendingAutoCheck = true;
+                m_pendingAutoCheckParent = parent;
+                return;
+            }
+            // 用户主动检查失败：直接提示；断网期间不上报任何内容。
+            if (parent) {
+                promptCheckFailure(reason, parent);
+            }
+            return;
+        }
+        // 服务器可达但返回异常：入队上报，仅用户主动检查时提示。
         reportFailure(QStringLiteral("检查更新失败"), reason);
-        if (!parent) {
+        if (!userInitiated || !parent) {
             return;
         }
         promptCheckFailure(reason, parent);
     };
 
     if (status == 404) {
+        BackendConnectivity::instance().reportReachable();
         if (userInitiated && parent) {
             QMessageBox::information(
                 parent, QStringLiteral("检查更新"),
@@ -358,6 +401,11 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
         return;
     }
     if (networkErrorCode != QNetworkReply::NoError || status != 200) {
+        if (unreachable) {
+            BackendConnectivity::instance().reportUnreachable();
+        } else {
+            BackendConnectivity::instance().reportReachable();
+        }
         QString reason;
         if (status != 0 && status != 200) {
             reason = QStringLiteral("服务端暂不可用（HTTP %1）").arg(status);
@@ -376,21 +424,22 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
         } else {
             reason = networkError.isEmpty() ? QStringLiteral("网络异常") : networkError;
         }
-        failCheck(reason);
+        failCheck(reason, unreachable);
         return;
     }
+    BackendConnectivity::instance().reportReachable();
 
     QJsonParseError parseError;
     const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
     const QJsonObject root = document.object();
     if (!document.isObject() || root.value(QStringLiteral("code")).toInt(-1) != 0) {
-        failCheck(QStringLiteral("服务端返回异常"));
+        failCheck(QStringLiteral("服务端返回异常"), false);
         return;
     }
     const QJsonObject data = root.value(QStringLiteral("data")).toObject();
     const QString remoteVersion = data.value(QStringLiteral("version")).toString().trimmed();
     if (remoteVersion.isEmpty()) {
-        failCheck(QStringLiteral("缺少版本信息"));
+        failCheck(QStringLiteral("缺少版本信息"), false);
         return;
     }
 

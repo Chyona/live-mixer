@@ -52,6 +52,9 @@ private:
     QNetworkAccessManager *m_network = nullptr;
     bool m_checking = false;
     bool m_downloadCancelled = false;
+    // 断网时自动检查被推迟，待网络恢复后补做。
+    bool m_pendingAutoCheck = false;
+    QPointer<QObject> m_pendingAutoCheckParent;
     QPointer<QNetworkReply> m_downloadReply;
     QPointer<QProgressDialog> m_progress;
     QCryptographicHash m_hash{QCryptographicHash::Sha256};

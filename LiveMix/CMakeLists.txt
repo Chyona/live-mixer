@@ -153,6 +153,8 @@ qt_add_executable(LiveMixStudio
     src/services/DraftDownloadManager.cpp
     src/services/LiveClipService.h
     src/services/LiveClipService.cpp
+    src/services/BackendConnectivity.h
+    src/services/BackendConnectivity.cpp
     src/services/TelemetryService.h
     src/services/TelemetryService.cpp
     src/services/UpdateService.h
