@@ -35,8 +35,10 @@ constexpr int kReportRetryMs = 60 * 1000;
 constexpr int kStartupDelayMs = 1500;
 constexpr int kReportTimeoutMs = 15000;
 constexpr int kMaxPendingReports = 50;
+constexpr int kMaxRejectedReports = 20;
 constexpr int kMaxLogBytes = 60 * 1024;
 constexpr int kDedupeWindowSecs = 10 * 60;
+constexpr int kMaxRetryDelayMs = 24 * 60 * 60 * 1000;
 
 QString pendingDir()
 {
@@ -45,6 +47,75 @@ QString pendingDir()
         dir = QDir::homePath() + QStringLiteral("/.livemix");
     }
     return QDir(dir).filePath(QStringLiteral("pending_reports"));
+}
+
+QString rejectedDir()
+{
+    return QDir(pendingDir()).filePath(QStringLiteral("rejected"));
+}
+
+// 上报用的版本号统一带 v 前缀，与服务端版本记录（如 v2.1.9）保持一致。
+QString reportingAppVersion()
+{
+    QString version = QCoreApplication::applicationVersion().trimmed();
+    if (!version.isEmpty() && !version.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        version.prepend(QLatin1Char('v'));
+    }
+    return version;
+}
+
+// 返回不超过 maxBytes 的 UTF-8 前缀长度，保证不截断多字节字符。
+int utf8PrefixLength(const QByteArray &data, int maxBytes)
+{
+    if (data.size() <= maxBytes) {
+        return data.size();
+    }
+    int cut = std::max(0, maxBytes);
+    while (cut > 0 && (static_cast<unsigned char>(data.at(cut)) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return cut;
+}
+
+int retryAfterDelayMs(const QByteArray &headerValue)
+{
+    bool ok = false;
+    const qlonglong seconds = headerValue.trimmed().toLongLong(&ok);
+    if (!ok || seconds <= 0) {
+        return kReportRetryMs;
+    }
+    return static_cast<int>(std::clamp<qlonglong>(seconds * 1000, 1000, kMaxRetryDelayMs));
+}
+
+// 将被服务端永久拒绝（400/413）的上报移到 rejected 目录保留，避免直接丢弃日志。
+QString quarantinePendingFile(const QString &path)
+{
+    const QString dir = rejectedDir();
+    if (!QDir().mkpath(dir)) {
+        return QString();
+    }
+    const QString target = QDir(dir).filePath(QFileInfo(path).fileName());
+    QFile::remove(target);
+    if (!QFile::rename(path, target)) {
+        if (!QFile::copy(path, target)) {
+            return QString();
+        }
+        QFile::remove(path);
+    }
+    QFileInfoList files =
+        QDir(dir).entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::NoSort);
+    std::sort(files.begin(), files.end(), [](const QFileInfo &a, const QFileInfo &b) {
+        const QDateTime ma = a.lastModified();
+        const QDateTime mb = b.lastModified();
+        if (ma != mb) {
+            return ma > mb;
+        }
+        return a.fileName() > b.fileName();
+    });
+    for (int i = kMaxRejectedReports; i < files.size(); ++i) {
+        QFile::remove(files.at(i).absoluteFilePath());
+    }
+    return target;
 }
 
 bool isCancelledMessage(const QString &message)
@@ -175,9 +246,15 @@ public:
         const ClientInfo::OsInfo os = ClientInfo::collect();
         const QString apiKey =
             m_config ? m_config->config().service.apiKey.trimmed() : QString();
-        QString log = Logger::recentLog(kMaxLogBytes);
-        if (!detail.trimmed().isEmpty()) {
-            log = QStringLiteral("[report detail] %1\n%2").arg(detail.trimmed(), log);
+        const QString detailText = detail.trimmed();
+        QString log;
+        if (!detailText.isEmpty()) {
+            log = QStringLiteral("[report detail] %1\n").arg(detailText);
+        }
+        const int detailBytes = log.toUtf8().size();
+        const int logBudget = std::max(0, kMaxLogBytes - detailBytes);
+        if (logBudget > 0) {
+            log += Logger::recentLog(logBudget);
         }
         log = redactText(log, apiKey);
 
@@ -186,7 +263,7 @@ public:
                        QUuid::createUuid().toString(QUuid::WithoutBraces));
         payload.insert(QStringLiteral("fingerprint"), ClientIdentity::fingerprint());
         payload.insert(QStringLiteral("platform"), os.platform);
-        payload.insert(QStringLiteral("appVersion"), QCoreApplication::applicationVersion());
+        payload.insert(QStringLiteral("appVersion"), reportingAppVersion());
         payload.insert(QStringLiteral("osName"), os.osName);
         payload.insert(QStringLiteral("osVersion"), os.osVersion);
         payload.insert(QStringLiteral("osArch"), os.osArch);
@@ -197,7 +274,11 @@ public:
         payload.insert(QStringLiteral("message"), redactText(trimmedMessage, apiKey));
         if (!log.trimmed().isEmpty()) {
             // 日志压缩后再以 Base64 放进 JSON，服务端解压后上传对象存储，数据库只保存 URL。
-            const QByteArray rawLog = log.toUtf8();
+            // 按 UTF-8 字节截断到 kMaxLogBytes（服务端上限 64KB），避免因编码差异超限被 400 拒绝。
+            QByteArray rawLog = log.toUtf8();
+            if (rawLog.size() > kMaxLogBytes) {
+                rawLog = rawLog.left(utf8PrefixLength(rawLog, kMaxLogBytes));
+            }
             const QByteArray compressed = qCompress(rawLog, 6);
             payload.insert(QStringLiteral("logCompressed"),
                            QString::fromLatin1(compressed.toBase64()));
@@ -217,7 +298,7 @@ private:
         QJsonObject payload;
         payload.insert(QStringLiteral("fingerprint"), ClientIdentity::fingerprint());
         payload.insert(QStringLiteral("platform"), os.platform);
-        payload.insert(QStringLiteral("appVersion"), QCoreApplication::applicationVersion());
+        payload.insert(QStringLiteral("appVersion"), reportingAppVersion());
         payload.insert(QStringLiteral("osName"), os.osName);
         payload.insert(QStringLiteral("osVersion"), os.osVersion);
         payload.insert(QStringLiteral("osArch"), os.osArch);
@@ -301,6 +382,21 @@ private:
         }
     }
 
+    void scheduleRetry(int delayMs)
+    {
+        if (!m_retryTimer) {
+            return;
+        }
+        delayMs = std::clamp(delayMs, 1000, kMaxRetryDelayMs);
+        if (m_retryTimer->isActive()) {
+            const int remaining = m_retryTimer->remainingTime();
+            if (remaining >= 0 && remaining >= delayMs) {
+                return;
+            }
+        }
+        m_retryTimer->start(delayMs);
+    }
+
     bool postPendingFile(const QString &path)
     {
         if (!m_network || m_inFlight.contains(path)) {
@@ -327,20 +423,27 @@ private:
                 reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             const bool ok = reply->error() == QNetworkReply::NoError && status >= 200
                 && status < 300;
-            // 2xx 表示已接收；400/413 说明内容永久无效，删除避免无限重试。
-            const bool drop = ok || status == 400 || status == 413;
-            if (drop) {
-                if (!ok) {
-                    qWarning() << "Telemetry report rejected and dropped:" << status
+            if (ok) {
+                QFile::remove(path);
+            } else if (status == 400 || status == 413) {
+                // 400/413 说明内容永久无效，不重试，但保留文件避免无提示丢失日志。
+                const QString savedPath = quarantinePendingFile(path);
+                if (savedPath.isEmpty()) {
+                    qWarning() << "Telemetry report rejected but file not moved:" << status
+                               << reply->errorString() << path;
+                } else {
+                    qWarning() << "Telemetry report rejected, preserved at" << savedPath << status
                                << reply->errorString();
                 }
-                QFile::remove(path);
+            } else if (status == 429) {
+                // 按服务端 Retry-After 退避，避免配额耗尽时每分钟重试。
+                const int delayMs = retryAfterDelayMs(reply->rawHeader("Retry-After"));
+                qWarning() << "Telemetry report rate limited, retry in" << delayMs << "ms";
+                scheduleRetry(delayMs);
             } else {
                 qDebug() << "Telemetry report failed, will retry later:" << reply->errorString()
                          << status;
-                if (m_retryTimer && !m_retryTimer->isActive()) {
-                    m_retryTimer->start();
-                }
+                scheduleRetry(kReportRetryMs);
             }
             m_inFlight.remove(path);
             reply->deleteLater();

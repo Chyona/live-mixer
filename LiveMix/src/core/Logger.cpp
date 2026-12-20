@@ -1,6 +1,7 @@
 #include "Logger.h"
 
 #include <QCoreApplication>
+#include <QByteArray>
 #include <QDate>
 #include <QDateTime>
 #include <QDir>
@@ -110,6 +111,21 @@ QByteArray formatLine(const QDateTime &time, QtMsgType type,
     }
     line += QLatin1Char('\n');
     return line.toUtf8();
+}
+
+// 截取 text 的 UTF-8 前缀，长度不超过 maxBytes 且不截断多字节字符。
+QString utf8Prefix(const QString &text, int maxBytes)
+{
+    const QByteArray utf8 = text.toUtf8();
+    if (utf8.size() <= maxBytes) {
+        return text;
+    }
+    int cut = maxBytes;
+    // 若截断点落在续字节（10xxxxxx）上，回退到完整字符边界。
+    while (cut > 0 && (static_cast<unsigned char>(utf8.at(cut)) & 0xC0) == 0x80) {
+        --cut;
+    }
+    return QString::fromUtf8(utf8.constData(), cut);
 }
 
 // Keeps the newest kMaxLogFiles date-named files, deleting older ones.
@@ -231,11 +247,16 @@ QString Logger::recentLog(int maxBytes)
     QString result;
     int bytes = 0;
     for (auto it = g_recentLines.rbegin(); it != g_recentLines.rend(); ++it) {
-        if (bytes + it->size() > maxBytes && !result.isEmpty()) {
+        // maxBytes 指 UTF-8 字节数：中文按 3 字节计算，避免上报时超出服务端限制。
+        const int lineBytes = it->toUtf8().size();
+        if (bytes + lineBytes > maxBytes) {
+            if (result.isEmpty()) {
+                result = utf8Prefix(*it, maxBytes);
+            }
             break;
         }
         result.prepend(*it);
-        bytes += it->size();
+        bytes += lineBytes;
     }
     return result;
 }
