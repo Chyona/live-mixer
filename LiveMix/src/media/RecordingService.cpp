@@ -16,6 +16,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcess>
@@ -49,6 +50,18 @@ constexpr int kDouyinPageLimitBytes = 16 * 1024 * 1024;
 constexpr int kWechatChannelsInfoTimeoutMs = 20000;
 constexpr int kWechatChannelsProbeTimeoutMs = 8000;
 constexpr int kWechatChannelsBodyLimitBytes = 2 * 1024 * 1024;
+// 快手直播间页面约 100 KB（服务端渲染），留足余量；解析节奏沿用抖音。
+constexpr int kKuaishouPageTimeoutMs = 25000;
+constexpr int kKuaishouProbeTimeoutMs = 8000;
+constexpr int kKuaishouPageLimitBytes = 16 * 1024 * 1024;
+// 快手风控限流时仍返回 HTTP 200 错误页（errorType.type=2「请求过快」），
+// 短暂退避后重新拉取页面通常可恢复。
+constexpr int kKuaishouPageMaxRetries = 3;
+constexpr int kKuaishouPageRetryDelayMs = 1200;
+// B站直播接口返回体较小（播放地址约 20 KB），超时与流探测沿用视频号节奏。
+constexpr int kBilibiliApiTimeoutMs = 20000;
+constexpr int kBilibiliProbeTimeoutMs = 8000;
+constexpr int kBilibiliBodyLimitBytes = 2 * 1024 * 1024;
 
 enum class OnlineLinkKind {
     DirectFile, // 渐进式 mp4/mov，直接下载原文件
@@ -156,7 +169,7 @@ QString douyinNormalizedHtml(const QByteArray &body)
 }
 
 // start 指向 '{'，返回配对 '}' 为止的完整对象文本。
-QString douyinJsonObjectAt(const QString &text, int start)
+QString jsonObjectAt(const QString &text, int start)
 {
     int depth = 0;
     bool inString = false;
@@ -225,7 +238,7 @@ QString douyinPullUrlMap(const QString &html, const QString &key)
 
         QJsonParseError parseError;
         const QJsonDocument document = QJsonDocument::fromJson(
-            douyinJsonObjectAt(html, bracePos).toUtf8(), &parseError);
+            jsonObjectAt(html, bracePos).toUtf8(), &parseError);
         if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
             continue;
         }
@@ -383,6 +396,403 @@ WechatChannelsStream wechatChannelsStreamFromInfo(const QJsonObject &liveInfo)
     return stream;
 }
 
+bool isKuaishouLiveHost(const QUrl &url)
+{
+    return url.host().compare(QLatin1String("live.kuaishou.com"),
+                              Qt::CaseInsensitive) == 0;
+}
+
+// 快手直播间地址形如 https://live.kuaishou.com/u/<账号>；
+// 分享短链（v.kuaishou.com）会跳转到直播间页面，一并支持。
+QString kuaishouUserIdFromUrl(const QUrl &url)
+{
+    static const QRegularExpression pattern(QStringLiteral("^/u/([^/]+)"));
+    const QRegularExpressionMatch match = pattern.match(url.path());
+    return match.hasMatch() ? match.captured(1).trimmed() : QString();
+}
+
+bool isKuaishouLiveUrl(const QUrl &url)
+{
+    return isKuaishouLiveHost(url) && !kuaishouUserIdFromUrl(url).isEmpty();
+}
+
+bool isKuaishouShareUrl(const QUrl &url)
+{
+    if (isKuaishouLiveHost(url)) {
+        return true;
+    }
+    return url.host().compare(QLatin1String("v.kuaishou.com"),
+                              Qt::CaseInsensitive) == 0;
+}
+
+// 页面内嵌的 __INITIAL_STATE__ 含 undefined / 单引号等 JS 字面量，
+// 无法整体按 JSON 解析；这里只截取指定 key 对应的对象文本再解析。
+QString jsonObjectAtKey(const QString &text, const QString &key, int from = 0,
+                        int *keyPosOut = nullptr)
+{
+    const QString needle = QLatin1Char('"') + key + QLatin1String("\":");
+    int searchFrom = from;
+    while (true) {
+        const int keyPos = text.indexOf(needle, searchFrom);
+        if (keyPos < 0) {
+            return QString();
+        }
+        searchFrom = keyPos + needle.size();
+
+        int bracePos = searchFrom;
+        while (bracePos < text.size() && text.at(bracePos).isSpace()) {
+            ++bracePos;
+        }
+        if (bracePos >= text.size() || text.at(bracePos) != QLatin1Char('{')) {
+            continue;
+        }
+        const QString objectText = jsonObjectAt(text, bracePos);
+        if (!objectText.isEmpty()) {
+            if (keyPosOut) {
+                *keyPosOut = keyPos;
+            }
+            return objectText;
+        }
+    }
+}
+
+QString kuaishouFlvUrl(const QJsonObject &quality)
+{
+    // 部分页面版本会直接下发 flvPlayUrl / playUrl。
+    static const QStringList directKeys = {
+        QStringLiteral("flvPlayUrl"),
+        QStringLiteral("playUrl"),
+    };
+    for (const QString &key : directKeys) {
+        const QString url = quality.value(key).toString().trimmed();
+        if (url.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
+            return url;
+        }
+    }
+
+    const QJsonArray reps = quality.value(QStringLiteral("adaptationSet"))
+                                .toObject()
+                                .value(QStringLiteral("representation"))
+                                .toArray();
+    QString bestUrl;
+    int bestBitrate = -1;
+    bool bestHidden = true;
+    for (const QJsonValue &value : reps) {
+        const QJsonObject rep = value.toObject();
+        const QString url = rep.value(QStringLiteral("url")).toString().trimmed();
+        if (!url.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
+            continue;
+        }
+        const bool hidden = rep.value(QStringLiteral("hidden")).toBool();
+        const int bitrate = rep.value(QStringLiteral("bitrate")).toInt();
+        // 优先非隐藏清晰度，再按码率选最高清。
+        const bool better = bestUrl.isEmpty()
+            || (bestHidden && !hidden)
+            || (bestHidden == hidden && bitrate > bestBitrate);
+        if (better) {
+            bestUrl = url;
+            bestBitrate = bitrate;
+            bestHidden = hidden;
+        }
+    }
+    return bestUrl;
+}
+
+QString httpsStreamUrlOrEmpty(const QString &value)
+{
+    const QString trimmed = value.trimmed();
+    return trimmed.startsWith(QLatin1String("http"), Qt::CaseInsensitive)
+        ? preferHttpsStreamUrl(trimmed)
+        : QString();
+}
+
+struct KuaishouStream
+{
+    QString uri;
+    QString kind; // flv / hls
+    QString authorName;
+    bool live = false;
+    bool knownLiveState = false;
+    int errorType = 0;
+    QString errorTitle;
+
+    bool rateLimited() const
+    {
+        return errorType == 2
+            || errorTitle.contains(QStringLiteral("请求过快"));
+    }
+};
+
+KuaishouStream kuaishouStreamFromHtml(const QByteArray &body)
+{
+    KuaishouStream stream;
+    const QString html = QString::fromUtf8(body);
+    if (html.isEmpty()) {
+        return stream;
+    }
+
+    const QString livingNeedle = QStringLiteral("\"isLiving\":");
+    const int livingPos = html.indexOf(livingNeedle);
+    if (livingPos >= 0) {
+        int valuePos = livingPos + livingNeedle.size();
+        while (valuePos < html.size() && html.at(valuePos).isSpace()) {
+            ++valuePos;
+        }
+        if (html.mid(valuePos, 4) == QLatin1String("true")) {
+            stream.live = true;
+            stream.knownLiveState = true;
+        } else if (html.mid(valuePos, 5) == QLatin1String("false")) {
+            stream.knownLiveState = true;
+        }
+    }
+
+    int liveKeyPos = -1;
+    const QString liveText =
+        jsonObjectAtKey(html, QStringLiteral("liveStream"), 0, &liveKeyPos);
+
+    // 页面异常时 playList 项会带 errorType（例如 type=2 请求过快、type=22 链接不存在）。
+    const QString errorText = jsonObjectAtKey(
+        html, QStringLiteral("errorType"), liveKeyPos > 0 ? liveKeyPos : 0);
+    if (!errorText.isEmpty()) {
+        QJsonParseError errorParseError;
+        const QJsonDocument errorDocument =
+            QJsonDocument::fromJson(errorText.toUtf8(), &errorParseError);
+        if (errorParseError.error == QJsonParseError::NoError
+            && errorDocument.isObject()) {
+            const QJsonObject errorObject = errorDocument.object();
+            stream.errorType = errorObject.value(QStringLiteral("type")).toInt();
+            stream.errorTitle =
+                errorObject.value(QStringLiteral("title")).toString().trimmed();
+        }
+    }
+
+    if (liveText.isEmpty()) {
+        return stream;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document =
+        QJsonDocument::fromJson(liveText.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return stream;
+    }
+    const QJsonObject liveStream = document.object();
+
+    const QString authorText =
+        jsonObjectAtKey(html, QStringLiteral("author"), liveKeyPos);
+    if (!authorText.isEmpty()) {
+        QJsonParseError authorParseError;
+        const QJsonDocument authorDocument =
+            QJsonDocument::fromJson(authorText.toUtf8(), &authorParseError);
+        if (authorParseError.error == QJsonParseError::NoError
+            && authorDocument.isObject()) {
+            stream.authorName = authorDocument.object()
+                                    .value(QStringLiteral("name"))
+                                    .toString()
+                                    .trimmed();
+        }
+    }
+
+    const QJsonObject playUrls =
+        liveStream.value(QStringLiteral("playUrls")).toObject();
+    const QJsonObject h264 = playUrls.value(QStringLiteral("h264")).toObject();
+
+    // 优先 FLV：长连接更适合长时间录制；HLS 作为回退。
+    const QString flv = kuaishouFlvUrl(h264);
+    if (!flv.isEmpty()) {
+        stream.uri = preferHttpsStreamUrl(flv);
+        stream.kind = QStringLiteral("flv");
+        return stream;
+    }
+
+    QString url = httpsStreamUrlOrEmpty(
+        h264.value(QStringLiteral("hlsPlayUrl")).toString());
+    if (url.isEmpty()) {
+        url = httpsStreamUrlOrEmpty(
+            liveStream.value(QStringLiteral("hlsPlayUrl")).toString());
+    }
+    if (!url.isEmpty()) {
+        stream.uri = url;
+        stream.kind = QStringLiteral("hls");
+        return stream;
+    }
+
+    // 没有 h264 时退而使用 hevc FLV。
+    const QString hevcFlv = kuaishouFlvUrl(playUrls.value(QStringLiteral("hevc")).toObject());
+    if (!hevcFlv.isEmpty()) {
+        stream.uri = preferHttpsStreamUrl(hevcFlv);
+        stream.kind = QStringLiteral("flv");
+    }
+    return stream;
+}
+
+bool isBilibiliLiveHost(const QUrl &url)
+{
+    return url.host().compare(QLatin1String("live.bilibili.com"),
+                              Qt::CaseInsensitive) == 0;
+}
+
+// B站直播间地址形如 https://live.bilibili.com/<房间号>，
+// 也兼容 /h5/<房间号> 与 /blanc/<房间号> 两种页面路径。
+QString bilibiliRoomIdFromUrl(const QUrl &url)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("^/(?:h5/|blanc/)?(\\d+)(?:/|$)"));
+    const QRegularExpressionMatch match = pattern.match(url.path());
+    return match.hasMatch() ? match.captured(1) : QString();
+}
+
+bool isBilibiliLiveUrl(const QUrl &url)
+{
+    return isBilibiliLiveHost(url) && !bilibiliRoomIdFromUrl(url).isEmpty();
+}
+
+// b23.tv 短链会跳转到直播间页面，一并支持。
+bool isBilibiliShareUrl(const QUrl &url)
+{
+    if (isBilibiliLiveHost(url)) {
+        return true;
+    }
+    return url.host().compare(QLatin1String("b23.tv"), Qt::CaseInsensitive) == 0;
+}
+
+QString bilibiliRoomInfoUrl(const QString &roomId)
+{
+    return QStringLiteral("https://api.live.bilibili.com/room/v1/Room/get_info"
+                          "?room_id=%1")
+        .arg(roomId);
+}
+
+QString bilibiliPlayInfoUrl(const QString &roomId)
+{
+    return QStringLiteral(
+               "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
+               "?room_id=%1&protocol=0,1&format=0,1,2&codec=0,1&qn=10000"
+               "&platform=web&ptype=8&dolby=5&panorama=1")
+        .arg(roomId);
+}
+
+QJsonObject bilibiliCodecObject(const QJsonArray &streams, const QString &protocol,
+                                const QString &format, const QString &codec)
+{
+    for (const QJsonValue &streamValue : streams) {
+        const QJsonObject stream = streamValue.toObject();
+        if (stream.value(QStringLiteral("protocol_name")).toString() != protocol) {
+            continue;
+        }
+        const QJsonArray formats = stream.value(QStringLiteral("format")).toArray();
+        for (const QJsonValue &formatValue : formats) {
+            const QJsonObject formatObject = formatValue.toObject();
+            if (formatObject.value(QStringLiteral("format_name")).toString() != format) {
+                continue;
+            }
+            const QJsonArray codecs = formatObject.value(QStringLiteral("codec")).toArray();
+            for (const QJsonValue &codecValue : codecs) {
+                const QJsonObject codecObject = codecValue.toObject();
+                if (codecObject.value(QStringLiteral("codec_name")).toString() == codec) {
+                    return codecObject;
+                }
+            }
+        }
+    }
+    return QJsonObject();
+}
+
+// 完整播放地址由 host + base_url + extra 拼接而成；
+// base_url 通常以 '?' 结尾，extra 是不带前导 '?' 的签名参数串。
+QString bilibiliStreamUrl(const QJsonObject &codec)
+{
+    const QString baseUrl = codec.value(QStringLiteral("base_url")).toString().trimmed();
+    const QJsonArray urlInfos = codec.value(QStringLiteral("url_info")).toArray();
+    for (const QJsonValue &infoValue : urlInfos) {
+        const QJsonObject info = infoValue.toObject();
+        QString host = info.value(QStringLiteral("host")).toString().trimmed();
+        const QString extra = info.value(QStringLiteral("extra")).toString().trimmed();
+        if (host.isEmpty()) {
+            continue;
+        }
+        if (host.startsWith(QLatin1String("//"))) {
+            host.prepend(QStringLiteral("https:"));
+        }
+
+        QString url;
+        if (baseUrl.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
+            url = baseUrl;
+        } else if (baseUrl.startsWith(QLatin1Char('/'))) {
+            url = host + baseUrl;
+        } else if (!baseUrl.isEmpty()) {
+            url = host + QLatin1Char('/') + baseUrl;
+        } else {
+            url = host;
+        }
+        if (!extra.isEmpty()) {
+            if (url.endsWith(QLatin1Char('?')) || url.endsWith(QLatin1Char('&'))) {
+                url += extra;
+            } else if (url.contains(QLatin1Char('?'))) {
+                url += QLatin1Char('&') + extra;
+            } else {
+                url += QLatin1Char('?') + extra;
+            }
+        }
+        if (url.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
+            return url;
+        }
+    }
+    return QString();
+}
+
+struct BilibiliStream
+{
+    QString uri;
+    QString kind; // flv / hls
+};
+
+BilibiliStream bilibiliStreamFromPlayInfo(const QJsonObject &data)
+{
+    BilibiliStream stream;
+    const QJsonObject playurl =
+        data.value(QStringLiteral("playurl_info"))
+            .toObject()
+            .value(QStringLiteral("playurl"))
+            .toObject();
+    const QJsonArray streams = playurl.value(QStringLiteral("stream")).toArray();
+    if (streams.isEmpty()) {
+        return stream;
+    }
+
+    struct Candidate
+    {
+        const char *protocol;
+        const char *format;
+        const char *codec;
+        const char *kind;
+    };
+    // 优先 H.264 FLV：长连接更适合长时间录制；其次 MPEG-TS 的 HLS，最后兜底其它编码。
+    static const Candidate candidates[] = {
+        {"http_stream", "flv", "avc", "flv"},
+        {"http_hls", "ts", "avc", "hls"},
+        {"http_stream", "flv", "hevc", "flv"},
+        {"http_hls", "ts", "hevc", "hls"},
+        {"http_hls", "fmp4", "avc", "hls"},
+    };
+    for (const Candidate &candidate : candidates) {
+        const QJsonObject codec = bilibiliCodecObject(
+            streams, QString::fromLatin1(candidate.protocol),
+            QString::fromLatin1(candidate.format),
+            QString::fromLatin1(candidate.codec));
+        if (codec.isEmpty()) {
+            continue;
+        }
+        const QString url = bilibiliStreamUrl(codec);
+        if (!url.isEmpty()) {
+            stream.uri = url;
+            stream.kind = QString::fromLatin1(candidate.kind);
+            return stream;
+        }
+    }
+    return stream;
+}
+
 QString downloadFileName(const QString &uri)
 {
     const QFileInfo urlInfo(QUrl(uri).path());
@@ -510,6 +920,7 @@ struct RecordingService::DouyinResolve
     QString streamUri;
     QString streamKind; // flv / hls
     qint64 pendingId = -1;
+    bool probeDirectTried = false;
     QNetworkReply *reply = nullptr;
     QTimer *timer = nullptr;
     QByteArray body;
@@ -532,8 +943,57 @@ struct RecordingService::WechatChannelsResolve
     QString streamKind; // flv / hls
     QString authorName;
     qint64 pendingId = -1;
+    bool probeDirectTried = false;
     QNetworkReply *reply = nullptr;
     QTimer *timer = nullptr;
+    bool decided = false;
+};
+
+struct RecordingService::KuaishouResolve
+{
+    enum class Phase {
+        Page,  // 打开直播间页面并解析流地址
+        Probe, // 确认解析出的流地址可播放
+    };
+
+    Phase phase = Phase::Page;
+    QString pageUri;
+    QString title;
+    QString userId;
+    QString streamUri;
+    QString streamKind; // flv / hls
+    QString authorName;
+    qint64 pendingId = -1;
+    int pageRetryCount = 0;
+    bool pageDirectTried = false;
+    bool probeDirectTried = false;
+    QNetworkReply *reply = nullptr;
+    QTimer *timer = nullptr;
+    QTimer *retryTimer = nullptr;
+    QByteArray body;
+    bool decided = false;
+};
+
+struct RecordingService::BilibiliResolve
+{
+    enum class Phase {
+        Info,     // get_info 获取真实房间号、开播状态与标题
+        PlayInfo, // getRoomPlayInfo 解析播放地址
+        Probe,    // 确认解析出的流地址可播放
+    };
+
+    Phase phase = Phase::Info;
+    QString pageUri;
+    QString title;
+    QString roomId;
+    QString roomTitle;
+    QString streamUri;
+    QString streamKind; // flv / hls
+    qint64 pendingId = -1;
+    bool probeDirectTried = false;
+    QNetworkReply *reply = nullptr;
+    QTimer *timer = nullptr;
+    QByteArray body;
     bool decided = false;
 };
 
@@ -585,7 +1045,9 @@ RecordingService::RecordingService(ConfigStore *configStore, MediaRepository *re
     , m_configStore(configStore)
     , m_repository(repository)
     , m_network(new QNetworkAccessManager(this))
+    , m_directNetwork(new QNetworkAccessManager(this))
 {
+    m_directNetwork->setProxy(QNetworkProxy::NoProxy);
 }
 
 RecordingService::~RecordingService()
@@ -657,6 +1119,28 @@ RecordingService::StartResult RecordingService::startOnlineRecording(
         }
         result.pendingId = m_nextPendingId++;
         beginWechatChannelsResolve(sourceUri, title.trimmed(), result.pendingId);
+        result.ok = true;
+        return result;
+    }
+    if (httpScheme && isKuaishouShareUrl(parsedUri)) {
+        if (isKuaishouLiveHost(parsedUri)
+            && kuaishouUserIdFromUrl(parsedUri).isEmpty()) {
+            result.error = QStringLiteral("无法识别快手直播间地址，请检查链接。");
+            return result;
+        }
+        result.pendingId = m_nextPendingId++;
+        beginKuaishouResolve(sourceUri, title.trimmed(), result.pendingId);
+        result.ok = true;
+        return result;
+    }
+    if (httpScheme && isBilibiliShareUrl(parsedUri)) {
+        if (isBilibiliLiveHost(parsedUri)
+            && bilibiliRoomIdFromUrl(parsedUri).isEmpty()) {
+            result.error = QStringLiteral("无法识别B站直播间号，请检查链接。");
+            return result;
+        }
+        result.pendingId = m_nextPendingId++;
+        beginBilibiliResolve(sourceUri, title.trimmed(), result.pendingId);
         result.ok = true;
         return result;
     }
@@ -964,7 +1448,9 @@ void RecordingService::beginDouyinStreamProbe(DouyinResolve *resolve)
     request.setRawHeader("Accept", "*/*");
     request.setRawHeader("Range", "bytes=0-4095");
     request.setRawHeader("Referer", "https://live.douyin.com/");
-    resolve->reply = m_network->get(request);
+    QNetworkAccessManager *network =
+        resolve->probeDirectTried ? m_directNetwork : m_network;
+    resolve->reply = network->get(request);
 
     resolve->timer = new QTimer(resolve->reply);
     resolve->timer->setSingleShot(true);
@@ -1015,6 +1501,18 @@ void RecordingService::finishDouyinStreamProbe(DouyinResolve *resolve, bool time
         resolve->timer->disconnect(this);
         resolve->timer->deleteLater();
         resolve->timer = nullptr;
+    }
+
+    const bool probeOk = !timedOut && status >= 200 && status < 300;
+    if (!probeOk && !resolve->probeDirectTried) {
+        resolve->probeDirectTried = true;
+        qWarning().noquote()
+            << QStringLiteral("抖音直播流经系统代理探测失败（%1），改为直连重试")
+                   .arg(timedOut ? QStringLiteral("超时")
+                                 : (status > 0 ? QStringLiteral("HTTP %1").arg(status)
+                                               : QStringLiteral("网络错误")));
+        beginDouyinStreamProbe(resolve);
+        return;
     }
 
     if (timedOut) {
@@ -1092,6 +1590,7 @@ void RecordingService::failDouyinResolve(DouyinResolve *resolve, const QString &
     }
     delete resolve;
 
+    qWarning().noquote() << message;
     emit recordingFinished(-1, pendingId, false, message);
 }
 
@@ -1314,7 +1813,9 @@ void RecordingService::beginWechatChannelsStreamProbe(WechatChannelsResolve *res
     request.setRawHeader("Accept", "*/*");
     request.setRawHeader("Range", "bytes=0-4095");
     request.setRawHeader("Referer", "https://channels.weixin.qq.com/");
-    resolve->reply = m_network->get(request);
+    QNetworkAccessManager *network =
+        resolve->probeDirectTried ? m_directNetwork : m_network;
+    resolve->reply = network->get(request);
 
     resolve->timer = new QTimer(resolve->reply);
     resolve->timer->setSingleShot(true);
@@ -1370,6 +1871,18 @@ void RecordingService::finishWechatChannelsStreamProbe(
         resolve->timer->disconnect(this);
         resolve->timer->deleteLater();
         resolve->timer = nullptr;
+    }
+
+    const bool probeOk = !timedOut && status >= 200 && status < 300;
+    if (!probeOk && !resolve->probeDirectTried) {
+        resolve->probeDirectTried = true;
+        qWarning().noquote()
+            << QStringLiteral("视频号直播流经系统代理探测失败（%1），改为直连重试")
+                   .arg(timedOut ? QStringLiteral("超时")
+                                 : (status > 0 ? QStringLiteral("HTTP %1").arg(status)
+                                               : QStringLiteral("网络错误")));
+        beginWechatChannelsStreamProbe(resolve);
+        return;
     }
 
     if (timedOut) {
@@ -1453,6 +1966,7 @@ void RecordingService::failWechatChannelsResolve(WechatChannelsResolve *resolve,
     }
     delete resolve;
 
+    qWarning().noquote() << message;
     emit recordingFinished(-1, pendingId, false, message);
 }
 
@@ -1482,9 +1996,940 @@ void RecordingService::abortPendingWechatChannelsResolves()
     }
 }
 
+void RecordingService::beginKuaishouResolve(const QString &pageUri,
+                                            const QString &title,
+                                            qint64 pendingId)
+{
+    auto *resolve = new KuaishouResolve;
+    resolve->pageUri = pageUri;
+    resolve->title = title;
+    resolve->userId = kuaishouUserIdFromUrl(QUrl(pageUri));
+    resolve->pendingId = pendingId;
+    m_kuaishouResolves.insert(resolve);
+    beginKuaishouPageRequest(resolve);
+}
+
+void RecordingService::beginKuaishouPageRequest(KuaishouResolve *resolve)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->phase = KuaishouResolve::Phase::Page;
+    resolve->decided = false;
+    resolve->body.clear();
+
+    QNetworkRequest request{QUrl(resolve->pageUri)};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
+    request.setRawHeader(
+        "Accept",
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+    request.setRawHeader("Accept-Language", "zh-CN,zh;q=0.9");
+    request.setRawHeader("Referer", "https://live.kuaishou.com/");
+    // 不复用旧连接，避免限流重试仍命中同一个被风控的出口节点。
+    request.setRawHeader("Connection", "close");
+    QNetworkAccessManager *network =
+        resolve->pageDirectTried ? m_directNetwork : m_network;
+    resolve->reply = network->get(request);
+
+    resolve->timer = new QTimer(resolve->reply);
+    resolve->timer->setSingleShot(true);
+    connect(resolve->timer, &QTimer::timeout, this, [this, resolve] {
+        finishKuaishouPage(resolve, true);
+    });
+    resolve->timer->start(kKuaishouPageTimeoutMs);
+
+    connect(resolve->reply, &QNetworkReply::readyRead, this, [resolve] {
+        if (!resolve->reply || resolve->decided) {
+            return;
+        }
+        resolve->body.append(resolve->reply->readAll());
+        if (resolve->body.size() >= kKuaishouPageLimitBytes) {
+            resolve->body.truncate(kKuaishouPageLimitBytes);
+            // 直播流信息通常出现在页面靠前位置，超出上限时直接按已收到的内容解析。
+            resolve->reply->abort();
+        }
+    });
+    connect(resolve->reply, &QNetworkReply::finished, this, [this, resolve] {
+        finishKuaishouPage(resolve, false);
+    });
+}
+
+void RecordingService::finishKuaishouPage(KuaishouResolve *resolve, bool timedOut)
+{
+    if (!resolve || resolve->decided
+        || resolve->phase != KuaishouResolve::Phase::Page) {
+        return;
+    }
+    resolve->decided = true;
+
+    QNetworkReply *reply = resolve->reply;
+    resolve->reply = nullptr;
+    QByteArray body = resolve->body;
+    resolve->body.clear();
+
+    QString finalUri = resolve->pageUri;
+    int status = 0;
+    bool networkError = false;
+    QString networkErrorText;
+    if (reply) {
+        body.append(reply->readAll());
+        if (body.size() > kKuaishouPageLimitBytes) {
+            body.truncate(kKuaishouPageLimitBytes);
+        }
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->url().isValid()) {
+            finalUri = reply->url().toString();
+        }
+        networkError = reply->error() != QNetworkReply::NoError
+            && reply->error() != QNetworkReply::OperationCanceledError;
+        networkErrorText = reply->errorString();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+
+    if (timedOut) {
+        failKuaishouResolve(
+            resolve, QStringLiteral("快手直播间解析失败：打开直播间页面超时。"));
+        return;
+    }
+    if (status >= 400) {
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播间解析失败：页面返回 HTTP %1（房间不存在或链接已失效）。")
+                .arg(status));
+        return;
+    }
+    if (networkError && body.isEmpty()) {
+        QString reason = networkErrorText;
+        // errorString 形如 "Error transferring <url> - <reason>"，去掉 URL。
+        const int dash = reason.lastIndexOf(QStringLiteral(" - "));
+        if (dash >= 0) {
+            reason = reason.mid(dash + 3);
+        }
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播间解析失败：%1")
+                .arg(reason.isEmpty() ? QStringLiteral("网络错误") : reason));
+        return;
+    }
+
+    const QUrl finalUrl(finalUri);
+    if (!isKuaishouLiveUrl(finalUrl)) {
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播间解析失败：该链接不是有效的快手直播间地址。"));
+        return;
+    }
+    if (resolve->userId.isEmpty()) {
+        resolve->userId = kuaishouUserIdFromUrl(finalUrl);
+    }
+
+    const KuaishouStream stream = kuaishouStreamFromHtml(body);
+    if (!stream.uri.isEmpty()) {
+        resolve->streamUri = stream.uri;
+        resolve->streamKind = stream.kind;
+        resolve->authorName = stream.authorName;
+        beginKuaishouStreamProbe(resolve);
+        return;
+    }
+
+    if (stream.rateLimited()) {
+        if (resolve->pageRetryCount < kKuaishouPageMaxRetries) {
+            ++resolve->pageRetryCount;
+            const bool switchToDirect = !resolve->pageDirectTried;
+            if (switchToDirect) {
+                resolve->pageDirectTried = true;
+            }
+            qWarning().noquote()
+                << QStringLiteral("快手直播间 %1：页面返回限流（%2），%3 ms 后重试（第 %4 次%5）")
+                       .arg(resolve->userId,
+                            stream.errorTitle.isEmpty() ? QStringLiteral("请求过快")
+                                                        : stream.errorTitle)
+                       .arg(kKuaishouPageRetryDelayMs)
+                       .arg(resolve->pageRetryCount)
+                       .arg(switchToDirect ? QStringLiteral("，改用直连") : QString());
+            auto *timer = new QTimer(this);
+            resolve->retryTimer = timer;
+            timer->setSingleShot(true);
+            connect(timer, &QTimer::timeout, this, [this, resolve, timer] {
+                if (resolve->retryTimer == timer) {
+                    resolve->retryTimer = nullptr;
+                }
+                timer->deleteLater();
+                if (!m_kuaishouResolves.contains(resolve)) {
+                    return;
+                }
+                beginKuaishouPageRequest(resolve);
+            });
+            timer->start(kKuaishouPageRetryDelayMs);
+            return;
+        }
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播间解析失败：%1（已自动重试 %2 次，请稍后再试）")
+                .arg(stream.errorTitle.isEmpty() ? QStringLiteral("请求过快，请稍后重试")
+                                                 : stream.errorTitle)
+                .arg(resolve->pageRetryCount));
+        return;
+    }
+    if (!stream.errorTitle.isEmpty()) {
+        if (stream.errorType == 22) {
+            failKuaishouResolve(
+                resolve,
+                QStringLiteral("快手直播间解析失败：未找到该快手用户或直播间已失效。"));
+        } else {
+            failKuaishouResolve(
+                resolve,
+                QStringLiteral("快手直播间解析失败：%1").arg(stream.errorTitle));
+        }
+        return;
+    }
+    if (stream.knownLiveState && !stream.live) {
+        failKuaishouResolve(
+            resolve, QStringLiteral("快手直播间解析失败：当前未开播或直播已结束。"));
+    } else if (stream.knownLiveState && stream.live) {
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播间解析失败：暂未找到可用直播流，可能主播尚未推流。"));
+    } else {
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播间解析失败：未找到直播流，可能未开播、已下播，"
+                           "或该直播需要登录才能观看。"));
+    }
+}
+
+void RecordingService::beginKuaishouStreamProbe(KuaishouResolve *resolve)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->phase = KuaishouResolve::Phase::Probe;
+    resolve->decided = false;
+    resolve->body.clear();
+
+    QNetworkRequest request{QUrl(resolve->streamUri)};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
+    request.setRawHeader("Accept", "*/*");
+    request.setRawHeader("Range", "bytes=0-4095");
+    request.setRawHeader("Referer", "https://live.kuaishou.com/");
+    QNetworkAccessManager *network =
+        resolve->probeDirectTried ? m_directNetwork : m_network;
+    resolve->reply = network->get(request);
+
+    resolve->timer = new QTimer(resolve->reply);
+    resolve->timer->setSingleShot(true);
+    connect(resolve->timer, &QTimer::timeout, this, [this, resolve] {
+        finishKuaishouStreamProbe(resolve, true);
+    });
+    resolve->timer->start(kKuaishouProbeTimeoutMs);
+
+    // 直播流不会自行结束，拿到响应头即可判断流是否可播放。
+    connect(resolve->reply, &QNetworkReply::metaDataChanged, this,
+            [this, resolve] {
+                if (resolve->decided || !resolve->reply) {
+                    return;
+                }
+                const int status =
+                    resolve->reply
+                        ->attribute(QNetworkRequest::HttpStatusCodeAttribute)
+                        .toInt();
+                if ((status >= 200 && status < 300) || status >= 400) {
+                    finishKuaishouStreamProbe(resolve, false);
+                }
+            });
+    connect(resolve->reply, &QNetworkReply::finished, this, [this, resolve] {
+        finishKuaishouStreamProbe(resolve, false);
+    });
+}
+
+void RecordingService::finishKuaishouStreamProbe(KuaishouResolve *resolve,
+                                                 bool timedOut)
+{
+    if (!resolve || resolve->decided
+        || resolve->phase != KuaishouResolve::Phase::Probe) {
+        return;
+    }
+    resolve->decided = true;
+
+    QNetworkReply *reply = resolve->reply;
+    resolve->reply = nullptr;
+    int status = 0;
+    bool networkError = false;
+    QString networkErrorText;
+    if (reply) {
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        networkError = reply->error() != QNetworkReply::NoError
+            && reply->error() != QNetworkReply::OperationCanceledError;
+        networkErrorText = reply->errorString();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+
+    const bool probeOk = !timedOut && status >= 200 && status < 300;
+    if (!probeOk && !resolve->probeDirectTried) {
+        resolve->probeDirectTried = true;
+        qWarning().noquote()
+            << QStringLiteral("快手直播流经系统代理探测失败（%1），改为直连重试")
+                   .arg(timedOut ? QStringLiteral("超时")
+                                 : (status > 0 ? QStringLiteral("HTTP %1").arg(status)
+                                               : QStringLiteral("网络错误")));
+        beginKuaishouStreamProbe(resolve);
+        return;
+    }
+
+    if (timedOut) {
+        failKuaishouResolve(
+            resolve, QStringLiteral("快手直播录制失败：连接直播间流超时。"));
+        return;
+    }
+    if (status == 403) {
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播录制失败：直播间流拒绝访问（HTTP 403，"
+                           "可能已下播或链接已失效）。"));
+        return;
+    }
+    if (status >= 400) {
+        failKuaishouResolve(
+            resolve,
+            QStringLiteral("快手直播录制失败：直播间流不可用（HTTP %1，可能已下播）。")
+                .arg(status));
+        return;
+    }
+    if (status < 200 || status >= 300) {
+        QString reason = networkErrorText;
+        const int dash = reason.lastIndexOf(QStringLiteral(" - "));
+        if (dash >= 0) {
+            reason = reason.mid(dash + 3);
+        }
+        if (!networkError || reason.isEmpty()) {
+            reason = QStringLiteral("无法连接直播间流。");
+        }
+        failKuaishouResolve(resolve, QStringLiteral("快手直播录制失败：%1").arg(reason));
+        return;
+    }
+
+    const QString pageUri = resolve->pageUri;
+    const QString userId = resolve->userId;
+    const QString title = resolve->title;
+    const QString streamUri = resolve->streamUri;
+    const QString streamKind = resolve->streamKind;
+    const QString authorName = resolve->authorName;
+    const qint64 pendingId = resolve->pendingId;
+    m_kuaishouResolves.remove(resolve);
+    delete resolve;
+
+    qInfo().noquote() << QStringLiteral("快手直播间 %1：已解析 %2 流，开始录制")
+                             .arg(userId, streamKind);
+    const QString resolvedTitle = title.isEmpty()
+        ? (authorName.isEmpty() ? QStringLiteral("快手直播 %1").arg(userId)
+                                : QStringLiteral("快手直播 %1").arg(authorName))
+        : title;
+    const StartResult result = startStreamRecording(
+        pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
+        pendingId);
+    if (!result.ok) {
+        emit recordingFinished(-1, pendingId, false, result.error);
+    }
+}
+
+void RecordingService::failKuaishouResolve(KuaishouResolve *resolve,
+                                           const QString &message)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->decided = true;
+    const qint64 pendingId = resolve->pendingId;
+    m_kuaishouResolves.remove(resolve);
+
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+    if (resolve->retryTimer) {
+        resolve->retryTimer->stop();
+        resolve->retryTimer->disconnect(this);
+        resolve->retryTimer->deleteLater();
+        resolve->retryTimer = nullptr;
+    }
+    if (resolve->reply) {
+        resolve->reply->disconnect(this);
+        resolve->reply->abort();
+        resolve->reply->deleteLater();
+        resolve->reply = nullptr;
+    }
+    delete resolve;
+
+    qWarning().noquote() << message;
+    emit recordingFinished(-1, pendingId, false, message);
+}
+
+void RecordingService::abortPendingKuaishouResolves()
+{
+    const QList<KuaishouResolve *> resolves = m_kuaishouResolves.values();
+    for (KuaishouResolve *resolve : resolves) {
+        if (!resolve) {
+            continue;
+        }
+        resolve->decided = true;
+        m_kuaishouResolves.remove(resolve);
+        if (resolve->timer) {
+            resolve->timer->stop();
+            resolve->timer->disconnect(this);
+            resolve->timer->deleteLater();
+            resolve->timer = nullptr;
+        }
+        if (resolve->retryTimer) {
+            resolve->retryTimer->stop();
+            resolve->retryTimer->disconnect(this);
+            resolve->retryTimer->deleteLater();
+            resolve->retryTimer = nullptr;
+        }
+        if (resolve->reply) {
+            resolve->reply->disconnect(this);
+            resolve->reply->abort();
+            resolve->reply->deleteLater();
+            resolve->reply = nullptr;
+        }
+        delete resolve;
+    }
+}
+
+void RecordingService::beginBilibiliResolve(const QString &pageUri,
+                                            const QString &title,
+                                            qint64 pendingId)
+{
+    auto *resolve = new BilibiliResolve;
+    resolve->pageUri = pageUri;
+    resolve->title = title;
+    resolve->roomId = bilibiliRoomIdFromUrl(QUrl(pageUri));
+    resolve->pendingId = pendingId;
+    m_bilibiliResolves.insert(resolve);
+    beginBilibiliInfoRequest(resolve);
+}
+
+void RecordingService::beginBilibiliInfoRequest(BilibiliResolve *resolve)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->phase = BilibiliResolve::Phase::Info;
+    resolve->decided = false;
+    resolve->body.clear();
+
+    // b23.tv 短链先跟随跳转拿到最终直播间地址，再请求房间信息接口。
+    const bool resolvingShortLink = resolve->roomId.isEmpty();
+    const QString requestUrl =
+        resolvingShortLink ? resolve->pageUri : bilibiliRoomInfoUrl(resolve->roomId);
+    QNetworkRequest request{QUrl(requestUrl)};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
+    request.setRawHeader(
+        "Accept",
+        resolvingShortLink
+            ? "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            : "application/json, text/plain, */*");
+    request.setRawHeader("Accept-Language", "zh-CN,zh;q=0.9");
+    request.setRawHeader("Referer", "https://live.bilibili.com/");
+    resolve->reply = m_network->get(request);
+
+    resolve->timer = new QTimer(resolve->reply);
+    resolve->timer->setSingleShot(true);
+    connect(resolve->timer, &QTimer::timeout, this, [this, resolve] {
+        finishBilibiliInfo(resolve, true);
+    });
+    resolve->timer->start(kBilibiliApiTimeoutMs);
+
+    connect(resolve->reply, &QNetworkReply::finished, this, [this, resolve] {
+        finishBilibiliInfo(resolve, false);
+    });
+}
+
+void RecordingService::finishBilibiliInfo(BilibiliResolve *resolve, bool timedOut)
+{
+    if (!resolve || resolve->decided || resolve->phase != BilibiliResolve::Phase::Info) {
+        return;
+    }
+    resolve->decided = true;
+
+    QNetworkReply *reply = resolve->reply;
+    resolve->reply = nullptr;
+    QByteArray body;
+    QString finalUri = resolve->pageUri;
+    int status = 0;
+    bool networkError = false;
+    QString networkErrorText;
+    if (reply) {
+        body = reply->readAll();
+        if (body.size() > kBilibiliBodyLimitBytes) {
+            body.truncate(kBilibiliBodyLimitBytes);
+        }
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->url().isValid()) {
+            finalUri = reply->url().toString();
+        }
+        networkError = reply->error() != QNetworkReply::NoError
+            && reply->error() != QNetworkReply::OperationCanceledError;
+        networkErrorText = reply->errorString();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+
+    if (timedOut) {
+        failBilibiliResolve(
+            resolve, QStringLiteral("B站直播间解析失败：请求直播间信息超时。"));
+        return;
+    }
+    if (status >= 400) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：接口返回 HTTP %1（链接可能已失效）。")
+                .arg(status));
+        return;
+    }
+    if (networkError && body.isEmpty()) {
+        QString reason = networkErrorText;
+        // errorString 形如 "Error transferring <url> - <reason>"，去掉 URL。
+        const int dash = reason.lastIndexOf(QStringLiteral(" - "));
+        if (dash >= 0) {
+            reason = reason.mid(dash + 3);
+        }
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：%1")
+                .arg(reason.isEmpty() ? QStringLiteral("网络错误") : reason));
+        return;
+    }
+
+    if (resolve->roomId.isEmpty()) {
+        const QUrl finalUrl(finalUri);
+        if (!isBilibiliLiveUrl(finalUrl)) {
+            failBilibiliResolve(
+                resolve,
+                QStringLiteral("B站直播间解析失败：该链接不是有效的B站直播间地址。"));
+            return;
+        }
+        resolve->roomId = bilibiliRoomIdFromUrl(finalUrl);
+        beginBilibiliInfoRequest(resolve);
+        return;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        failBilibiliResolve(
+            resolve, QStringLiteral("B站直播间解析失败：直播间信息格式异常。"));
+        return;
+    }
+
+    const QJsonObject root = document.object();
+    const int code = root.value(QStringLiteral("code")).toInt();
+    QString errMsg = root.value(QStringLiteral("msg")).toString().trimmed();
+    if (errMsg.isEmpty()) {
+        errMsg = root.value(QStringLiteral("message")).toString().trimmed();
+    }
+    if (code != 0) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：%1")
+                .arg(errMsg.isEmpty() ? QStringLiteral("接口返回错误。") : errMsg));
+        return;
+    }
+
+    const QJsonObject data = root.value(QStringLiteral("data")).toObject();
+    if (data.isEmpty()) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：未获取到直播间信息，可能房间不存在或链接已失效。"));
+        return;
+    }
+
+    const qint64 roomId = data.value(QStringLiteral("room_id")).toVariant().toLongLong();
+    if (roomId > 0) {
+        resolve->roomId = QString::number(roomId);
+    }
+    resolve->roomTitle = data.value(QStringLiteral("title")).toString().trimmed();
+
+    const int liveStatus = data.value(QStringLiteral("live_status")).toInt();
+    if (liveStatus != 1) {
+        failBilibiliResolve(
+            resolve, QStringLiteral("B站直播间解析失败：当前未开播或直播已结束。"));
+        return;
+    }
+    beginBilibiliPlayInfoRequest(resolve);
+}
+
+void RecordingService::beginBilibiliPlayInfoRequest(BilibiliResolve *resolve)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->phase = BilibiliResolve::Phase::PlayInfo;
+    resolve->decided = false;
+    resolve->body.clear();
+
+    QNetworkRequest request{QUrl(bilibiliPlayInfoUrl(resolve->roomId))};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
+    request.setRawHeader("Accept", "application/json, text/plain, */*");
+    request.setRawHeader("Accept-Language", "zh-CN,zh;q=0.9");
+    request.setRawHeader("Referer", "https://live.bilibili.com/");
+    resolve->reply = m_network->get(request);
+
+    resolve->timer = new QTimer(resolve->reply);
+    resolve->timer->setSingleShot(true);
+    connect(resolve->timer, &QTimer::timeout, this, [this, resolve] {
+        finishBilibiliPlayInfo(resolve, true);
+    });
+    resolve->timer->start(kBilibiliApiTimeoutMs);
+
+    connect(resolve->reply, &QNetworkReply::finished, this, [this, resolve] {
+        finishBilibiliPlayInfo(resolve, false);
+    });
+}
+
+void RecordingService::finishBilibiliPlayInfo(BilibiliResolve *resolve, bool timedOut)
+{
+    if (!resolve || resolve->decided
+        || resolve->phase != BilibiliResolve::Phase::PlayInfo) {
+        return;
+    }
+    resolve->decided = true;
+
+    QNetworkReply *reply = resolve->reply;
+    resolve->reply = nullptr;
+    QByteArray body;
+    int status = 0;
+    bool networkError = false;
+    QString networkErrorText;
+    if (reply) {
+        body = reply->readAll();
+        if (body.size() > kBilibiliBodyLimitBytes) {
+            body.truncate(kBilibiliBodyLimitBytes);
+        }
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        networkError = reply->error() != QNetworkReply::NoError
+            && reply->error() != QNetworkReply::OperationCanceledError;
+        networkErrorText = reply->errorString();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+
+    if (timedOut) {
+        failBilibiliResolve(
+            resolve, QStringLiteral("B站直播间解析失败：请求播放地址超时。"));
+        return;
+    }
+    if (status >= 400) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：接口返回 HTTP %1（链接可能已失效）。")
+                .arg(status));
+        return;
+    }
+    if (networkError && body.isEmpty()) {
+        QString reason = networkErrorText;
+        const int dash = reason.lastIndexOf(QStringLiteral(" - "));
+        if (dash >= 0) {
+            reason = reason.mid(dash + 3);
+        }
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：%1")
+                .arg(reason.isEmpty() ? QStringLiteral("网络错误") : reason));
+        return;
+    }
+
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        failBilibiliResolve(
+            resolve, QStringLiteral("B站直播间解析失败：播放地址格式异常。"));
+        return;
+    }
+
+    const QJsonObject root = document.object();
+    const int code = root.value(QStringLiteral("code")).toInt();
+    QString errMsg = root.value(QStringLiteral("msg")).toString().trimmed();
+    if (errMsg.isEmpty()) {
+        errMsg = root.value(QStringLiteral("message")).toString().trimmed();
+    }
+    if (code != 0) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：%1")
+                .arg(errMsg.isEmpty() ? QStringLiteral("接口返回错误。") : errMsg));
+        return;
+    }
+
+    const QJsonObject data = root.value(QStringLiteral("data")).toObject();
+    if (data.isEmpty()) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：未获取到播放地址，可能链接已失效。"));
+        return;
+    }
+
+    const int liveStatus = data.value(QStringLiteral("live_status")).toInt();
+    if (liveStatus != 1) {
+        failBilibiliResolve(
+            resolve, QStringLiteral("B站直播间解析失败：当前未开播或直播已结束。"));
+        return;
+    }
+
+    const BilibiliStream stream = bilibiliStreamFromPlayInfo(data);
+    if (stream.uri.isEmpty()) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播间解析失败：暂未找到可用直播流，可能主播尚未推流。"));
+        return;
+    }
+
+    resolve->streamUri = stream.uri;
+    resolve->streamKind = stream.kind;
+    beginBilibiliStreamProbe(resolve);
+}
+
+void RecordingService::beginBilibiliStreamProbe(BilibiliResolve *resolve)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->phase = BilibiliResolve::Phase::Probe;
+    resolve->decided = false;
+    resolve->body.clear();
+
+    QNetworkRequest request{QUrl(resolve->streamUri)};
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setHeader(QNetworkRequest::UserAgentHeader, browserUserAgent());
+    request.setRawHeader("Accept", "*/*");
+    request.setRawHeader("Range", "bytes=0-4095");
+    request.setRawHeader("Referer", "https://live.bilibili.com/");
+    QNetworkAccessManager *network =
+        resolve->probeDirectTried ? m_directNetwork : m_network;
+    resolve->reply = network->get(request);
+
+    resolve->timer = new QTimer(resolve->reply);
+    resolve->timer->setSingleShot(true);
+    connect(resolve->timer, &QTimer::timeout, this, [this, resolve] {
+        finishBilibiliStreamProbe(resolve, true);
+    });
+    resolve->timer->start(kBilibiliProbeTimeoutMs);
+
+    // 直播流不会自行结束，拿到响应头即可判断流是否可播放。
+    connect(resolve->reply, &QNetworkReply::metaDataChanged, this,
+            [this, resolve] {
+                if (resolve->decided || !resolve->reply) {
+                    return;
+                }
+                const int status =
+                    resolve->reply
+                        ->attribute(QNetworkRequest::HttpStatusCodeAttribute)
+                        .toInt();
+                if ((status >= 200 && status < 300) || status >= 400) {
+                    finishBilibiliStreamProbe(resolve, false);
+                }
+            });
+    connect(resolve->reply, &QNetworkReply::finished, this, [this, resolve] {
+        finishBilibiliStreamProbe(resolve, false);
+    });
+}
+
+void RecordingService::finishBilibiliStreamProbe(BilibiliResolve *resolve,
+                                                 bool timedOut)
+{
+    if (!resolve || resolve->decided
+        || resolve->phase != BilibiliResolve::Phase::Probe) {
+        return;
+    }
+    resolve->decided = true;
+
+    QNetworkReply *reply = resolve->reply;
+    resolve->reply = nullptr;
+    int status = 0;
+    bool networkError = false;
+    QString networkErrorText;
+    if (reply) {
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        networkError = reply->error() != QNetworkReply::NoError
+            && reply->error() != QNetworkReply::OperationCanceledError;
+        networkErrorText = reply->errorString();
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+
+    const bool probeOk = !timedOut && status >= 200 && status < 300;
+    if (!probeOk && !resolve->probeDirectTried) {
+        resolve->probeDirectTried = true;
+        qWarning().noquote()
+            << QStringLiteral("B站直播流经系统代理探测失败（%1），改为直连重试")
+                   .arg(timedOut ? QStringLiteral("超时")
+                                 : (status > 0 ? QStringLiteral("HTTP %1").arg(status)
+                                               : QStringLiteral("网络错误")));
+        beginBilibiliStreamProbe(resolve);
+        return;
+    }
+
+    if (timedOut) {
+        failBilibiliResolve(
+            resolve, QStringLiteral("B站直播录制失败：连接直播间流超时。"));
+        return;
+    }
+    if (status == 403) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播录制失败：直播间流拒绝访问（HTTP 403，"
+                           "可能已下播或链接已失效）。"));
+        return;
+    }
+    if (status >= 400) {
+        failBilibiliResolve(
+            resolve,
+            QStringLiteral("B站直播录制失败：直播间流不可用（HTTP %1，可能已下播）。")
+                .arg(status));
+        return;
+    }
+    if (status < 200 || status >= 300) {
+        QString reason = networkErrorText;
+        const int dash = reason.lastIndexOf(QStringLiteral(" - "));
+        if (dash >= 0) {
+            reason = reason.mid(dash + 3);
+        }
+        if (!networkError || reason.isEmpty()) {
+            reason = QStringLiteral("无法连接直播间流。");
+        }
+        failBilibiliResolve(resolve, QStringLiteral("B站直播录制失败：%1").arg(reason));
+        return;
+    }
+
+    const QString pageUri = resolve->pageUri;
+    const QString roomId = resolve->roomId;
+    const QString title = resolve->title;
+    const QString roomTitle = resolve->roomTitle;
+    const QString streamUri = resolve->streamUri;
+    const QString streamKind = resolve->streamKind;
+    const qint64 pendingId = resolve->pendingId;
+    m_bilibiliResolves.remove(resolve);
+    delete resolve;
+
+    qInfo().noquote() << QStringLiteral("B站直播间 %1：已解析 %2 流，开始录制")
+                             .arg(roomId, streamKind);
+    const QString resolvedTitle = title.isEmpty()
+        ? (roomTitle.isEmpty() ? QStringLiteral("B站直播 %1").arg(roomId)
+                               : QStringLiteral("B站直播 %1").arg(roomTitle))
+        : title;
+    // B站 CDN 会校验浏览器 User-Agent / Referer，默认 ffmpeg UA 会被拒绝（HTTP 403）。
+    const StartResult result = startStreamRecording(
+        pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
+        pendingId, browserUserAgent(), QStringLiteral("https://live.bilibili.com/"));
+    if (!result.ok) {
+        emit recordingFinished(-1, pendingId, false, result.error);
+    }
+}
+
+void RecordingService::failBilibiliResolve(BilibiliResolve *resolve,
+                                           const QString &message)
+{
+    if (!resolve) {
+        return;
+    }
+    resolve->decided = true;
+    const qint64 pendingId = resolve->pendingId;
+    m_bilibiliResolves.remove(resolve);
+
+    if (resolve->timer) {
+        resolve->timer->stop();
+        resolve->timer->disconnect(this);
+        resolve->timer->deleteLater();
+        resolve->timer = nullptr;
+    }
+    if (resolve->reply) {
+        resolve->reply->disconnect(this);
+        resolve->reply->abort();
+        resolve->reply->deleteLater();
+        resolve->reply = nullptr;
+    }
+    delete resolve;
+
+    qWarning().noquote() << message;
+    emit recordingFinished(-1, pendingId, false, message);
+}
+
+void RecordingService::abortPendingBilibiliResolves()
+{
+    const QList<BilibiliResolve *> resolves = m_bilibiliResolves.values();
+    for (BilibiliResolve *resolve : resolves) {
+        if (!resolve) {
+            continue;
+        }
+        resolve->decided = true;
+        m_bilibiliResolves.remove(resolve);
+        if (resolve->timer) {
+            resolve->timer->stop();
+            resolve->timer->disconnect(this);
+            resolve->timer->deleteLater();
+            resolve->timer = nullptr;
+        }
+        if (resolve->reply) {
+            resolve->reply->disconnect(this);
+            resolve->reply->abort();
+            resolve->reply->deleteLater();
+            resolve->reply = nullptr;
+        }
+        delete resolve;
+    }
+}
+
 RecordingService::StartResult RecordingService::startStreamRecording(
     const QString &sourceUri, const QString &title, bool forceHls,
-    const QString &inputUri, qint64 pendingId)
+    const QString &inputUri, qint64 pendingId, const QString &userAgent,
+    const QString &referer)
 {
     StartResult result;
     if (!m_repository || !m_repository->isOpen()) {
@@ -1576,6 +3021,12 @@ RecordingService::StartResult RecordingService::startStreamRecording(
 
     if (forceHls) {
         args << QStringLiteral("-f") << QStringLiteral("hls");
+    }
+    if (!userAgent.isEmpty()) {
+        args << QStringLiteral("-user_agent") << userAgent;
+    }
+    if (!referer.isEmpty()) {
+        args << QStringLiteral("-referer") << referer;
     }
     args << QStringLiteral("-i") << effectiveInput
          << QStringLiteral("-c") << QStringLiteral("copy")
@@ -2041,6 +3492,8 @@ void RecordingService::stopAllAndWait(int timeoutMs)
     abortPendingProbes();
     abortPendingDouyinResolves();
     abortPendingWechatChannelsResolves();
+    abortPendingKuaishouResolves();
+    abortPendingBilibiliResolves();
 
     const QList<qint64> ids = m_jobs.keys();
     for (qint64 id : ids) {
