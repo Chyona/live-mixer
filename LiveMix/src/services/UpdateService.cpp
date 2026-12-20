@@ -2,6 +2,7 @@
 
 #include "../core/AppConfig.h"
 #include "../core/Brand.h"
+#include "../core/ClientIdentity.h"
 #include "../core/ServiceEndpoints.h"
 #include "TelemetryService.h"
 
@@ -30,6 +31,7 @@
 #include <QSysInfo>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QUuid>
 #include <QVersionNumber>
 #include <QDebug>
@@ -312,8 +314,15 @@ void UpdateService::check(bool userInitiated, QWidget *parent)
     }
     m_checking = true;
 
-    const QUrl url = ServiceEndpoints::backendApiUrl(
+    QUrl url = ServiceEndpoints::backendApiUrl(
         QStringLiteral("/openapi/webui/v1/client-versions/latest"));
+    // 携带设备指纹，服务端据此匹配灰度版本；缺失时只能看到全量版本。
+    const QString fingerprint = ClientIdentity::fingerprint();
+    if (!fingerprint.isEmpty()) {
+        QUrlQuery query(url);
+        query.addQueryItem(QStringLiteral("fingerprint"), fingerprint);
+        url.setQuery(query);
+    }
     QPointer<QWidget> parentGuard(parent);
     QNetworkReply *reply = m_network->get(apiRequest(url));
     connect(reply, &QNetworkReply::finished, this,
