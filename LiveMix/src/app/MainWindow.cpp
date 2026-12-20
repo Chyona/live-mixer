@@ -1692,12 +1692,14 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
     linkLayout->setSpacing(16);
     auto *urlInput = new InputField(linkPane);
     urlInput->setPlaceholder(
-        QStringLiteral("粘贴 m3u8 / mp4 链接，或抖音 / 视频号直播间链接"));
+        QStringLiteral("粘贴 m3u8 / mp4 链接，或抖音 / 视频号 / 快手 / B站直播间链接"));
     auto *urlField = new FormField(
         QStringLiteral("视频地址"), urlInput,
         QStringLiteral("mp4 直链直接下载原文件；m3u8 / 直播流会录制为本地 HLS；"
                        "抖音直播间支持 https://live.douyin.com/<房间号> 或直接输入房间号；"
-                       "视频号支持 channels.weixin.qq.com 的直播分享链接。"),
+                       "视频号支持 channels.weixin.qq.com 的直播分享链接；"
+                       "快手直播间支持 https://live.kuaishou.com/u/<账号> 或 v.kuaishou.com 分享链接；"
+                       "B站直播间支持 https://live.bilibili.com/<房间号> 或 b23.tv 分享短链。"),
         true, linkPane);
     linkLayout->addWidget(urlField);
     auto *nameInput = new InputField(linkPane);
@@ -1760,7 +1762,7 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
                     if (!normalizeStreamUrl(input, &url)) {
                         showToast(QStringLiteral(
                             "仅支持 http / https / rtmp / rtsp 视频地址，"
-                            "或抖音 / 视频号直播间链接"));
+                            "或抖音 / 视频号 / 快手 / B站直播间链接"));
                         return;
                     }
                     if (startOnlineRecording(url, nameInput->text().trimmed())) {

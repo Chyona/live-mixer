@@ -13,8 +13,8 @@ class QNetworkReply;
 
 // Owns online sources: progressive mp4 links are downloaded over HTTP as the
 // original file, while live/HLS/unknown links are recorded with ffmpeg.
-// Douyin and WeChat Channels live room pages are resolved to their signed
-// stream URL first.
+// Douyin, WeChat Channels, Kuaishou and Bilibili live room pages are resolved
+// to their signed stream URL first.
 // Configuration is read from ConfigStore at job start.
 class RecordingService : public QObject
 {
@@ -62,6 +62,8 @@ private:
     struct Probe;
     struct DouyinResolve;
     struct WechatChannelsResolve;
+    struct KuaishouResolve;
+    struct BilibiliResolve;
 
     Job *findJob(qint64 sourceId) const;
 
@@ -92,14 +94,42 @@ private:
                                    const QString &message);
     void abortPendingWechatChannelsResolves();
 
+    // 快手直播间：页面内嵌的 __INITIAL_STATE__ 带有签名流地址且会过期，
+    // 因此每次录制都重新打开直播间页面解析 FLV / HLS 地址，
+    // 并先确认流可播放再开始录制。
+    void beginKuaishouResolve(const QString &pageUri, const QString &title,
+                              qint64 pendingId);
+    void beginKuaishouPageRequest(KuaishouResolve *resolve);
+    void finishKuaishouPage(KuaishouResolve *resolve, bool timedOut);
+    void beginKuaishouStreamProbe(KuaishouResolve *resolve);
+    void finishKuaishouStreamProbe(KuaishouResolve *resolve, bool timedOut);
+    void failKuaishouResolve(KuaishouResolve *resolve, const QString &message);
+    void abortPendingKuaishouResolves();
+
+    // B站直播间：先调用房间信息接口确认开播状态与标题，再调用播放地址接口
+    // 解析带签名的 FLV / HLS 地址，并先确认流可播放再开始录制。
+    void beginBilibiliResolve(const QString &pageUri, const QString &title,
+                              qint64 pendingId);
+    void beginBilibiliInfoRequest(BilibiliResolve *resolve);
+    void finishBilibiliInfo(BilibiliResolve *resolve, bool timedOut);
+    void beginBilibiliPlayInfoRequest(BilibiliResolve *resolve);
+    void finishBilibiliPlayInfo(BilibiliResolve *resolve, bool timedOut);
+    void beginBilibiliStreamProbe(BilibiliResolve *resolve);
+    void finishBilibiliStreamProbe(BilibiliResolve *resolve, bool timedOut);
+    void failBilibiliResolve(BilibiliResolve *resolve, const QString &message);
+    void abortPendingBilibiliResolves();
+
     // forceHls：探测已确认内容是 HLS 播放列表时显式指定 demuxer，
     // 避免无扩展名 / 非标准 MIME 的链接被 ffmpeg 拒绝。
-    // inputUri：实际交给 ffmpeg 的流地址（抖音解析结果）；为空时使用 sourceUri。
+    // inputUri：实际交给 ffmpeg 的流地址（抖音/快手/B站等解析结果）；为空时使用 sourceUri。
     // pendingId：异步开始流程的占位任务 ID；同步调用时为 -1。
+    // userAgent / referer：平台 CDN 校验请求头时传给 ffmpeg 的 HTTP 头；为空时不添加。
     StartResult startStreamRecording(const QString &sourceUri, const QString &title,
                                      bool forceHls = false,
                                      const QString &inputUri = QString(),
-                                     qint64 pendingId = -1);
+                                     qint64 pendingId = -1,
+                                     const QString &userAgent = QString(),
+                                     const QString &referer = QString());
     void startDownloadJob(const QString &sourceUri, const QString &title,
                           qint64 pendingId = -1);
     void handleDownloadReadyRead(Job *job);
@@ -119,10 +149,15 @@ private:
     ConfigStore *m_configStore = nullptr;
     MediaRepository *m_repository = nullptr;
     QNetworkAccessManager *m_network = nullptr;
+    // 流探测/重试使用的直连网络管理器：ffmpeg 录制默认不走系统代理，
+    // 代理探测失败（例如代理出口导致平台下发不可达的边缘节点）时改直连重试。
+    QNetworkAccessManager *m_directNetwork = nullptr;
     QHash<qint64, Job *> m_jobs;
     // 异步开始流程的占位任务自增 ID（不会为 -1）。
     qint64 m_nextPendingId = 1;
     QSet<Probe *> m_probes;
     QSet<DouyinResolve *> m_douyinResolves;
     QSet<WechatChannelsResolve *> m_wechatChannelsResolves;
+    QSet<KuaishouResolve *> m_kuaishouResolves;
+    QSet<BilibiliResolve *> m_bilibiliResolves;
 };
