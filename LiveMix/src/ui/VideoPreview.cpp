@@ -535,14 +535,22 @@ VideoPreviewCard::~VideoPreviewCard()
     }
     ++m_handoffGeneration;
     m_handoffActive = false;
-    if (m_preloadPlayer) {
-        m_preloadPlayer->stop();
-        m_preloadPlayer->setSource(QUrl());
-    }
-    if (m_player) {
-        m_player->stop();
-        m_player->setSource(QUrl());
-    }
+    m_headPreviewActive = false;
+    // stop()/setSource() 会同步派发 mediaStatusChanged 等信号。析构期间必须先
+    // 断开播放器到本对象的连接，避免回调重入交接逻辑并改写播放器指针
+    // （关闭预览时曾在 m_preloadPlayer 被置空后继续调用它导致崩溃）。
+    const auto shutdownPlayer = [this](QMediaPlayer *&player) {
+        if (!player) {
+            return;
+        }
+        QMediaPlayer *target = player;
+        player = nullptr;
+        target->disconnect(this);
+        target->stop();
+        target->setSource(QUrl());
+    };
+    shutdownPlayer(m_preloadPlayer);
+    shutdownPlayer(m_player);
 }
 
 void VideoPreviewCard::startPlayback(const QString &filePath)
@@ -884,10 +892,22 @@ void VideoPreviewCard::beginFullPreviewHandoff()
     m_handoffTargetMs = m_seekTargetMs >= 0
         ? m_seekTargetMs
         : qMax(m_player->position(), m_lastKnownPositionMs);
-    m_preloadPlayer->setPosition(m_handoffTargetMs);
-    m_preloadPlayer->setPlaybackRate(2.0);
-    m_preloadPlayer->play();
+    QMediaPlayer *preload = m_preloadPlayer;
+    // setPosition()/play() 可能同步发出状态或错误信号；先标记交接中避免重入，
+    // 每次调用后确认预加载播放器未被错误清理逻辑置空。
     m_handoffActive = true;
+    preload->setPosition(m_handoffTargetMs);
+    if (!m_handoffActive || m_preloadPlayer != preload) {
+        return;
+    }
+    preload->setPlaybackRate(2.0);
+    if (!m_handoffActive || m_preloadPlayer != preload) {
+        return;
+    }
+    preload->play();
+    if (!m_handoffActive || m_preloadPlayer != preload) {
+        return;
+    }
     // 首次轮询稍晚一些，等后端完成定位并上报真实播放位置（seek 会落到关键帧）。
     scheduleHandoffPoll(++m_handoffGeneration);
 }
@@ -932,7 +952,7 @@ void VideoPreviewCard::handoffToFullPreview(bool resume)
     if (!m_preloadPlayer || !m_preloadReady) {
         return;
     }
-    m_handoffActive = false;
+    m_handoffActive = true;
     ++m_handoffGeneration;
 
     QMediaPlayer *full = m_preloadPlayer;
@@ -941,13 +961,30 @@ void VideoPreviewCard::handoffToFullPreview(bool resume)
         ? m_seekTargetMs
         : qMax(old->position(), m_lastKnownPositionMs);
 
+    // 交换期间保持 m_handoffActive=true，阻止 pause()/setPosition() 的同步
+    // 信号重入 beginFullPreviewHandoff；若播放器被错误处理清理则中止交接。
     full->setPlaybackRate(1.0);
+    if (m_preloadPlayer != full) {
+        return;
+    }
     if (!resume) {
         full->pause();
+        if (m_preloadPlayer != full) {
+            return;
+        }
         full->setPosition(target);
+        if (m_preloadPlayer != full) {
+            return;
+        }
     } else if (full->playbackState() != QMediaPlayer::PlayingState) {
         full->setPosition(target);
+        if (m_preloadPlayer != full) {
+            return;
+        }
         full->play();
+        if (m_preloadPlayer != full) {
+            return;
+        }
     }
 
     m_switchPositionMs =
@@ -1044,11 +1081,15 @@ void VideoPreviewCard::discardPreloadPlayer()
     ++m_handoffGeneration;
     m_preloadReady = false;
     if (m_preloadPlayer) {
-        m_preloadPlayer->stop();
-        m_preloadPlayer->setVideoOutput(nullptr);
-        m_preloadPlayer->setAudioOutput(nullptr);
-        m_preloadPlayer->deleteLater();
+        QMediaPlayer *player = m_preloadPlayer;
         m_preloadPlayer = nullptr;
+        // stop() 会同步发出 mediaStatusChanged(LoadedMedia)；先断开本对象的
+        // 信号连接，避免重入交接逻辑继续使用正在丢弃的播放器。
+        player->disconnect(this);
+        player->stop();
+        player->setVideoOutput(nullptr);
+        player->setAudioOutput(nullptr);
+        player->deleteLater();
     }
     if (m_preloadAudio) {
         m_preloadAudio->deleteLater();
