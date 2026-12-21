@@ -6,7 +6,8 @@
 // 按每条最多 30 分钟素材取最少条数。切点尽量落在句号上。
 // ASR 分片 2 小时、最多 5 段并发提交；LLM 选片与草稿创建各最多 3 路并发；
 // 遇到服务端限流（429 / 限流文案）时按指数退避 + 抖动重试。
-// 模型返回句段索引与标题/描述/话题，再把选中句段合并、裁剪并拼成一条草稿。
+// 模型返回句段索引与标题/描述/话题，再把每个选中句段独立裁剪（按前后句缓冲，
+// 不合并相邻片段）并拼成一条草稿；字幕按所属片段起点与倍速对齐时间轴。
 // 平台去重开启时，主轨每段随机放大，并在主视频与字幕之间叠低透明度随机图片。
 #include "LiveClipService.h"
 
@@ -50,8 +51,10 @@ namespace {
 // 在每段目标切点前后各 5 分钟内寻找句号。
 constexpr qint64 kChunkSplitSearchMs = 5LL * 60 * 1000;
 
-// 相邻选中句段间隔 ≤ 500ms 时合并为同一段视频（与后端 ClipMergeGapMS 一致）。
-constexpr qint64 kRangeMergeGapMs = 500;
+// AI 选片后的裁剪缓冲：开始向前推 200ms、结束向后推 400ms，避免把首尾的字
+// 吞掉一半；若缓冲会切进前一句/后一句，则改取两句之间的中点。
+constexpr qint64 kClipLeadInMs = 200;
+constexpr qint64 kClipTailOutMs = 400;
 
 // 整片识别返回后，至少让“解析结果”阶段可见约 900ms，
 // 与过程页的解析动画保持一致；期间完成 SQLite 缓存写入。
@@ -1464,6 +1467,52 @@ bool endsWithSentenceEnd(const QString &text)
         || last == QLatin1Char('?');
 }
 
+// 按裁剪规则扩展选中片段 [start, end]：
+// 1. 开始向前推 200ms，结束向后推 400ms；
+// 2. 开始时间本来为 0 时保持 0，避免出现负值；
+// 3. 若 start - 200ms < 前一句结束时间 b1，则开始时间取 (b1 + start) / 2；
+// 4. 若 end + 400ms > 后一句开始时间 a2，则结束时间取 (end + a2) / 2。
+ClipRange padSelectedRange(const ClipRange &range,
+                           const QVector<AsrUtterance> &utterances)
+{
+    ClipRange padded = range;
+
+    if (range.startMs <= 0) {
+        padded.startMs = 0;
+    } else {
+        const qint64 candidateStartMs = range.startMs - kClipLeadInMs;
+        const AsrUtterance *previous = nullptr;
+        for (const AsrUtterance &utterance : utterances) {
+            if (utterance.startMs >= range.startMs) {
+                break;
+            }
+            if (utterance.endMs <= range.startMs) {
+                previous = &utterance;
+            }
+        }
+        if (previous && candidateStartMs < previous->endMs) {
+            padded.startMs = (previous->endMs + range.startMs) / 2;
+        } else {
+            padded.startMs = qMax<qint64>(0, candidateStartMs);
+        }
+    }
+
+    const qint64 candidateEndMs = range.endMs + kClipTailOutMs;
+    const AsrUtterance *next = nullptr;
+    for (const AsrUtterance &utterance : utterances) {
+        if (utterance.startMs >= range.endMs) {
+            next = &utterance;
+            break;
+        }
+    }
+    if (next && candidateEndMs > next->startMs) {
+        padded.endMs = (range.endMs + next->startMs) / 2;
+    } else {
+        padded.endMs = candidateEndMs;
+    }
+    return padded;
+}
+
 // 返回目标切点之后一段的起始句索引。优先在 searchRadiusMs 内找离目标最近的
 // 句号，找不到时退回离目标最近的句段边界；searchFrom 保证多段切分时索引持续
 // 前进，不会切出空段。searchRadiusMs 由单段窗口时长决定：窗口越小，允许的
@@ -1900,7 +1949,12 @@ void LiveClipService::run()
                 emit pipelineEvent(skipped);
                 continue;
             }
-            ranges = mergeRanges(ranges);
+            // 每个选中句段独立成一个裁剪片段，不做相邻片段合并；
+            // 再按相邻句边界扩展裁剪区间，避免切片把首尾的字吞掉一半。
+            // ranges 与 captions 保持一一对应，供后续逐片段对齐字幕。
+            for (ClipRange &range : ranges) {
+                range = padSelectedRange(range, transcript.utterances);
+            }
 
             SelectedProject project;
             project.ranges = ranges;
@@ -2966,31 +3020,6 @@ LiveClipService::buildChunks(const AsrTranscript &transcript, int chunkCount) co
     return chunks;
 }
 
-QVector<ClipRange>
-LiveClipService::mergeRanges(const QVector<ClipRange> &ranges) const
-{
-    QVector<ClipRange> merged;
-    if (ranges.isEmpty()) {
-        return merged;
-    }
-
-    // 与后端 MergeAdjacentClipRanges 一致：保留模型返回顺序，
-    // 相邻区间间隔 ≤ 500ms（含向前重叠）时取并集。
-    ClipRange current = ranges.first();
-    for (int i = 1; i < ranges.size(); ++i) {
-        const ClipRange &next = ranges.at(i);
-        const qint64 gap = next.startMs - current.endMs;
-        if (next.startMs >= current.startMs && gap <= kRangeMergeGapMs) {
-            current.endMs = qMax(current.endMs, next.endMs);
-            continue;
-        }
-        merged.append(current);
-        current = next;
-    }
-    merged.append(current);
-    return merged;
-}
-
 QString LiveClipService::sanitizeTitle(const QString &raw) const
 {
     QString title = raw.trimmed();
@@ -3178,16 +3207,22 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     int canvasHeight = kLandscapeCanvasHeight;
     bool hasCanvasSize = false;
 
-    // 字幕先按标点断句，并优先用 ASR 词级时间线得到每条字幕的绝对时间。
-    QVector<TimedCaption> timedCaptions;
-    for (const AsrUtterance &utterance : project.captions) {
-        timedCaptions +=
-            CaptionTiming::splitUtterance(utterance, kCaptionMaxChars);
+    const int rangeCount = project.ranges.size();
+    // 每个裁剪片段与一个选中句段一一对应：按所属句段断句并取词级时间，
+    // 后续只在该片段内换算时间轴，避免跨片段串字幕或时间线错位。
+    QVector<QVector<TimedCaption>> rangeTimedCaptions;
+    rangeTimedCaptions.reserve(rangeCount);
+    for (int i = 0; i < rangeCount; ++i) {
+        if (i < project.captions.size()) {
+            rangeTimedCaptions.append(CaptionTiming::splitUtterance(
+                project.captions.at(i), kCaptionMaxChars));
+        } else {
+            rangeTimedCaptions.append(QVector<TimedCaption>());
+        }
     }
 
     // 1. 按时间范围裁剪并重新编码为剪映兼容的 H.264/AAC MP4。
     stepClock.start();
-    const int rangeCount = project.ranges.size();
     emitStep(0, PipelineUi::StepStatus::Running, 0,
              QStringLiteral("准备裁入 %1 段视频").arg(rangeCount));
     for (int i = 0; i < rangeCount; ++i) {
@@ -3290,8 +3325,8 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     emitStep(1, PipelineUi::StepStatus::Done, 100,
              QStringLiteral("%1 个切片已上传").arg(clipPaths.size()));
 
-    // 3. 只把被 LLM 选中句段拆分出的字幕按累计时间偏移写入；
-    //    合并区间内的未选中内容不会产生字幕。
+    // 3. 每个选中句段只写入自己的裁剪片段；字幕按该片段的裁剪起点、播放轴
+    //    累计偏移与倍速换算，保证与裁剪后的视频/音频时间线完全对齐。
     qint64 captionOffsetMs = 0;
     // 剪映小助手把字幕写进同一条轨道，时间一旦重叠会整批失败（2019）。
     // 切片播放时长可能短于 ASR 区间（尤其是 HLS 分片 seek），上一段末尾字幕
@@ -3299,23 +3334,23 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     qint64 previousCaptionEndUs = -1;
     for (int i = 0; i < rangeCount; ++i) {
         const ClipRange &range = project.ranges.at(i);
+        const qint64 clipOffsetUs = captionOffsetMs * 1000;
         const qint64 rangeEndUs =
             (captionOffsetMs + playbackDurations.at(i)) * 1000;
-        for (const TimedCaption &timed : timedCaptions) {
+        for (const TimedCaption &timed : rangeTimedCaptions.at(i)) {
             const qint64 captionStart = qMax(timed.startMs, range.startMs);
             const qint64 captionEnd = qMin(timed.endMs, range.endMs);
             // 词级时间线下单个字可能只有几十毫秒，只丢弃真正退化的超短片段。
             if (captionEnd - captionStart < 50) {
                 continue;
             }
-            // 字幕随视频同步变速：原区间内的相对时间除以倍速。
-            qint64 startUs = (captionOffsetMs
-                              + qRound64((captionStart - range.startMs) / boundedSpeed))
-                * 1000;
+            // 字幕随视频同步变速：相对裁剪起点的原速时间除以倍速。
+            qint64 startUs =
+                clipOffsetUs
+                + qRound64((captionStart - range.startMs) / boundedSpeed) * 1000;
             qint64 endUs = qMin(
-                (captionOffsetMs
-                 + qRound64((captionEnd - range.startMs) / boundedSpeed))
-                    * 1000,
+                clipOffsetUs
+                    + qRound64((captionEnd - range.startMs) / boundedSpeed) * 1000,
                 rangeEndUs);
             if (previousCaptionEndUs >= 0 && startUs < previousCaptionEndUs) {
                 startUs = previousCaptionEndUs;
