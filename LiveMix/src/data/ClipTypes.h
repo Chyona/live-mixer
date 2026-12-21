@@ -79,11 +79,11 @@ struct LlmSelectionResult
     int totalTokens = 0;
 };
 
-// 一段转写经 LLM 选片、合并后的成片方案。
+// 一段转写经 LLM 选片后的成片方案；ranges 与 captions 一一对应。
 struct SelectedProject
 {
-    QVector<ClipRange> ranges;          // 合并相邻句段后的裁剪区间
-    QVector<AsrUtterance> captions;     // 被选中的 ASR 句段，用于生成字幕
+    QVector<ClipRange> ranges;          // 每个选中句段独立裁剪并缓冲后的区间
+    QVector<AsrUtterance> captions;     // 被选中的 ASR 句段，用于生成对应片段的字幕
     QString title;
     QString description;
     QStringList topics;

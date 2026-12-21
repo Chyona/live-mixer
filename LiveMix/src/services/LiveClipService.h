@@ -5,8 +5,9 @@
 // 分片（每片 2 小时、两侧上下文重叠、静音优先切点）→ 最多 5 段并发提交 ASR
 // （分片级缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间
 // 合并为全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
-// 30 分钟的若干段，最多 3 段并发调用 LLM 选片（返回句段索引）→ 合并相邻句段 →
-// ffmpeg 裁剪 → 最多 3 条并发上传并生成剪映草稿，落库统一在服务线程完成。
+// 30 分钟的若干段，最多 3 段并发调用 LLM 选片（返回句段索引）→ 每个选中句段
+// 独立裁剪（按前后句缓冲，不合并相邻片段）→ 最多 3 条并发上传并生成剪映草稿，
+// 落库统一在服务线程完成。
 // 该对象会被移动到独立 QThread 中执行，通过信号把进度传回界面线程。
 
 #include "../api/CapCutMateClient.h"
@@ -109,9 +110,6 @@ private:
     // 条数范围由 5–30 分钟/条的素材预算保证，因此窗口时长不超过 LLM 单次上限。
     QVector<TranscriptChunk> buildChunks(const AsrTranscript &transcript,
                                          int chunkCount) const;
-
-    // 把 LLM 返回的句段索引转换为裁剪区间；相邻区间间隔 ≤ 500ms 时合并。
-    QVector<ClipRange> mergeRanges(const QVector<ClipRange> &ranges) const;
 
     // 按后端规则整理 LLM 生成的短视频元数据。
     QString sanitizeTitle(const QString &raw) const;
