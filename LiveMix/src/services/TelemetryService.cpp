@@ -13,6 +13,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHostAddress>
+#include <QHostInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -23,6 +25,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QUdpSocket>
 #include <QUuid>
 #include <QUrl>
 #include <QDebug>
@@ -148,6 +151,47 @@ QNetworkRequest jsonRequest(const QUrl &url)
                          QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setTransferTimeout(kReportTimeoutMs);
     return request;
+}
+
+// 返回本机与服务器通信时使用的本地 IP：UDP connectToHost 不会发送数据包，
+// 只让操作系统按路由表选出访问该服务器地址时使用的源地址。
+QString localAddressForPeer(const QHostAddress &peer, quint16 port)
+{
+    if (peer.isNull()) {
+        return QString();
+    }
+    const bool ipv4Peer = peer.protocol() == QAbstractSocket::IPv4Protocol;
+    QUdpSocket socket;
+    if (!socket.bind(ipv4Peer ? QHostAddress::AnyIPv4 : QHostAddress::AnyIPv6, 0)) {
+        return QString();
+    }
+    socket.connectToHost(peer, port);
+    if (socket.state() != QAbstractSocket::ConnectedState && !socket.waitForConnected(1000)) {
+        return QString();
+    }
+    const QHostAddress local = socket.localAddress();
+    if (local.isNull()) {
+        return QString();
+    }
+    bool isIpv4 = false;
+    const quint32 ipv4 = local.toIPv4Address(&isIpv4);
+    if (isIpv4) {
+        const QHostAddress address(ipv4);
+        if (address == QHostAddress::AnyIPv4) {
+            return QString();
+        }
+        return address.toString();
+    }
+    if (local == QHostAddress::AnyIPv6) {
+        return QString();
+    }
+    QString text = local.toString();
+    // 去掉链路本地 IPv6 的接口 scope（如 %en0），保证服务端可解析。
+    const qsizetype scopeIndex = text.indexOf(QLatin1Char('%'));
+    if (scopeIndex >= 0) {
+        text.truncate(scopeIndex);
+    }
+    return text;
 }
 
 class TelemetryService : public QObject
@@ -323,6 +367,45 @@ private:
             // 断网或服务端不可用时不发送心跳，等待网络恢复后由 wentOnline 触发。
             return;
         }
+        const QUrl url = ServiceEndpoints::backendApiUrl(
+            QStringLiteral("/openapi/webui/v1/clients/heartbeat"));
+        const QString host = url.host();
+        if (host.isEmpty()) {
+            postHeartbeat(url, QString());
+            return;
+        }
+        // 先解析服务器地址，再按路由选出本机与服务器通信使用的 IP。
+        QHostInfo::lookupHost(host, this, [this, url](const QHostInfo &info) {
+            if (!m_network || !m_config || !BackendConnectivity::instance().isOnline()) {
+                return;
+            }
+            QString reportedIp;
+            const QList<QHostAddress> addresses = info.addresses();
+            const quint16 port =
+                static_cast<quint16>(url.port(url.scheme() == QLatin1String("http") ? 80 : 443));
+            // 按系统解析顺序尝试服务器地址，取第一条走得通的路由对应的本地地址。
+            for (const QHostAddress &address : addresses) {
+                if (address.protocol() != QAbstractSocket::IPv4Protocol
+                    && address.protocol() != QAbstractSocket::IPv6Protocol) {
+                    continue;
+                }
+                reportedIp = localAddressForPeer(address, port);
+                if (!reportedIp.isEmpty()) {
+                    break;
+                }
+            }
+            postHeartbeat(url, reportedIp);
+        });
+    }
+
+    void postHeartbeat(const QUrl &url, const QString &reportedIp)
+    {
+        if (!m_network || !m_config) {
+            return;
+        }
+        if (!BackendConnectivity::instance().isOnline()) {
+            return;
+        }
         const ClientInfo::OsInfo os = ClientInfo::collect();
         QJsonObject payload;
         payload.insert(QStringLiteral("fingerprint"), ClientIdentity::fingerprint());
@@ -331,12 +414,12 @@ private:
         payload.insert(QStringLiteral("osName"), os.osName);
         payload.insert(QStringLiteral("osVersion"), os.osVersion);
         payload.insert(QStringLiteral("osArch"), os.osArch);
+        // 本机与服务器通信使用的 IP；无法确定时显式上报空字符串。
+        payload.insert(QStringLiteral("clientReportedIp"), reportedIp);
         // 每次心跳携带当前配置的 API Key；未配置时显式上报空字符串。
         payload.insert(QStringLiteral("apiKey"),
                        m_config ? m_config->config().service.apiKey.trimmed() : QString());
 
-        const QUrl url = ServiceEndpoints::backendApiUrl(
-            QStringLiteral("/openapi/webui/v1/clients/heartbeat"));
         QNetworkReply *reply = m_network->post(
             jsonRequest(url), QJsonDocument(payload).toJson(QJsonDocument::Compact));
         connect(reply, &QNetworkReply::finished, this, [this, reply] {
