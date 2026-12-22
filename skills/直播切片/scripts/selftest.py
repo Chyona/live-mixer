@@ -216,6 +216,28 @@ def _test_utf16() -> str:
     return "UTF-16 长度语义（emoji 计 2）"
 
 
+def _test_loudnorm() -> str:
+    import skills.直播切片.scripts.ffmpeg as ffmpeg
+    assert ffmpeg.ENABLE_LIVE_AUDIO_LOUDNORM is True
+    assert (
+        ffmpeg.LIVE_AUDIO_LOUDNORM_I,
+        ffmpeg.LIVE_AUDIO_LOUDNORM_LRA,
+        ffmpeg.LIVE_AUDIO_LOUDNORM_TP,
+    ) == (-23, 7, -2)
+    assert ffmpeg.build_loudnorm_audio_filter(-23, 7, -2) == (
+        "loudnorm=I=-23:LRA=7:TP=-2"
+    )
+    args = ffmpeg.build_normalize_audio_loudness_args("in.mp4", "out.mp4")
+    assert args[args.index("-i") + 1] == "in.mp4", args
+    assert args[args.index("-af") + 1] == (
+        "loudnorm=I=-23.0:LRA=7.0:TP=-2.0"
+    ), args
+    assert args[args.index("-c:v") + 1] == "copy", args
+    assert args[args.index("-c:a") + 1] == "aac", args
+    assert args[-1] == "out.mp4", args
+    return "loudnorm 参数与命令构建与 clipflow-ai 一致"
+
+
 TESTS: List[Callable[[], str]] = [
     _test_caption_balanced_split,
     _test_caption_tokens,
@@ -235,6 +257,7 @@ TESTS: List[Callable[[], str]] = [
     _test_sanitize_path,
     _test_stream_url,
     _test_utf16,
+    _test_loudnorm,
 ]
 
 

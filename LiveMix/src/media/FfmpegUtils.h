@@ -3,7 +3,8 @@
 // 文件作用：ffmpeg 操作封装：
 // 1. 从视频/直播录像中提取标准 MP3 音频供 ASR 使用；
 // 2. 按 LLM 给出的时间范围裁剪出成片片段；
-// 3. 智能口播降噪：音轨解码为 f32le、处理后再与原视频封装。
+// 3. 智能口播降噪：音轨解码为 f32le、处理后再与原视频封装；
+// 4. 直播音频 loudnorm 响度归一化。
 
 #include <QPair>
 #include <QString>
@@ -20,6 +21,12 @@ bool extractMp3(const QString &inputPath, const QString &outputPath, QString *er
 // 变速不在这里烘焙：成片倍速由 add_videos 的 scene_timelines 写入草稿。
 bool cutClip(const QString &inputPath, qint64 startMs, qint64 endMs,
              const QString &outputPath, QString *error);
+
+// 对视频音频做 loudnorm 响度归一化（视频流直接复制，音轨重编码为 AAC 192k）。
+// 参数与 clipflow-ai 一致：loudnorm=I=-23:LRA=7:TP=-2，用于统一直播源音量，
+// 让 ASR 与后续裁剪共用同一份归一化后的 MP4。
+bool normalizeAudioLoudness(const QString &inputPath, const QString &outputPath,
+                            QString *error);
 
 // 按保留区间裁剪并拼接成一条连续 MP4（H.264/AAC）。
 // 与直播切片一致采用「先定保留区间、再裁剪拼接」的删除方式；这里用一次

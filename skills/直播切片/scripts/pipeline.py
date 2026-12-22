@@ -1,6 +1,7 @@
 """一键成片流水线与剪映草稿生成。
 
 逐参数移植 LiveMix/src/services/LiveClipService.cpp：
+- 源准备后先做 loudnorm 响度归一化，再供 ASR 与裁剪共用；
 - 成片数量规则：每条至少 5 分钟素材、最多 30 分钟素材；
 - 转写按目标条数均分为等长时间窗，切点优先落在句号上；
 - LLM 返回句段索引，相邻区间间隔 ≤500ms 合并；
@@ -618,6 +619,45 @@ def resolve_draft_input_path(source: Dict[str, Any], config: AppConfig,
 # ---------------------------------------------------------------------------
 # ASR（带缓存）
 # ---------------------------------------------------------------------------
+
+
+def normalize_source_audio(media_path: str, work_dir: str, config: AppConfig,
+                           progress: ProgressCallback = None) -> str:
+    """直播源在 ASR 与裁剪前做 loudnorm 响度归一化（视频流复制）。
+
+    参数与客户端 / clipflow-ai 一致（I=-23:LRA=7:TP=-2）。归一化结果写到
+    工作目录 source_loudnorm.mp4，后续音频提取与裁剪共用它，保证不同直播
+    段落/场次的人声音量统一。
+    """
+    if not ffmpeg.ENABLE_LIVE_AUDIO_LOUDNORM:
+        return media_path
+    output_path = os.path.join(work_dir, "source_loudnorm.mp4")
+    try:
+        if os.path.exists(output_path):
+            os.unlink(output_path)
+    except OSError:
+        pass
+    if progress:
+        progress("正在归一化音频响度…")
+    try:
+        ffmpeg.normalize_audio_loudness(
+            media_path,
+            output_path,
+            integrated_loudness=ffmpeg.LIVE_AUDIO_LOUDNORM_I,
+            loudness_range=ffmpeg.LIVE_AUDIO_LOUDNORM_LRA,
+            true_peak=ffmpeg.LIVE_AUDIO_LOUDNORM_TP,
+            ffmpeg_configured=config.recording.ffmpeg_path,
+        )
+    except ffmpeg.FfmpegError as error:
+        try:
+            if os.path.exists(output_path):
+                os.unlink(output_path)
+        except OSError:
+            pass
+        raise PipelineError(f"音频响度归一化失败：{error}") from error
+    if progress:
+        progress("音频响度归一化完成")
+    return output_path
 
 
 def ensure_transcript(
@@ -1315,6 +1355,9 @@ def run_pipeline(store: Store, config: AppConfig, request: LiveClipRequest,
             draft_input_path = resolve_draft_input_path(source, config, notify)
         except ffmpeg.FfmpegError as error:
             raise PipelineError(f"准备完整 MP4 失败：{error}")
+        draft_input_path = normalize_source_audio(
+            draft_input_path, work_dir, config, notify
+        )
 
         transcript = ensure_transcript(
             store, config, request, source, draft_input_path, work_dir, notify

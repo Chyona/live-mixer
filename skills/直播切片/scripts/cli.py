@@ -346,6 +346,9 @@ def command_transcribe(args: argparse.Namespace) -> int:
                 f"source_{source['id']}_{current_ms()}",
             )
             os.makedirs(work_dir, exist_ok=True)
+            media_path = pipeline.normalize_source_audio(
+                media_path, work_dir, cfg, progress
+            )
             audio_path = os.path.join(work_dir, "audio.mp3")
             progress("正在提取 MP3 音频…")
             import skills.直播切片.scripts.ffmpeg as ffmpeg_module
