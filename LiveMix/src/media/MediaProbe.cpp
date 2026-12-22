@@ -31,6 +31,24 @@ QString trimmedError(const QString &text)
     return trimmed.size() > 600 ? trimmed.left(600) + QStringLiteral("…") : trimmed;
 }
 
+qint64 packetCountValue(const QJsonObject &stream, bool *ok)
+{
+    const QJsonValue value = stream.value(QStringLiteral("nb_read_packets"));
+    if (value.isString()) {
+        return value.toString().toLongLong(ok);
+    }
+    if (value.isDouble()) {
+        if (ok) {
+            *ok = true;
+        }
+        return static_cast<qint64>(value.toDouble());
+    }
+    if (ok) {
+        *ok = false;
+    }
+    return 0;
+}
+
 } // namespace
 
 ProbeInfo MediaProbe::probe(const QString &filePath, int timeoutMs)
@@ -131,6 +149,90 @@ ProbeInfo MediaProbe::probe(const QString &filePath, int timeoutMs)
     }
     result.sizeBytes = fileInfo.size();
     result.json = QString::fromUtf8(payload);
+    result.ok = true;
+    return result;
+}
+
+MediaProbe::PacketCounts MediaProbe::packetCounts(const QString &filePath, int timeoutMs)
+{
+    PacketCounts result;
+
+    const QFileInfo fileInfo(filePath);
+    if (!fileInfo.exists() || !fileInfo.isFile()) {
+        return result;
+    }
+
+    const QString ffprobe = FfmpegLocator::ffprobePath();
+    if (ffprobe.isEmpty()) {
+        return result;
+    }
+
+    QProcess process;
+    process.setProgram(ffprobe);
+    process.setArguments({QStringLiteral("-v"), QStringLiteral("error"),
+                          QStringLiteral("-count_packets"),
+                          QStringLiteral("-show_entries"),
+                          QStringLiteral("stream=codec_type,nb_read_packets"),
+                          QStringLiteral("-of"), QStringLiteral("json"),
+                          filePath});
+#ifdef Q_OS_WIN
+    process.setCreateProcessArgumentsModifier(
+        [](QProcess::CreateProcessArguments *arguments) {
+            arguments->flags |= CREATE_NO_WINDOW;
+        });
+#endif
+    process.start();
+    if (!process.waitForStarted(5000)) {
+        return result;
+    }
+    if (!process.waitForFinished(timeoutMs)) {
+        process.kill();
+        process.waitForFinished(1000);
+        return result;
+    }
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        return result;
+    }
+
+    const QByteArray payload = process.readAllStandardOutput();
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(payload, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        return result;
+    }
+
+    const QJsonArray streams = document.object().value(QStringLiteral("streams")).toArray();
+    bool foundVideo = false;
+    bool foundAudio = false;
+    for (const QJsonValue &value : streams) {
+        const QJsonObject stream = value.toObject();
+        const QString codecType = stream.value(QStringLiteral("codec_type")).toString();
+        if (codecType == QLatin1String("video") && !foundVideo) {
+            const QJsonObject disposition =
+                stream.value(QStringLiteral("disposition")).toObject();
+            if (disposition.value(QStringLiteral("attached_pic")).toInt() == 1) {
+                continue;
+            }
+            bool ok = false;
+            const qint64 count = packetCountValue(stream, &ok);
+            if (!ok || count <= 0) {
+                return result;
+            }
+            result.video = count;
+            foundVideo = true;
+        } else if (codecType == QLatin1String("audio") && !foundAudio) {
+            bool ok = false;
+            const qint64 count = packetCountValue(stream, &ok);
+            if (!ok || count < 0) {
+                return result;
+            }
+            result.audio = count;
+            foundAudio = true;
+        }
+    }
+    if (!foundVideo) {
+        return result;
+    }
     result.ok = true;
     return result;
 }

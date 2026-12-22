@@ -93,6 +93,12 @@ public:
                          const QString &errorMessage, qint64 finishedAtMs,
                          QString *error = nullptr);
 
+    // 修正素材时长：HLS 录像的时长最初按播放列表 EXTINF 累加，若录制期间发生
+    // 时间戳跳变，合成后的完整 MP4 时间轴会更短；成片流程以实际 MP4 时长为准
+    // 并回写，避免列表显示、数量上限与裁剪时间轴不一致。
+    bool updateSourceDuration(qint64 sourceId, qint64 durationMs,
+                              QString *error = nullptr);
+
     bool removeSource(qint64 sourceId, QString *error = nullptr);
 
     // Marks sessions left in the "recording" state by a previous process as

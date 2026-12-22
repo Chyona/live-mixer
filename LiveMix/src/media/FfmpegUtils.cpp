@@ -311,6 +311,82 @@ bool promoteFile(const QString &sourcePath, const QString &targetPath, QString *
     return false;
 }
 
+// 同一次 ensureRecordingMp4 调用内缓存输入播放列表的包数，避免对多个候选
+// MP4 重复统计整段 HLS 输入。
+struct PlaylistPacketCountsCache
+{
+    bool loaded = false;
+    MediaProbe::PacketCounts counts;
+};
+
+MediaProbe::PacketCounts playlistPacketCounts(const QString &playlistPath,
+                                              PlaylistPacketCountsCache *cache)
+{
+    if (!cache->loaded) {
+        cache->counts = MediaProbe::packetCounts(playlistPath);
+        cache->loaded = true;
+    }
+    return cache->counts;
+}
+
+bool packetCountsMatchPlaylist(const QString &mp4Path, const QString &playlistPath,
+                               PlaylistPacketCountsCache *cache,
+                               MediaProbe::PacketCounts *outputCounts)
+{
+    const MediaProbe::PacketCounts input = playlistPacketCounts(playlistPath, cache);
+    const MediaProbe::PacketCounts output = MediaProbe::packetCounts(mp4Path);
+    if (outputCounts) {
+        *outputCounts = output;
+    }
+    if (!input.ok || input.video <= 0 || !output.ok || output.video != input.video) {
+        return false;
+    }
+    // 与转封装映射一致（0:v:0 + 0:a:0?）：输入有音轨时输出音频包数必须一致，
+    // 输入没有音轨时不做约束。
+    if (input.audio > 0 && output.audio != input.audio) {
+        return false;
+    }
+    return true;
+}
+
+// 录制 MP4 完整性校验：正常路径只比较时长；时长明显偏短时再核对输入/输出
+// 包数。录制中网络断流重连会让源流时间戳向前跳变（EXTINF 累加的播放列表
+// 时长包含这段空洞），ffmpeg 转封装会把跳变修正为连续时间轴，输出时长因此
+// 比播放列表短，但帧并没有丢失——此时视频/音频包数完全一致，仍判为完整。
+// 真正丢失内容的截断文件包数会少于输入，继续判为不完整。
+bool recordingMp4Complete(const QString &mp4Path, const QString &playlistPath,
+                          qint64 toleranceMs, PlaylistPacketCountsCache *cache,
+                          MediaProbe::PacketCounts *outputCounts)
+{
+    const QFileInfo info(mp4Path);
+    if (!info.isFile() || info.size() <= 0) {
+        return false;
+    }
+    // MP4 必须晚于播放列表生成，避免复用录制追加前的旧文件。
+    if (info.lastModified() < QFileInfo(playlistPath).lastModified()) {
+        return false;
+    }
+    qint64 durationMs = 0;
+    if (!FfmpegUtils::mediaDurationMs(mp4Path, &durationMs) || durationMs <= 0) {
+        return false;
+    }
+    const qint64 playlistMs = MediaUtils::hlsPlaylistDurationMs(playlistPath);
+    if (playlistMs <= 0 || durationMs + toleranceMs >= playlistMs) {
+        return true;
+    }
+    MediaProbe::PacketCounts localOutputCounts;
+    MediaProbe::PacketCounts *counts = outputCounts ? outputCounts : &localOutputCounts;
+    if (!packetCountsMatchPlaylist(mp4Path, playlistPath, cache, counts)) {
+        return false;
+    }
+    qWarning() << "Recording MP4 shorter than playlist but packet counts match"
+                  " (timestamp discontinuity), accepting:"
+               << mp4Path << "durationMs" << durationMs << "playlistMs" << playlistMs
+               << "videoPackets" << counts->video
+               << "audioPackets" << counts->audio;
+    return true;
+}
+
 } // namespace
 
 bool FfmpegUtils::extractMp3(const QString &inputPath, const QString &outputPath,
@@ -961,20 +1037,10 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
     // 放宽到一个分片多一点，保证恢复出来的内容仍可成片。
     const qint64 toleranceMs = playlistComplete ? 2000 : 6000;
 
+    PlaylistPacketCountsCache packetCache;
     auto isUsableMp4 = [&](const QString &path) {
-        const QFileInfo info(path);
-        if (!info.isFile() || info.size() <= 0) {
-            return false;
-        }
-        // MP4 必须晚于播放列表生成，避免复用录制追加前的旧文件。
-        if (info.lastModified() < playlistInfo.lastModified()) {
-            return false;
-        }
-        qint64 durationMs = 0;
-        if (!mediaDurationMs(path, &durationMs) || durationMs <= 0) {
-            return false;
-        }
-        return playlistMs <= 0 || durationMs + toleranceMs >= playlistMs;
+        return recordingMp4Complete(path, playlistPath, toleranceMs, &packetCache,
+                                    nullptr);
     };
 
     if (isUsableMp4(outputPath)) {
@@ -1111,13 +1177,38 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
         return false;
     }
     if (playlistMs > 0 && outputMs + toleranceMs < playlistMs) {
-        QFile::remove(tempPath);
-        if (error) {
-            *error = QStringLiteral("MP4 合成不完整：输出 %1ms，播放列表 %2ms。")
-                         .arg(outputMs)
-                         .arg(playlistMs);
+        MediaProbe::PacketCounts outputCounts;
+        if (packetCountsMatchPlaylist(tempPath, playlistPath, &packetCache,
+                                      &outputCounts)) {
+            qWarning() << "Synthesized MP4 shorter than playlist but packet counts"
+                          " match (timestamp discontinuity), accepting:"
+                       << tempPath << "durationMs" << outputMs
+                       << "playlistMs" << playlistMs
+                       << "videoPackets" << outputCounts.video
+                       << "audioPackets" << outputCounts.audio;
+        } else {
+            const MediaProbe::PacketCounts inputCounts =
+                playlistPacketCounts(playlistPath, &packetCache);
+            QFile::remove(tempPath);
+            if (error) {
+                if (inputCounts.ok && outputCounts.ok) {
+                    *error = QStringLiteral(
+                                 "MP4 合成不完整：输出 %1ms（视频 %2 包，音频 %3 包），"
+                                 "播放列表 %4ms（视频 %5 包，音频 %6 包）。")
+                                 .arg(outputMs)
+                                 .arg(outputCounts.video)
+                                 .arg(outputCounts.audio)
+                                 .arg(playlistMs)
+                                 .arg(inputCounts.video)
+                                 .arg(inputCounts.audio);
+                } else {
+                    *error = QStringLiteral("MP4 合成不完整：输出 %1ms，播放列表 %2ms。")
+                                 .arg(outputMs)
+                                 .arg(playlistMs);
+                }
+            }
+            return false;
         }
-        return false;
     }
 
     // 校验通过：关闭 QTemporaryFile 的自动删除。改名只是转正，part 本身已是
@@ -1150,6 +1241,14 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
         *promoted = true;
     }
     return true;
+}
+
+bool FfmpegUtils::recordingMp4IsComplete(const QString &mp4Path,
+                                         const QString &playlistPath,
+                                         qint64 toleranceMs)
+{
+    PlaylistPacketCountsCache cache;
+    return recordingMp4Complete(mp4Path, playlistPath, toleranceMs, &cache, nullptr);
 }
 
 bool FfmpegUtils::videoSize(const QString &filePath, int *width, int *height)
