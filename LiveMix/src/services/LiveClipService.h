@@ -1,14 +1,13 @@
 #pragma once
 
 // 文件作用：直播切片流水线（工作线程任务）。
-// 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 音频 loudnorm 响度归一化
-// （视频流复制到任务工作目录）→ 流式抽取对齐 PCM 并按样本
-// 分片（每片 2 小时、两侧上下文重叠、静音优先切点）→ 最多 5 段并发提交 ASR
+// 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 流式抽取对齐 PCM 并按样本
+// 分片（每片 1 小时、两侧上下文重叠、静音优先切点）→ 最多 5 段并发提交 ASR
 // （分片级缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间
 // 合并为全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
 // 30 分钟的若干段，最多 3 段并发调用 LLM 选片（返回句段索引）→ 每个选中句段
-// 独立裁剪（按前后句缓冲，不合并相邻片段）→ 最多 3 条并发上传并生成剪映草稿，
-// 落库统一在服务线程完成。
+// 独立裁剪（按前后句缓冲，不合并相邻片段，裁剪时对音轨做 loudnorm 响度归一化）
+// → 最多 3 条并发上传并生成剪映草稿，落库统一在服务线程完成。
 // 该对象会被移动到独立 QThread 中执行，通过信号把进度传回界面线程。
 
 #include "../api/CapCutMateClient.h"
@@ -129,10 +128,6 @@ private:
 
     // 裁剪统一使用本地 MP4：HLS 录像优先复用已有 MP4，必要时无损转封装。
     QString resolveDraftInputPath(const MediaSource &source, QString *error);
-
-    // 直播源音频 loudnorm 响度归一化，输出 source_loudnorm.mp4 到任务工作目录；
-    // 视频流直接复制，ASR 与后续裁剪共用该文件。失败时返回空字符串。
-    QString normalizeSourceAudio(const QString &inputPath, QString *error);
 
     QString sourceFingerprint(const QString &inputPath) const;
 

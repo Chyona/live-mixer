@@ -21,8 +21,9 @@ constexpr int kAsrChunkChannels = 1;
 
 struct AsrAudioChunkOptions
 {
-    // 目标分片时长（默认 2 小时，远低于厂商单次 5 小时 / 512MB 上限）。
-    qint64 targetDurationMs = 2LL * 60 * 60 * 1000;
+    // 目标分片时长（默认 1 小时：分片更短可让上传与服务端识别并发执行，
+    // 同时仍远低于厂商单次 5 小时 / 512MB 上限）。
+    qint64 targetDurationMs = 1LL * 60 * 60 * 1000;
     // 在每个目标切点前后寻找静音的搜索半径。
     qint64 silenceSearchMs = 10LL * 1000;
     // 每个分片左右两侧额外携带的上下文时长，用于保证切点附近整句完整。

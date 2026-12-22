@@ -2,9 +2,9 @@
 
 // 文件作用：ffmpeg 操作封装：
 // 1. 从视频/直播录像中提取标准 MP3 音频供 ASR 使用；
-// 2. 按 LLM 给出的时间范围裁剪出成片片段；
+// 2. 按 LLM 给出的时间范围裁剪出成片片段（可按需做 loudnorm 响度归一化）；
 // 3. 智能口播降噪：音轨解码为 f32le、处理后再与原视频封装；
-// 4. 直播音频 loudnorm 响度归一化。
+// 4. 管理录制目录完整 MP4 的合成与复用。
 
 #include <QPair>
 #include <QString>
@@ -18,15 +18,13 @@ namespace FfmpegUtils {
 bool extractMp3(const QString &inputPath, const QString &outputPath, QString *error);
 
 // 按绝对时间裁剪并转封装为 H.264/AAC MP4，保证剪映兼容。
+// audioFilter 非空时作为输出音频滤镜应用到裁剪出的音轨（如直播切片传入
+// loudnorm=I=-23:LRA=7:TP=-2），把响度归一化下移到单条成片裁剪时完成，
+// 避免对整段长录像提前重编码；源文件没有音轨时滤镜会被 ffmpeg 忽略。
 // 变速不在这里烘焙：成片倍速由 add_videos 的 scene_timelines 写入草稿。
 bool cutClip(const QString &inputPath, qint64 startMs, qint64 endMs,
-             const QString &outputPath, QString *error);
-
-// 对视频音频做 loudnorm 响度归一化（视频流直接复制，音轨重编码为 AAC 192k）。
-// 参数与 clipflow-ai 一致：loudnorm=I=-23:LRA=7:TP=-2，用于统一直播源音量，
-// 让 ASR 与后续裁剪共用同一份归一化后的 MP4。
-bool normalizeAudioLoudness(const QString &inputPath, const QString &outputPath,
-                            QString *error);
+             const QString &outputPath, QString *error,
+             const QString &audioFilter = QString());
 
 // 按保留区间裁剪并拼接成一条连续 MP4（H.264/AAC）。
 // 与直播切片一致采用「先定保留区间、再裁剪拼接」的删除方式；这里用一次

@@ -1,14 +1,14 @@
 // 文件作用：直播切片流水线实现，串起 ASR、LLM、ffmpeg 与剪映小助手。
 // 录制源处理：HLS/TS 只用于录制恢复；成片前先无损合成完整 MP4（已存在时
-// 直接复用），再对源音频做 loudnorm 响度归一化（视频流复制），之后的音频提取、
-// ASR 与裁剪都按归一化后的本地 MP4 处理。
+// 直接复用），之后的音频提取、ASR 与裁剪都按本地 MP4 处理。
 // 选片策略：指定成片数量 N 时，把素材按 N 均分为等长时间窗，每个窗口生成
 // 一条成片（窗口时长 = 总时长 / N，条数范围保证其落在 5–30 分钟）；自动模式
 // 按每条最多 30 分钟素材取最少条数。切点尽量落在句号上。
-// ASR 分片 2 小时、最多 5 段并发提交；LLM 选片与草稿创建各最多 3 路并发；
+// ASR 分片 1 小时、最多 5 段并发提交；LLM 选片与草稿创建各最多 3 路并发；
 // 遇到服务端限流（429 / 限流文案）时按指数退避 + 抖动重试。
 // 模型返回句段索引与标题/描述/话题，再把每个选中句段独立裁剪（按前后句缓冲，
-// 不合并相邻片段）并拼成一条草稿；字幕按所属片段起点与倍速对齐时间轴。
+// 不合并相邻片段，裁剪时对音轨做 loudnorm 响度归一化）并拼成一条草稿；字幕按
+// 所属片段起点与倍速对齐时间轴。
 // 平台去重开启时，主轨每段随机放大，并在主视频与字幕之间叠低透明度随机图片。
 #include "LiveClipService.h"
 
@@ -57,12 +57,16 @@ constexpr qint64 kChunkSplitSearchMs = 5LL * 60 * 1000;
 constexpr qint64 kClipLeadInMs = 200;
 constexpr qint64 kClipTailOutMs = 600;
 
+// 直播片段音频响度归一化滤镜（与 clipflow-ai 一致）。在裁剪单条成片时应用，
+// 避免提前对整段长录像重编码音轨。
+constexpr char kLiveClipAudioFilter[] = "loudnorm=I=-23:LRA=7:TP=-2";
+
 // 整片识别返回后，至少让“解析结果”阶段可见约 900ms，
 // 与过程页的解析动画保持一致；期间完成 SQLite 缓存写入。
 constexpr int kAsrResultMinDisplayMs = 900;
 
 // ASR 分片目标时长与并发提交上限。
-constexpr qint64 kAsrChunkTargetDurationMs = 2LL * 60 * 60 * 1000;
+constexpr qint64 kAsrChunkTargetDurationMs = 1LL * 60 * 60 * 1000;
 constexpr int kMaxConcurrentAsrChunks = 5;
 // LLM 选片（按成片窗口）并发提交上限。
 constexpr int kMaxConcurrentLlmSelections = 3;
@@ -340,7 +344,7 @@ void appendWavLE32(QByteArray &out, quint32 value)
 }
 
 // 从已有 16kHz/单声道/16-bit WAV 中截取一段 PCM 数据并写成新的 WAV。
-// 使用固定大小缓冲区流式复制，避免 2 小时分片二分时把整段 PCM 读入内存。
+// 使用固定大小缓冲区流式复制，避免分片二分时把整段 PCM 读入内存。
 bool writeWavSliceFromFile(const QString &sourcePath, qint64 dataOffsetBytes,
                            qint64 dataLengthBytes, const QString &targetPath,
                            QString *error)
@@ -1710,17 +1714,9 @@ void LiveClipService::run()
         }
     }
 
-    // ---- 响度归一化：直播音量忽大忽小，ASR 与裁剪统一使用归一化后的源 ----
-    emit progress(0, QStringLiteral("正在归一化音频响度…"), 0);
-    const QString normalizedPath = normalizeSourceAudio(draftInputPath, &error);
-    if (normalizedPath.isEmpty()) {
-        fail(QStringLiteral("音频响度归一化失败：%1").arg(error));
-        return;
-    }
-    draftInputPath = normalizedPath;
-
     // ---- 第一步：ASR 转写（命中缓存时不重复计费） --------------------------
     // 音频从本地 MP4 提取；缓存指纹仍使用录制源，重新合成 MP4 不会触发重新识别。
+    // 响度归一化改在裁剪单条成片时应用，不再对整段长录像提前重编码音轨。
     AsrTranscript transcript;
     if (!ensureTranscript(&repository, draftInputPath,
                           source.localPath, &transcript, &error)) {
@@ -2537,8 +2533,8 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
     const qint64 totalSamples =
         timelineDurationMs * kAsrChunkSampleRate / 1000;
 
-    // 本地样本级分片：每片 2 小时目标、静音优先切点、两侧上下文重叠，
-    // 最多 5 段并发提交，彻底消除厂商单次 ≤5 小时 / <512MB 限制，
+    // 本地样本级分片：每片 1 小时目标、静音优先切点、两侧上下文重叠，
+    // 最多 5 段并发上传与识别，缩短长录像的准备与等待时间，并消除厂商单次 ≤5 小时 / <512MB 限制，
     // 也避免整片同步请求超时。
     emitPrepared(0, m_sourceDurationMs, false,
                  QStringLiteral("正在提取对齐音频并规划分片…"));
@@ -3157,35 +3153,6 @@ QString LiveClipService::resolveDraftInputPath(const MediaSource &source,
     return mp4Path;
 }
 
-QString LiveClipService::normalizeSourceAudio(const QString &inputPath,
-                                              QString *error)
-{
-    if (inputPath.trimmed().isEmpty()) {
-        if (error) {
-            *error = QStringLiteral("源视频路径为空。");
-        }
-        return QString();
-    }
-
-    const QString outputPath =
-        QDir(m_workDir).filePath(QStringLiteral("source_loudnorm.mp4"));
-    QFile::remove(outputPath);
-
-    QElapsedTimer timer;
-    timer.start();
-    if (!FfmpegUtils::normalizeAudioLoudness(inputPath, outputPath, error)) {
-        qWarning() << "Live source audio loudnorm failed for" << inputPath
-                   << (error ? *error : QStringLiteral("未知错误"));
-        if (error && error->isEmpty()) {
-            *error = QStringLiteral("未知错误");
-        }
-        return QString();
-    }
-    qInfo() << "Live source audio normalized:" << inputPath << "->" << outputPath
-            << "elapsed_ms:" << timer.elapsed();
-    return outputPath;
-}
-
 bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                             LlmClient *llm, HttpClient *http,
                                             const QString &inputPath,
@@ -3297,7 +3264,7 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                      .arg(rangeCount)
                      .arg(PipelineUi::formatRange(range.startMs, range.endMs)));
         if (!FfmpegUtils::cutClip(inputPath, range.startMs, range.endMs, clipPath,
-                                  error)) {
+                                  error, QString::fromLatin1(kLiveClipAudioFilter))) {
             emitFailure(0, QStringLiteral("视频裁剪失败"));
             return false;
         }

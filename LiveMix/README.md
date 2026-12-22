@@ -191,10 +191,10 @@ LiveMix Studio 是直播切片桌面客户端。当前版本以 Qt 6 + C++ Widge
 的时间范围不重叠。过程页与结果卡片同步展示「自动 / 指定 N 条成片」和实际锁定数量；
 「再跑一次」沿用上次的数量设置。
 
-1. **提取 MP3**：`FfmpegUtils` 用 ffmpeg 从完整 MP4 转成 16kHz 单声道 64kbps MP3。
-   音轨比视频短时补尾部静音，音轨晚于视频起点时补开头静音，并统一截到源 MP4
-   的时长，保证 ASR 时间线与视频时间轴一致。
-2. **ASR 转写**：音频按每片 2 小时做本地样本级分片（静音优先切点、两侧上下文
+1. **提取对齐音频**：`AsrAudioChunker` 用 ffmpeg 从完整 MP4 的 AAC 音轨流式解码为
+   16kHz 单声道 PCM。音轨比视频短时补尾部静音，音轨晚于视频起点时补开头静音，
+   并统一截到源 MP4 的时长，保证 ASR 时间线与视频时间轴一致；不做整段响度归一化。
+2. **ASR 转写**：音频按每片 1 小时做本地样本级分片（静音优先切点、两侧上下文
    重叠），最多 5 段并发上传并经剪映小助手 `upload_file` 取得公网 URL 后提交到
    网关的豆包 ASR `POST https://api.jcaigc.cn/v1/audio/transcriptions`
    （模型 `volc.seedasr.auc`，`verbose_json` 分句时间线，并带
@@ -217,8 +217,9 @@ LiveMix Studio 是直播切片桌面客户端。当前版本以 Qt 6 + C++ Widge
    用户提示词追加固定输出格式；模型返回 `indices`（句段索引）与
    `title / description / topics`。
 4. **合并与裁剪**：按索引取出 ASR 句段，相邻间隔 ≤500ms 时合并为一段；
-   每段用 ffmpeg 从完整 MP4 按原速裁剪并重新编码为 H.264/AAC MP4；成片倍速在
-   生成草稿时通过 `add_videos` 的 `scene_timelines` 写入，字幕时间同步缩放。
+   每段用 ffmpeg 从完整 MP4 按原速裁剪并重新编码为 H.264/AAC MP4，裁剪时对音轨
+   应用 `loudnorm=I=-23:LRA=7:TP=-2` 响度归一化（直播不同段落的音量统一到同一响度）；
+   成片倍速在生成草稿时通过 `add_videos` 的 `scene_timelines` 写入，字幕时间同步缩放。
    本地 MP4 直接使用原文件；HLS 录像在成片准备阶段已经合成好 `index.mp4`，
    避免直接对分片 seek 造成切片偏短和字幕错位。
 5. **生成草稿**：最多 3 条草稿同时裁剪、上传素材并经剪映小助手创建（各条使用
@@ -264,7 +265,7 @@ LiveMix Studio 是直播切片桌面客户端。当前版本以 Qt 6 + C++ Widge
 过程页按设计稿分为顶部总览（源视频、提示词、用时、预计剩余、总进度）、三阶段轨道
 与三个过程面板，数据来自 `LiveClipService` 通过 `PipelineUi::Event` 推送的真实事件：
 
-- **ASR 转写**：音频按每片 2 小时本地样本级分片，最多 5 段并发提交识别（分片级
+- **ASR 转写**：音频按每片 1 小时本地样本级分片，最多 5 段并发提交识别（分片级
   缓存 + 失败自适应二分）。过程页按「准备中 → 识别中 → 解析结果 → 已完成」展示
   等待过程：整段波形与发光播放头、任务动态（提取音轨 → 提交任务 → 分段识别 →
   解析时间轴 → 说话人分离 → 交给 AI 选片）、已等待与预计剩余、每 2 秒一次的状态
@@ -545,7 +546,7 @@ cmake --build build --config Release
 │   │   └── PromptTypes.h            # 提示词记录模型
 │   ├── media/
 │   │   ├── FfmpegLocator.*          # 定位内置 ffmpeg / ffprobe
-│   │   ├── FfmpegUtils.*            # 合成完整 MP4、提取 MP3、按时间裁剪视频
+│   │   ├── FfmpegUtils.*            # 合成完整 MP4、按时间裁剪视频（可选响度归一化）
 │   │   ├── MediaProbe.*             # ffprobe 元数据读取
 │   │   └── RecordingService.*       # mp4 直链下载 / HLS 录制与 ffmpeg 进程管理
 │   ├── services/
