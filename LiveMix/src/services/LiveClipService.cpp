@@ -52,8 +52,8 @@ namespace {
 // 在每段目标切点前后各 5 分钟内寻找句号。
 constexpr qint64 kChunkSplitSearchMs = 5LL * 60 * 1000;
 
-// AI 选片后的裁剪缓冲：开始向前推 200ms、结束向后推 400ms，避免把首尾的字
-// 吞掉一半；若缓冲会切进前一句/后一句，则改取两句之间的中点。
+// AI 选片后的裁剪缓冲：开始向前推 200ms，结束向后推 600ms，避免把首尾的字
+// 吞掉一半；开始缓冲切进前一句时取两句中点，结束缓冲最多延伸到下一句开始。
 constexpr qint64 kClipLeadInMs = 200;
 constexpr qint64 kClipTailOutMs = 600;
 
@@ -1469,10 +1469,11 @@ bool endsWithSentenceEnd(const QString &text)
 }
 
 // 按裁剪规则扩展选中片段 [start, end]：
-// 1. 开始向前推 200ms，结束向后推 400ms；
+// 1. 开始向前推 200ms，结束向后推 600ms；
 // 2. 开始时间本来为 0 时保持 0，避免出现负值；
 // 3. 若 start - 200ms < 前一句结束时间 b1，则开始时间取 (b1 + start) / 2；
-// 4. 若 end + 400ms > 后一句开始时间 a2，则结束时间取 (end + a2) / 2。
+// 4. 若有后一句，结束时间取 min(end + 600ms, 后一句开始时间)，避免切入下一句；
+//    没有后一句时取 end + 600ms。
 ClipRange padSelectedRange(const ClipRange &range,
                            const QVector<AsrUtterance> &utterances)
 {
@@ -1506,8 +1507,9 @@ ClipRange padSelectedRange(const ClipRange &range,
             break;
         }
     }
-    if (next && candidateEndMs > next->startMs) {
-        padded.endMs = (range.endMs + next->startMs) / 2;
+    if (next) {
+        // 不取两句中点：最多延伸到下一句开始，保证不覆盖下一句语音。
+        padded.endMs = qMin(candidateEndMs, next->startMs);
     } else {
         padded.endMs = candidateEndMs;
     }
