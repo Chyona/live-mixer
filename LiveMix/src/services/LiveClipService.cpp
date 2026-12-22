@@ -1,6 +1,7 @@
 // 文件作用：直播切片流水线实现，串起 ASR、LLM、ffmpeg 与剪映小助手。
 // 录制源处理：HLS/TS 只用于录制恢复；成片前先无损合成完整 MP4（已存在时
-// 直接复用），之后的音频提取、ASR 与裁剪都按本地 MP4 处理。
+// 直接复用），再对源音频做 loudnorm 响度归一化（视频流复制），之后的音频提取、
+// ASR 与裁剪都按归一化后的本地 MP4 处理。
 // 选片策略：指定成片数量 N 时，把素材按 N 均分为等长时间窗，每个窗口生成
 // 一条成片（窗口时长 = 总时长 / N，条数范围保证其落在 5–30 分钟）；自动模式
 // 按每条最多 30 分钟素材取最少条数。切点尽量落在句号上。
@@ -1684,6 +1685,15 @@ void LiveClipService::run()
         return;
     }
 
+    // ---- 响度归一化：直播音量忽大忽小，ASR 与裁剪统一使用归一化后的源 ----
+    emit progress(0, QStringLiteral("正在归一化音频响度…"), 0);
+    const QString normalizedPath = normalizeSourceAudio(draftInputPath, &error);
+    if (normalizedPath.isEmpty()) {
+        emit finished(false, QStringLiteral("音频响度归一化失败：%1").arg(error));
+        return;
+    }
+    draftInputPath = normalizedPath;
+
     // ---- 第一步：ASR 转写（命中缓存时不重复计费） --------------------------
     // 音频从本地 MP4 提取；缓存指纹仍使用录制源，重新合成 MP4 不会触发重新识别。
     AsrTranscript transcript;
@@ -3131,6 +3141,35 @@ QString LiveClipService::resolveDraftInputPath(const MediaSource &source,
     }
     qInfo() << "Draft clips will be cut from MP4:" << mp4Path;
     return mp4Path;
+}
+
+QString LiveClipService::normalizeSourceAudio(const QString &inputPath,
+                                              QString *error)
+{
+    if (inputPath.trimmed().isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("源视频路径为空。");
+        }
+        return QString();
+    }
+
+    const QString outputPath =
+        QDir(m_workDir).filePath(QStringLiteral("source_loudnorm.mp4"));
+    QFile::remove(outputPath);
+
+    QElapsedTimer timer;
+    timer.start();
+    if (!FfmpegUtils::normalizeAudioLoudness(inputPath, outputPath, error)) {
+        qWarning() << "Live source audio loudnorm failed for" << inputPath
+                   << (error ? *error : QStringLiteral("未知错误"));
+        if (error && error->isEmpty()) {
+            *error = QStringLiteral("未知错误");
+        }
+        return QString();
+    }
+    qInfo() << "Live source audio normalized:" << inputPath << "->" << outputPath
+            << "elapsed_ms:" << timer.elapsed();
+    return outputPath;
 }
 
 bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,

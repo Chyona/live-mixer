@@ -56,6 +56,9 @@
 ### 2.3 一键成片
 
 - [x] HLS 先合成 `index.mp4`，复用 4 个候选 MP4，容差 2s/6s；
+- [x] 源音频 ASR/裁剪前做 loudnorm 响度归一化：
+      `loudnorm=I=-23:LRA=7:TP=-2`、`-c:v copy -c:a aac -b:a 192k`，
+      输出工作目录 `source_loudnorm.mp4` 供抽音与裁剪共用；
 - [x] MP3：16kHz 单声道 64kbps，`aresample=async=1:first_pts=0,apad`、
       `-t 源时长`，偏差 >500ms 失败；
 - [x] ASR 缓存指纹 `asr-v2:<size>:<mtime_ms>`；

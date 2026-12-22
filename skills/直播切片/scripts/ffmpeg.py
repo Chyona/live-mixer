@@ -25,6 +25,12 @@ _CUT_VIDEO_ARGS = [
 # 与客户端一致：混合 seek 的回退窗口（毫秒）。
 _CUT_COARSE_BACK_MS = 15_000
 
+# 直播音频响度归一化：与客户端 / clipflow-ai 保持一致（ASR 与裁剪前执行）。
+ENABLE_LIVE_AUDIO_LOUDNORM = True
+LIVE_AUDIO_LOUDNORM_I = -23
+LIVE_AUDIO_LOUDNORM_LRA = 7
+LIVE_AUDIO_LOUDNORM_TP = -2
+
 
 class FfmpegError(RuntimeError):
     pass
@@ -154,6 +160,77 @@ def cut_clip(input_path: str, start_ms: int, end_ms: int, output_path: str,
 
     if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
         raise FfmpegError("视频裁剪失败，未生成有效文件。")
+
+
+def build_loudnorm_audio_filter(
+    integrated_loudness: float = -23.0,
+    loudness_range: float = 7.0,
+    true_peak: float = -2.0,
+) -> str:
+    """构造 ffmpeg loudnorm 滤镜串（I/LRA/TP 与 clipflow-ai 参数口径一致）。"""
+    return (
+        f"loudnorm=I={integrated_loudness}:LRA={loudness_range}:TP={true_peak}"
+    )
+
+
+def build_normalize_audio_loudness_args(
+    input_path: str,
+    output_path: str,
+    *,
+    integrated_loudness: float = -23.0,
+    loudness_range: float = 7.0,
+    true_peak: float = -2.0,
+) -> List[str]:
+    """构造 loudnorm 响度归一化参数：视频流直拷，音轨重编码为 AAC 192k。"""
+    return [
+        "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", input_path,
+        "-map", "0:v:0?", "-map", "0:a:0",
+        "-af", build_loudnorm_audio_filter(
+            integrated_loudness, loudness_range, true_peak
+        ),
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        output_path,
+    ]
+
+
+def normalize_audio_loudness(input_path: str, output_path: str, *,
+                             integrated_loudness: float = -23.0,
+                             loudness_range: float = 7.0,
+                             true_peak: float = -2.0,
+                             ffmpeg_configured: str = "") -> None:
+    """对视频音频做 loudnorm 响度归一化，视频流 copy。
+
+    等价命令（默认参数）::
+
+        ffmpeg -i input.mp4 -map 0:v:0? -map 0:a:0 \
+          -af loudnorm=I=-23:LRA=7:TP=-2 -c:v copy -c:a aac -b:a 192k \
+          -movflags +faststart output.mp4
+    """
+    if not os.path.isfile(input_path):
+        raise FfmpegError(f"源文件不存在：{input_path}")
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
+    args = build_normalize_audio_loudness_args(
+        input_path,
+        output_path,
+        integrated_loudness=integrated_loudness,
+        loudness_range=loudness_range,
+        true_peak=true_peak,
+    )
+    try:
+        run_ffmpeg(args, 30 * 60 * 1000, ffmpeg_configured)
+    except Exception:
+        try:
+            if os.path.exists(output_path):
+                os.unlink(output_path)
+        except OSError:
+            pass
+        raise
+    if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
+        raise FfmpegError("音频响度归一化失败，未生成有效文件。")
 
 
 def normalize_audio_aac(input_path: str, output_path: str,

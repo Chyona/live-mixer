@@ -1,7 +1,8 @@
 #pragma once
 
 // 文件作用：直播切片流水线（工作线程任务）。
-// 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 流式抽取对齐 PCM 并按样本
+// 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 音频 loudnorm 响度归一化
+// （视频流复制到任务工作目录）→ 流式抽取对齐 PCM 并按样本
 // 分片（每片 2 小时、两侧上下文重叠、静音优先切点）→ 最多 5 段并发提交 ASR
 // （分片级缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间
 // 合并为全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
@@ -128,6 +129,10 @@ private:
 
     // 裁剪统一使用本地 MP4：HLS 录像优先复用已有 MP4，必要时无损转封装。
     QString resolveDraftInputPath(const MediaSource &source, QString *error);
+
+    // 直播源音频 loudnorm 响度归一化，输出 source_loudnorm.mp4 到任务工作目录；
+    // 视频流直接复制，ASR 与后续裁剪共用该文件。失败时返回空字符串。
+    QString normalizeSourceAudio(const QString &inputPath, QString *error);
 
     QString sourceFingerprint(const QString &inputPath) const;
 

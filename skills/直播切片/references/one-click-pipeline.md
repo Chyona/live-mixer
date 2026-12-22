@@ -5,6 +5,7 @@
 
 ```
 准备完整 MP4（HLS 才需要）
+  → 音频响度归一化（loudnorm，视频流复制）
   → 提取 MP3
   → 整片 ASR（带缓存）
   → 数量校验 + 等长时间窗
@@ -38,6 +39,24 @@
 
 之后的音频提取、ASR 与裁剪都按完整 MP4 处理，避免直接 seek HLS 分片导致
 切片偏短、字幕错位。
+
+### 1.1 音频响度归一化
+
+与 `clipflow-ai` / 客户端 `LiveClipService` 一致：直播声音常有大有小，准备
+完整 MP4 后、提取 MP3 前先对源音频做 loudnorm（视频流直接复制，只重编码音轨）：
+
+```bash
+ffmpeg -y -nostdin -hide_banner -loglevel error -i <mp4> \
+  -map 0:v:0? -map 0:a:0 \
+  -af loudnorm=I=-23:LRA=7:TP=-2 \
+  -c:v copy -c:a aac -b:a 192k -movflags +faststart <work>/source_loudnorm.mp4
+```
+
+- 归一化结果写入工作目录 `source_loudnorm.mp4`，ASR 抽音与后续裁剪都使用它，
+  保证识别输入与成片响度统一；
+- 开关与参数在 `ffmpeg.py`：`ENABLE_LIVE_AUDIO_LOUDNORM`、`LIVE_AUDIO_LOUDNORM_I`
+  （-23 LUFS）、`LIVE_AUDIO_LOUDNORM_LRA`（7）、`LIVE_AUDIO_LOUDNORM_TP`（-2 dBTP）；
+- 归一化失败时报错终止（不静默回退到未归一化源）。
 
 ---
 

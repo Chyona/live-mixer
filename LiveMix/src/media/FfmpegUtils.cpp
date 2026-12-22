@@ -1,5 +1,5 @@
 // 文件作用：ffmpeg 子进程调用实现（音频提取、降噪 PCM 解码/封装、
-// 视频裁剪、分辨率探测）。
+// 视频裁剪、响度归一化、分辨率探测）。
 #include "FfmpegUtils.h"
 
 #include "../core/MediaUtils.h"
@@ -461,6 +461,67 @@ bool FfmpegUtils::cutClip(const QString &inputPath, qint64 startMs, qint64 endMs
     if (!output.exists() || output.size() <= 0) {
         if (error) {
             *error = QStringLiteral("视频裁剪失败，未生成有效文件。");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool FfmpegUtils::normalizeAudioLoudness(const QString &inputPath,
+                                         const QString &outputPath, QString *error)
+{
+    const QFileInfo input(inputPath);
+    if (!input.exists()) {
+        if (error) {
+            *error = QStringLiteral("源文件不存在：%1").arg(inputPath);
+        }
+        return false;
+    }
+    if (!QDir().mkpath(QFileInfo(outputPath).absolutePath())) {
+        if (error) {
+            *error = QStringLiteral("无法创建响度归一化输出目录：%1")
+                         .arg(QFileInfo(outputPath).absolutePath());
+        }
+        return false;
+    }
+
+    // 与 clipflow-ai 一致：loudnorm=I=-23:LRA=7:TP=-2，视频流 copy，音轨重编码。
+    // 直播不同段落/场次的人声音量差异较大，归一化后再供 ASR 与裁剪复用。
+    const QStringList args = {
+        QStringLiteral("-y"),
+        QStringLiteral("-nostdin"),
+        QStringLiteral("-hide_banner"),
+        QStringLiteral("-loglevel"),
+        QStringLiteral("error"),
+        QStringLiteral("-i"),
+        inputPath,
+        QStringLiteral("-map"),
+        QStringLiteral("0:v:0?"),
+        QStringLiteral("-map"),
+        QStringLiteral("0:a:0"),
+        QStringLiteral("-af"),
+        QStringLiteral("loudnorm=I=-23:LRA=7:TP=-2"),
+        QStringLiteral("-c:v"),
+        QStringLiteral("copy"),
+        QStringLiteral("-c:a"),
+        QStringLiteral("aac"),
+        QStringLiteral("-b:a"),
+        QStringLiteral("192k"),
+        QStringLiteral("-movflags"),
+        QStringLiteral("+faststart"),
+        outputPath,
+    };
+
+    if (!runFfmpeg(args, 30 * 60 * 1000, error)) {
+        QFile::remove(outputPath);
+        return false;
+    }
+
+    const QFileInfo output(outputPath);
+    if (!output.exists() || output.size() <= 0) {
+        QFile::remove(outputPath);
+        if (error) {
+            *error = QStringLiteral("音频响度归一化失败，未生成有效文件。");
         }
         return false;
     }
