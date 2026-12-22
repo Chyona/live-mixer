@@ -31,6 +31,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <restartmanager.h>
 #endif
 
 namespace {
@@ -121,24 +122,97 @@ QString win32ErrorText(DWORD code)
     }
     return text;
 }
+
+// 用 Windows Restart Manager 查询当前持有文件句柄的进程，用于排查保存/改名
+// 失败时到底被谁占用（杀毒扫描、资源管理器、同步盘、播放器等）。
+QStringList fileLockingProcesses(const QStringList &paths)
+{
+    QStringList names;
+    if (paths.isEmpty()) {
+        return names;
+    }
+    DWORD sessionHandle = 0;
+    WCHAR sessionKey[CCH_RM_SESSION_KEY + 1] = {0};
+    if (::RmStartSession(&sessionHandle, 0, sessionKey) != ERROR_SUCCESS) {
+        return names;
+    }
+
+    QStringList nativePaths;
+    nativePaths.reserve(paths.size());
+    for (const QString &path : paths) {
+        nativePaths.append(QDir::toNativeSeparators(path));
+    }
+    QVector<LPCWSTR> resources;
+    resources.reserve(nativePaths.size());
+    for (const QString &path : nativePaths) {
+        resources.append(reinterpret_cast<LPCWSTR>(path.utf16()));
+    }
+
+    DWORD rebootReasons = 0;
+    UINT needed = 0;
+    UINT count = 0;
+    DWORD result = ::RmRegisterResources(
+        sessionHandle, UINT(resources.size()), resources.data(), 0, nullptr, 0,
+        nullptr);
+    if (result == ERROR_SUCCESS) {
+        result = ::RmGetList(sessionHandle, &needed, &count, nullptr, &rebootReasons);
+        if (result == ERROR_MORE_DATA && needed > 0) {
+            QVector<RM_PROCESS_INFO> infos(static_cast<int>(needed));
+            count = needed;
+            if (::RmGetList(sessionHandle, &needed, &count, infos.data(), &rebootReasons)
+                == ERROR_SUCCESS) {
+                for (UINT i = 0; i < count; ++i) {
+                    const RM_PROCESS_INFO &info = infos.at(static_cast<int>(i));
+                    const QString appName =
+                        QString::fromWCharArray(info.strAppName).trimmed();
+                    names.append(QStringLiteral("%1 (PID %2)")
+                                     .arg(appName.isEmpty() ? QStringLiteral("未知进程")
+                                                            : appName)
+                                     .arg(info.Process.dwProcessId));
+                }
+            }
+        }
+    }
+    ::RmEndSession(sessionHandle);
+    names.removeDuplicates();
+    return names;
+}
+
+QString lockingProcessSummary(const QString &path)
+{
+    if (!QFileInfo::exists(path)) {
+        return QString();
+    }
+    return fileLockingProcesses({path}).join(QStringLiteral("、"));
+}
 #endif
+
+// 改名重试总窗口约 26 秒：杀毒实时扫描视频文件可能持续数秒，原来 3 秒左右
+// 的重试窗口偏短。间隔 100/200/400/800/1600/3200ms 后封顶 4000ms。
+constexpr int kPromoteMaxAttempts = 12;
+constexpr int kPromoteMaxBackoffMs = 4000;
+
+int promoteBackoffMs(int attempt)
+{
+    return qMin(100 << qMin(attempt, 6), kPromoteMaxBackoffMs);
+}
 
 // 把已校验通过的 MP4 保存到正式路径。
 // Windows 上 QFile::rename 走的是 MoveFile（不覆盖已存在文件），且临时文件
 // 被杀毒扫描、同步盘或播放器短暂占用时会直接失败且拿不到错误码。这里改用
-// MoveFileEx(REPLACE_EXISTING) 并做退避重试，失败时把 Win32 错误带回界面与
-// 日志（5=拒绝访问/只读，32=文件被占用，183=目标已存在），避免只剩一句
-// 无法保存、无法排查的提示。
+// MoveFileEx(REPLACE_EXISTING) 并做退避重试，失败时把 Win32 错误、源/目标
+// 路径及占用进程带回界面与日志（5=拒绝访问/只读，32=文件被占用，183=目标
+// 已存在），避免只剩一句无法保存、无法排查的提示。
 bool promoteFile(const QString &sourcePath, const QString &targetPath, QString *error)
 {
-    constexpr int kMaxAttempts = 6;
     bool moved = false;
     QString detail;
 #ifdef Q_OS_WIN
     const QString source = QDir::toNativeSeparators(sourcePath);
     const QString target = QDir::toNativeSeparators(targetPath);
     DWORD lastError = 0;
-    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    bool holdersLogged = false;
+    for (int attempt = 0; attempt < kPromoteMaxAttempts; ++attempt) {
         if (::MoveFileExW(reinterpret_cast<const wchar_t *>(source.utf16()),
                           reinterpret_cast<const wchar_t *>(target.utf16()),
                           MOVEFILE_REPLACE_EXISTING)) {
@@ -153,10 +227,26 @@ bool promoteFile(const QString &sourcePath, const QString &targetPath, QString *
             && lastError != ERROR_LOCK_VIOLATION) {
             break;
         }
-        qWarning() << "MoveFileEx failed, retrying save:" << targetPath
+        const bool targetExists = QFileInfo::exists(targetPath);
+        qWarning() << "MoveFileEx failed, retrying save:" << "source" << sourcePath
+                   << "target" << targetPath << "targetExists" << targetExists
                    << "win32 error" << lastError << "attempt" << attempt + 1;
-        if (attempt + 1 < kMaxAttempts) {
-            QThread::msleep(100u << attempt); // 100/200/400/800/1600ms
+        if (!holdersLogged) {
+            holdersLogged = true;
+            const QString sourceHolders = lockingProcessSummary(sourcePath);
+            const QString targetHolders =
+                targetExists ? lockingProcessSummary(targetPath) : QString();
+            if (!sourceHolders.isEmpty() || !targetHolders.isEmpty()) {
+                qWarning() << "Files are locked by:" << "source"
+                           << (sourceHolders.isEmpty() ? QStringLiteral("未知")
+                                                       : sourceHolders)
+                           << "target"
+                           << (targetHolders.isEmpty() ? QStringLiteral("未知")
+                                                       : targetHolders);
+            }
+        }
+        if (attempt + 1 < kPromoteMaxAttempts) {
+            QThread::msleep(static_cast<unsigned long>(promoteBackoffMs(attempt)));
         }
     }
     if (!moved) {
@@ -167,7 +257,7 @@ bool promoteFile(const QString &sourcePath, const QString &targetPath, QString *
                          "Windows 错误 %1：文件被其他程序占用（可能是杀毒扫描、"
                          "播放器或同步盘），已重试 %2 次")
                          .arg(lastError)
-                         .arg(kMaxAttempts - 1);
+                         .arg(kPromoteMaxAttempts - 1);
         } else if (lastError == ERROR_ACCESS_DENIED) {
             detail = QStringLiteral(
                          "Windows 错误 %1：拒绝访问（目标文件可能只读、被其他"
@@ -179,16 +269,31 @@ bool promoteFile(const QString &sourcePath, const QString &targetPath, QString *
                 ? QStringLiteral("Windows 错误 %1").arg(lastError)
                 : QStringLiteral("Windows 错误 %1：%2").arg(lastError).arg(systemText);
         }
+        // 把占用进程带进错误提示，客户端可直接定位杀毒/同步盘等占用者。
+        QStringList holderNotes;
+        const QString sourceHolders = lockingProcessSummary(sourcePath);
+        if (!sourceHolders.isEmpty()) {
+            holderNotes << QStringLiteral("占用源文件的进程：%1").arg(sourceHolders);
+        }
+        const QString targetHolders = QFileInfo::exists(targetPath)
+            ? lockingProcessSummary(targetPath)
+            : QString();
+        if (!targetHolders.isEmpty()) {
+            holderNotes << QStringLiteral("占用目标文件的进程：%1").arg(targetHolders);
+        }
+        if (!holderNotes.isEmpty()) {
+            detail += QStringLiteral("；") + holderNotes.join(QStringLiteral("；"));
+        }
     }
 #else
     QFile sourceFile(sourcePath);
-    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    for (int attempt = 0; attempt < kPromoteMaxAttempts; ++attempt) {
         if (sourceFile.rename(targetPath)) {
             moved = true;
             break;
         }
-        if (attempt + 1 < kMaxAttempts) {
-            QThread::msleep(100u << attempt);
+        if (attempt + 1 < kPromoteMaxAttempts) {
+            QThread::msleep(static_cast<unsigned long>(promoteBackoffMs(attempt)));
         }
     }
     if (!moved) {
@@ -756,8 +861,11 @@ QString FfmpegUtils::recordingMp4Path(const QString &playlistPath)
 }
 
 bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Path,
-                                     QString *error)
+                                     QString *error, bool *promoted)
 {
+    if (promoted) {
+        *promoted = false;
+    }
     const QString outputPath = recordingMp4Path(playlistPath);
     if (playlistPath.isEmpty()) {
         if (error) {
@@ -768,6 +876,9 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
     if (!playlistPath.endsWith(QLatin1String(".m3u8"), Qt::CaseInsensitive)) {
         if (mp4Path) {
             *mp4Path = outputPath;
+        }
+        if (promoted) {
+            *promoted = true;
         }
         return true;
     }
@@ -810,6 +921,9 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
         if (mp4Path) {
             *mp4Path = outputPath;
         }
+        if (promoted) {
+            *promoted = true;
+        }
         return true;
     }
 
@@ -822,6 +936,9 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
             if (mp4Path) {
                 *mp4Path = outputPath;
             }
+            if (promoted) {
+                *promoted = true;
+            }
             return true;
         }
         // 缓存本身可能正被预览播放器占用，仍可走重新合成兜底。
@@ -830,8 +947,9 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
     }
 
     // 上次改名失败留下的完整 MP4（内容已校验过）：直接重试改名即可，避免
-    // 每重试一次就重新转封装数小时的素材。既然内容有效，改名失败通常不是
-    // 文件本身的问题，重新合成只会再烧一遍时间，因此这里直接报错。
+    // 每重试一次就重新转封装数小时的素材。改名只是转正，part 本身已是校验
+    // 通过的完整 MP4：改名失败时直接用 part 路径继续后续流程，不再让整条
+    // 任务失败，下次任务会自动再试转正。
     const QDir recordingDir(playlistInfo.absolutePath());
     const QStringList leftoverNames =
         recordingDir.entryList({QStringLiteral("index-*.part.mp4")}, QDir::Files);
@@ -841,10 +959,15 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
             continue;
         }
         qInfo() << "Retrying save of leftover complete MP4 part:" << partPath;
-        if (!promoteFile(partPath, outputPath, error)) {
-            qWarning() << "Unable to save complete MP4 from leftover part:" << partPath
-                       << (error ? *error : QString());
-            return false;
+        QString promoteError;
+        if (!promoteFile(partPath, outputPath, &promoteError)) {
+            qWarning() << "Unable to save complete MP4 from leftover part,"
+                          " using part directly:"
+                       << partPath << promoteError;
+            if (mp4Path) {
+                *mp4Path = partPath;
+            }
+            return true;
         }
         QFile::setPermissions(outputPath,
                               QFile::ReadOwner | QFile::WriteOwner
@@ -852,6 +975,9 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
         qInfo() << "Reused leftover MP4 part as recording MP4:" << outputPath;
         if (mp4Path) {
             *mp4Path = outputPath;
+        }
+        if (promoted) {
+            *promoted = true;
         }
         return true;
     }
@@ -933,13 +1059,22 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
         return false;
     }
 
-    // 校验通过：关闭 QTemporaryFile 的自动删除。改名失败时保留这份成品，
-    // 下次重试会复用并只重试改名，不必重新转封装整段录像。
+    // 校验通过：关闭 QTemporaryFile 的自动删除。改名只是转正，part 本身已是
+    // 完整可用的 MP4：改名失败时本次直接用 part 文件继续切片（ASR 缓存指纹
+    // 仍绑定 m3u8，不受文件名影响），part 保留在录制目录，下次任务会走遗留
+    // part 分支只重试改名，不必重新转封装整段录像。
     tempOutput.setAutoRemove(false);
-    if (!promoteFile(tempPath, outputPath, error)) {
-        qWarning() << "Unable to save complete MP4, keeping part for retry:"
-                   << tempPath;
-        return false;
+    QString promoteError;
+    if (!promoteFile(tempPath, outputPath, &promoteError)) {
+        qWarning() << "Unable to save complete MP4, using validated part directly:"
+                   << tempPath << promoteError;
+        QFile::setPermissions(tempPath,
+                              QFile::ReadOwner | QFile::WriteOwner
+                                  | QFile::ReadGroup | QFile::ReadOther);
+        if (mp4Path) {
+            *mp4Path = tempPath;
+        }
+        return true;
     }
     // QTemporaryFile 默认 0600；完整 MP4 作为用户可见素材，恢复为常规读权限。
     QFile::setPermissions(outputPath,
@@ -949,6 +1084,9 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
     qInfo() << "Recording synthesized to MP4:" << outputPath;
     if (mp4Path) {
         *mp4Path = outputPath;
+    }
+    if (promoted) {
+        *promoted = true;
     }
     return true;
 }

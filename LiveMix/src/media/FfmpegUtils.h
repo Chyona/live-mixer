@@ -55,8 +55,13 @@ QString recordingMp4Path(const QString &playlistPath);
 // 2. 可复用的视频预览完整缓存会被移动到 index.mp4；
 // 3. 上次改名失败留下的 index-*.part.mp4 会先重试转正，避免重复转封装；
 // 4. 否则无损合成（-c copy），校验时长后原子改名为 index.mp4；
-//    改名失败时保留临时文件，重试只需重新改名。
-bool ensureRecordingMp4(const QString &playlistPath, QString *mp4Path, QString *error);
+//    改名只是转正，part 本身已是完整可用的 MP4：改名失败时保留临时文件，
+//    并直接把已校验的 part 路径作为 mp4Path 返回，后续流程继续执行，
+//    下次任务会只重试改名。
+// promoted 非空时返回结果是否已位于正式路径 index.mp4；降级使用 part 文件时
+// 为 false。
+bool ensureRecordingMp4(const QString &playlistPath, QString *mp4Path, QString *error,
+                        bool *promoted = nullptr);
 
 // 读取视频宽高；失败时返回 false，由调用方使用默认分辨率。
 bool videoSize(const QString &filePath, int *width, int *height);

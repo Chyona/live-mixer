@@ -335,6 +335,8 @@ if(APPLE)
         MACOSX_BUNDLE_ICON_FILE "AppIcon.icns")
 elseif(WIN32)
     target_compile_definitions(LiveMixStudio PRIVATE LIVEMIX_PLATFORM_WINDOWS)
+    # Restart Manager：保存完整 MP4 失败时查询占用该文件的进程，写入日志与错误提示。
+    target_link_libraries(LiveMixStudio PRIVATE Rstrtmgr)
     # Executable/installer icon; the runtime QIcon comes from the Qt resource.
     target_include_directories(LiveMixStudio PRIVATE resources)
     target_sources(LiveMixStudio PRIVATE resources/AppIcon.rc)
