@@ -784,13 +784,13 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
         }
     }
 
-    auto *visualMeta = Ui::label(QString(), 10, 400, Theme::Text3);
+    auto *visualMeta = Ui::label(QString(), 10, 400, Theme::Text3, finishPane.content);
     visualMeta->setFont(Theme::monoFont(10));
-    auto *audioMeta = Ui::label(QString(), 10, 400, Theme::Text3);
+    auto *audioMeta = Ui::label(QString(), 10, 400, Theme::Text3, finishPane.content);
     audioMeta->setFont(Theme::monoFont(10));
-    auto *subtitleMeta = Ui::label(QString(), 10, 400, Theme::Text3);
+    auto *subtitleMeta = Ui::label(QString(), 10, 400, Theme::Text3, finishPane.content);
     subtitleMeta->setFont(Theme::monoFont(10));
-    auto *dedupeMeta = Ui::label(QString(), 10, 400, Theme::Text3);
+    auto *dedupeMeta = Ui::label(QString(), 10, 400, Theme::Text3, finishPane.content);
     dedupeMeta->setFont(Theme::monoFont(10));
 
     auto *visualGroup = new SettingsGroup(Icons::Glyph::Eye, QStringLiteral("画面"),

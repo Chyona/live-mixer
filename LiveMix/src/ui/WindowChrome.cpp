@@ -637,21 +637,24 @@ PageHeader::PageHeader(const QString &title, const QString &descriptionHtml, QWi
     titles->setContentsMargins(0, 0, 0, 0);
     titles->setSpacing(3);
 
-    m_title = Ui::label(title, 17, 650, Theme::Text1);
+    m_title = Ui::label(title, 17, 650, Theme::Text1, this);
     m_title->setMinimumHeight(26);
     m_titleRow = new QHBoxLayout;
     m_titleRow->setContentsMargins(0, 0, 0, 0);
     m_titleRow->setSpacing(10);
     m_titleRow->addWidget(m_title, 0, Qt::AlignVCenter);
     m_titleRow->addStretch(1);
-    m_description = Ui::richLabel(descriptionHtml, 12, Theme::Text2);
+    m_description = Ui::richLabel(descriptionHtml, 12, Theme::Text2, this);
     m_description->setMinimumHeight(19);
     m_description->setWordWrap(true);
-    m_description->setVisible(!descriptionHtml.isEmpty());
     titles->addLayout(m_titleRow);
     titles->addWidget(m_description);
 
     root->addLayout(titles, 1);
+    // 必须在挂入 PageHeader 布局之后再设置可见性：父对象为空时
+    // setVisible(true) 会把 QLabel 当成顶层窗口显示出来，启动时多个页面的
+    // PageHeader 依次构造会弹出多个小窗口后消失。
+    m_description->setVisible(!descriptionHtml.isEmpty());
 
     auto *actionsHost = new QWidget(this);
     m_actionsLayout = new QHBoxLayout(actionsHost);
