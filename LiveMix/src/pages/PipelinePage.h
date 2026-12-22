@@ -119,7 +119,7 @@ private:
     QString m_sourceTitle;
     QString m_promptLabel;
     QString m_errorMessage;
-    // 区分“素材准备（完整 MP4/音频归一化）失败”和真正的 ASR 转写失败，
+    // 区分“素材准备（完整 MP4）失败”和真正的 ASR 转写失败，
     // 避免准备阶段的错误被界面误标成“ASR 转写失败”。
     bool m_asrPrepared = false;
     bool m_failedBeforeAsr = false;
