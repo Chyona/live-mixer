@@ -3547,6 +3547,7 @@ public:
         m_cached = false;
         m_finished = false;
         m_failed = false;
+        m_preparationFailure = false;
         m_errorMessage.clear();
         m_sentences = 0;
         m_chars = 0;
@@ -3714,17 +3715,22 @@ public:
         notifyChanged();
     }
 
-    void handleFailed(const QString &message)
+    void handleFailed(const QString &message, bool preparationFailure = false)
     {
         const qint64 finalElapsed = elapsedMs();
         m_failed = true;
         m_phase = AsrPhase::Failed;
+        m_preparationFailure = preparationFailure;
         m_errorMessage = message;
         m_finalElapsedMs = finalElapsed;
         m_ticker->stop();
         refreshPhase();
         m_progressCard->setPhase(AsrPhase::Failed);
-        m_progressCard->setError(message.isEmpty() ? QStringLiteral("转写失败") : message);
+        m_progressCard->setError(
+            message.isEmpty()
+                ? (preparationFailure ? QStringLiteral("准备失败")
+                                      : QStringLiteral("转写失败"))
+                : message);
         m_pollCard->setState(AsrPhase::Failed, 0, 0);
         m_audioCard->setInfo(m_durationMs, m_jobId);
         updateEventLog();
@@ -4106,20 +4112,28 @@ private:
                                         : QStringLiteral("—"),
                          confidenceValue(m_confidence)));
         } else {
+            const QString fallback =
+                m_preparationFailure ? QStringLiteral("准备失败")
+                                     : QStringLiteral("转写失败");
             m_headerMark->setMode(StatusMark::Mode::Cross);
             m_headerMark->setColor(Theme::Danger);
-            m_headerTitle->setText(QStringLiteral("ASR 转写"));
-            m_headerChip->setText(QStringLiteral("识别失败"));
+            m_headerTitle->setText(m_preparationFailure
+                                       ? QStringLiteral("素材准备")
+                                       : QStringLiteral("ASR 转写"));
+            m_headerChip->setText(m_preparationFailure ? QStringLiteral("准备失败")
+                                                       : QStringLiteral("识别失败"));
             m_headerChip->setStyle(Theme::Danger, Theme::alpha(Theme::Danger, 0.13),
                                    Theme::alpha(Theme::Danger, 0.35));
             m_subMark->setMode(PhaseMark::Mode::Cross, Theme::Danger);
-            m_subTitle->setText(m_errorMessage.isEmpty() ? QStringLiteral("转写失败")
-                                                         : m_errorMessage);
+            m_subTitle->setText(m_errorMessage.isEmpty() ? fallback : m_errorMessage);
             m_subRight->setText(QString());
             m_headerMeta->setText(
                 QStringLiteral("已等待 %1").arg(formatElapsedValue(m_finalElapsedMs)));
             m_bodyStack->setCurrentIndex(0);
-            m_footerRight->setText(QStringLiteral("转写失败，可重新发起一键成片"));
+            m_footerRight->setText(
+                m_preparationFailure
+                    ? QStringLiteral("准备失败，可重新发起一键成片")
+                    : QStringLiteral("转写失败，可重新发起一键成片"));
         }
         m_progressCard->setPhase(m_phase);
         m_eventLog->setHeaderState(m_phase);
@@ -4139,6 +4153,7 @@ private:
     QString m_jobId;
     QString m_prepareNote;
     QString m_errorMessage;
+    bool m_preparationFailure = false;
     bool m_cached = false;
     bool m_finished = false;
     bool m_failed = false;
@@ -5608,6 +5623,8 @@ void PipelinePage::resetRun()
     m_clipTarget = -1;
     m_targetClipCount = 0;
     m_errorMessage.clear();
+    m_asrPrepared = false;
+    m_failedBeforeAsr = false;
     m_sourceDurationMs = 0;
     m_finalElapsedMs = 0;
     m_clockOffsetMs = 0;
@@ -5673,6 +5690,7 @@ void PipelinePage::handleEvent(const PipelineUi::Event &event)
         break;
 
     case PipelineUi::EventType::AsrPrepared:
+        m_asrPrepared = true;
         m_asrPanel->handlePrepared(event.step, event.durationMs, event.flag, event.text,
                                    event.jobId);
         if (event.durationMs > 0) {
@@ -5874,8 +5892,10 @@ void PipelinePage::handleEvent(const PipelineUi::Event &event)
                 failedStage = m_stage;
             }
             m_stageStatus[int(failedStage)] = PipelineUi::StageStatus::Failed;
+            m_failedBeforeAsr =
+                failedStage == PipelineUi::StageKey::Asr && !m_asrPrepared;
             if (failedStage == PipelineUi::StageKey::Asr) {
-                m_asrPanel->handleFailed(m_errorMessage);
+                m_asrPanel->handleFailed(m_errorMessage, m_failedBeforeAsr);
             } else if (failedStage == PipelineUi::StageKey::Select) {
                 m_selectPanel->setFailed(m_errorMessage);
             } else {
@@ -6123,7 +6143,8 @@ QString PipelinePage::stageMeta(PipelineUi::StageKey stage) const
     switch (stage) {
     case PipelineUi::StageKey::Asr:
         if (m_stageStatus[0] == PipelineUi::StageStatus::Failed) {
-            return QStringLiteral("转写失败");
+            return m_failedBeforeAsr ? QStringLiteral("准备失败")
+                                     : QStringLiteral("转写失败");
         }
         if (m_stageStatus[0] == PipelineUi::StageStatus::Waiting) {
             return QStringLiteral("等待开始");
