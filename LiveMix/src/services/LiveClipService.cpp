@@ -55,7 +55,7 @@ constexpr qint64 kChunkSplitSearchMs = 5LL * 60 * 1000;
 // AI 选片后的裁剪缓冲：开始向前推 200ms、结束向后推 400ms，避免把首尾的字
 // 吞掉一半；若缓冲会切进前一句/后一句，则改取两句之间的中点。
 constexpr qint64 kClipLeadInMs = 200;
-constexpr qint64 kClipTailOutMs = 400;
+constexpr qint64 kClipTailOutMs = 600;
 
 // 整片识别返回后，至少让“解析结果”阶段可见约 900ms，
 // 与过程页的解析动画保持一致；期间完成 SQLite 缓存写入。
