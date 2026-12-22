@@ -374,24 +374,38 @@ private:
             postHeartbeat(url, QString());
             return;
         }
+        const quint16 port =
+            static_cast<quint16>(url.port(url.scheme() == QLatin1String("http") ? 80 : 443));
+        // 纯 IP 直接用路由探测，避免 QHostInfo 对 IP 字面量做反向解析。
+        QHostAddress literalHost;
+        if (literalHost.setAddress(host)) {
+            postHeartbeat(url, localAddressForPeer(literalHost, port));
+            return;
+        }
         // 先解析服务器地址，再按路由选出本机与服务器通信使用的 IP。
-        QHostInfo::lookupHost(host, this, [this, url](const QHostInfo &info) {
+        QHostInfo::lookupHost(host, this, [this, url, port](const QHostInfo &info) {
             if (!m_network || !m_config || !BackendConnectivity::instance().isOnline()) {
                 return;
             }
             QString reportedIp;
             const QList<QHostAddress> addresses = info.addresses();
-            const quint16 port =
-                static_cast<quint16>(url.port(url.scheme() == QLatin1String("http") ? 80 : 443));
-            // 按系统解析顺序尝试服务器地址，取第一条走得通的路由对应的本地地址。
+            // 优先 IPv4（服务端大多只监听 IPv4）；不可用时再尝试 IPv6。
             for (const QHostAddress &address : addresses) {
-                if (address.protocol() != QAbstractSocket::IPv4Protocol
-                    && address.protocol() != QAbstractSocket::IPv6Protocol) {
-                    continue;
+                if (address.protocol() == QAbstractSocket::IPv4Protocol) {
+                    reportedIp = localAddressForPeer(address, port);
+                    if (!reportedIp.isEmpty()) {
+                        break;
+                    }
                 }
-                reportedIp = localAddressForPeer(address, port);
-                if (!reportedIp.isEmpty()) {
-                    break;
+            }
+            if (reportedIp.isEmpty()) {
+                for (const QHostAddress &address : addresses) {
+                    if (address.protocol() == QAbstractSocket::IPv6Protocol) {
+                        reportedIp = localAddressForPeer(address, port);
+                        if (!reportedIp.isEmpty()) {
+                            break;
+                        }
+                    }
                 }
             }
             postHeartbeat(url, reportedIp);
