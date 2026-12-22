@@ -3115,7 +3115,8 @@ QString LiveClipService::resolveDraftInputPath(const MediaSource &source,
     }
 
     QString mp4Path;
-    if (!FfmpegUtils::ensureRecordingMp4(source.localPath, &mp4Path, error)) {
+    bool promoted = true;
+    if (!FfmpegUtils::ensureRecordingMp4(source.localPath, &mp4Path, error, &promoted)) {
         return QString();
     }
     if (mp4Path.isEmpty()) {
@@ -3123,6 +3124,10 @@ QString LiveClipService::resolveDraftInputPath(const MediaSource &source,
             *error = QStringLiteral("无法准备完整 MP4 文件。");
         }
         return QString();
+    }
+    if (!promoted) {
+        qWarning() << "Using un-promoted complete MP4 part for draft cutting:"
+                   << mp4Path;
     }
     qInfo() << "Draft clips will be cut from MP4:" << mp4Path;
     return mp4Path;
