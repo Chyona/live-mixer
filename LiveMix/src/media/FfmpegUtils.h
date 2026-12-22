@@ -61,7 +61,7 @@ QString recordingMp4Path(const QString &playlistPath);
 // 1. index.mp4 已存在且完整时直接复用；
 // 2. 可复用的视频预览完整缓存会被移动到 index.mp4；
 // 3. 上次改名失败留下的 index-*.part.mp4 会先重试转正，避免重复转封装；
-// 4. 否则无损合成（-c copy），校验时长后原子改名为 index.mp4；
+// 4. 否则无损合成（-c copy），校验完整后原子改名为 index.mp4；
 //    改名只是转正，part 本身已是完整可用的 MP4：改名失败时保留临时文件，
 //    并直接把已校验的 part 路径作为 mp4Path 返回，后续流程继续执行，
 //    下次任务会只重试改名。
@@ -69,6 +69,13 @@ QString recordingMp4Path(const QString &playlistPath);
 // 为 false。
 bool ensureRecordingMp4(const QString &playlistPath, QString *mp4Path, QString *error,
                         bool *promoted = nullptr);
+
+// 校验录制目录中的完整 MP4 是否包含 HLS 播放列表的全部内容：输出时长不短于
+// 播放列表（允许 toleranceMs 误差）时直接通过；若偏短，再核对输入播放列表与
+// 输出 MP4 的视频/音频包数，一致说明时长差异来自源流时间戳跳变（如录制断流
+// 重连后被 ffmpeg 修正）而非丢帧，同样判为完整。
+bool recordingMp4IsComplete(const QString &mp4Path, const QString &playlistPath,
+                            qint64 toleranceMs);
 
 // 读取视频宽高；失败时返回 false，由调用方使用默认分辨率。
 bool videoSize(const QString &filePath, int *width, int *height);

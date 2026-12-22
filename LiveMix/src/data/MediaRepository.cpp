@@ -712,6 +712,37 @@ bool MediaRepository::finishRecording(qint64 sourceId, qint64 sessionId,
     return true;
 }
 
+bool MediaRepository::updateSourceDuration(qint64 sourceId, qint64 durationMs,
+                                           QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    if (durationMs <= 0) {
+        if (error) {
+            *error = QStringLiteral("素材时长无效。");
+        }
+        return false;
+    }
+
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "UPDATE media_sources SET duration_ms = ?, updated_at_ms = ? WHERE id = ?"));
+    query.addBindValue(durationMs);
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("更新素材时长失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    return query.numRowsAffected() > 0;
+}
+
 bool MediaRepository::removeSource(qint64 sourceId, QString *error)
 {
     if (!m_db.isOpen()) {

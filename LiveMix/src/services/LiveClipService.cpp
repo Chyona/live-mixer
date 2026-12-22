@@ -1580,27 +1580,35 @@ void LiveClipService::run()
 {
     qInfo() << "Live clip job started for source" << m_request.sourceId;
 
+    // 失败原因是写进 clip_tasks 并展示给用户的；同时打到应用日志，
+    // 避免像之前那样数据库里有记录、日志里却只有一句 job started。
+    const auto fail = [this](const QString &message) {
+        qWarning() << "Live clip job failed for source" << m_request.sourceId
+                   << ":" << message;
+        emit finished(false, message);
+    };
+
     m_workDir = QDir(m_request.cacheDir)
                     .filePath(QStringLiteral("clip-jobs/source_%1_%2")
                                   .arg(m_request.sourceId)
                                   .arg(QDateTime::currentMSecsSinceEpoch()));
     if (!QDir().mkpath(m_workDir)) {
-        emit finished(false, QStringLiteral("无法创建临时工作目录：%1").arg(m_workDir));
+        fail(QStringLiteral("无法创建临时工作目录：%1").arg(m_workDir));
         return;
     }
     WorkDirCleanup cleanup(m_workDir);
 
     if (m_request.apiKey.trimmed().isEmpty()) {
-        emit finished(false, QStringLiteral(
-                                  "尚未配置 API 密钥，请先到「设置 → 服务连接」填写。"));
+        fail(QStringLiteral(
+            "尚未配置 API 密钥，请先到「设置 → 服务连接」填写。"));
         return;
     }
     if (m_request.gatewayBaseUrl.trimmed().isEmpty()) {
-        emit finished(false, QStringLiteral("API 地址为空，请检查「设置 → 服务连接」。"));
+        fail(QStringLiteral("API 地址为空，请检查「设置 → 服务连接」。"));
         return;
     }
     if (m_request.promptText.trimmed().isEmpty()) {
-        emit finished(false, QStringLiteral("未选择选片提示词，请重试。"));
+        fail(QStringLiteral("未选择选片提示词，请重试。"));
         return;
     }
 
@@ -1608,25 +1616,24 @@ void LiveClipService::run()
     MediaRepository repository(m_request.databasePath);
     QString error;
     if (!repository.open(&error)) {
-        emit finished(false, QStringLiteral("本地数据库不可用：%1").arg(error));
+        fail(QStringLiteral("本地数据库不可用：%1").arg(error));
         return;
     }
 
     const MediaSource source = repository.source(m_request.sourceId, &error);
     if (source.id < 0) {
-        emit finished(false, error);
+        fail(error);
         return;
     }
     if (source.status != SourceStatus::Ready) {
-        emit finished(false,
-                      source.status == SourceStatus::Recording
-                          ? QStringLiteral("源视频仍在录制，请等待录制完成后再生成成片。")
-                          : QStringLiteral("源视频不可用，请重新录制或导入。"));
+        fail(source.status == SourceStatus::Recording
+                 ? QStringLiteral("源视频仍在录制，请等待录制完成后再生成成片。")
+                 : QStringLiteral("源视频不可用，请重新录制或导入。"));
         return;
     }
     const QFileInfo inputInfo(source.localPath);
     if (source.localPath.isEmpty() || !inputInfo.exists() || !inputInfo.isFile()) {
-        emit finished(false, QStringLiteral("源视频文件不存在：%1").arg(source.localPath));
+        fail(QStringLiteral("源视频文件不存在：%1").arg(source.localPath));
         return;
     }
 
@@ -1647,15 +1654,13 @@ void LiveClipService::run()
         const int minAllowed = minClipCountForDuration(m_sourceDurationMs);
         const int maxAllowed = maxClipCountForDuration(m_sourceDurationMs);
         if (requestedClips < minAllowed || requestedClips > maxAllowed) {
-            emit finished(
-                false,
-                QStringLiteral(
-                    "素材时长 %1，成片数量需在 %2–%3 条之间：每 5 分钟素材最多"
-                    "生成 1 条，数量过多会导致切片重复，可能被抖音等平台判违规；"
-                    "每条最多使用 30 分钟素材，数量过少会浪费素材。")
-                    .arg(MediaUtils::formatDuration(m_sourceDurationMs))
-                    .arg(minAllowed)
-                    .arg(maxAllowed));
+            fail(QStringLiteral(
+                     "素材时长 %1，成片数量需在 %2–%3 条之间：每 5 分钟素材最多"
+                     "生成 1 条，数量过多会导致切片重复，可能被抖音等平台判违规；"
+                     "每条最多使用 30 分钟素材，数量过少会浪费素材。")
+                     .arg(MediaUtils::formatDuration(m_sourceDurationMs))
+                     .arg(minAllowed)
+                     .arg(maxAllowed));
             return;
         }
     }
@@ -1683,15 +1688,33 @@ void LiveClipService::run()
     }
     QString draftInputPath = resolveDraftInputPath(source, &error);
     if (draftInputPath.isEmpty()) {
-        emit finished(false, QStringLiteral("准备完整 MP4 失败：%1").arg(error));
+        fail(QStringLiteral("准备完整 MP4 失败：%1").arg(error));
         return;
+    }
+
+    // 录制期间网络断流重连会让源流时间戳跳变，ffmpeg 转封装会修正跳变，
+    // 使完整 MP4 的时间轴短于按播放列表 EXTINF 累加的时长。后续 ASR 与裁剪
+    // 都以实际 MP4 为时间基准，这里同步修正内存时长并回写数据库，避免列表
+    // 显示、进度估算与裁剪时间轴不一致。
+    qint64 actualDurationMs = 0;
+    if (FfmpegUtils::mediaDurationMs(draftInputPath, &actualDurationMs)
+        && actualDurationMs > 0
+        && qAbs(actualDurationMs - m_sourceDurationMs) > 2000) {
+        qWarning() << "Source duration differs from prepared MP4 timeline:"
+                   << m_sourceDurationMs << "->" << actualDurationMs
+                   << "for source" << source.id;
+        m_sourceDurationMs = actualDurationMs;
+        QString updateError;
+        if (!repository.updateSourceDuration(source.id, actualDurationMs, &updateError)) {
+            qWarning() << "Unable to persist corrected source duration:" << updateError;
+        }
     }
 
     // ---- 响度归一化：直播音量忽大忽小，ASR 与裁剪统一使用归一化后的源 ----
     emit progress(0, QStringLiteral("正在归一化音频响度…"), 0);
     const QString normalizedPath = normalizeSourceAudio(draftInputPath, &error);
     if (normalizedPath.isEmpty()) {
-        emit finished(false, QStringLiteral("音频响度归一化失败：%1").arg(error));
+        fail(QStringLiteral("音频响度归一化失败：%1").arg(error));
         return;
     }
     draftInputPath = normalizedPath;
@@ -1701,7 +1724,7 @@ void LiveClipService::run()
     AsrTranscript transcript;
     if (!ensureTranscript(&repository, draftInputPath,
                           source.localPath, &transcript, &error)) {
-        emit finished(false, error);
+        fail(error);
         return;
     }
 
@@ -1713,7 +1736,7 @@ void LiveClipService::run()
         m_sourceDurationMs > 0 ? m_sourceDurationMs : asrDurationMs);
     const int utteranceCount = int(transcript.utterances.size());
     if (utteranceCount <= 0) {
-        emit finished(false, QStringLiteral("转写结果中没有可用于选片的语句。"));
+        fail(QStringLiteral("转写结果中没有可用于选片的语句。"));
         return;
     }
     int targetTotal = requestedClips > 0 ? requestedClips : autoClips;
@@ -1729,7 +1752,7 @@ void LiveClipService::run()
 
     const QVector<TranscriptChunk> chunks = buildChunks(transcript, targetTotal);
     if (chunks.isEmpty()) {
-        emit finished(false, QStringLiteral("转写结果中没有可用于选片的语句。"));
+        fail(QStringLiteral("转写结果中没有可用于选片的语句。"));
         return;
     }
 
@@ -1798,7 +1821,7 @@ void LiveClipService::run()
         }
     }
     if (selectTasks.isEmpty()) {
-        emit finished(false, QStringLiteral("AI 没有选出可用的切片，请更换提示词后重试。"));
+        fail(QStringLiteral("AI 没有选出可用的切片，请更换提示词后重试。"));
         return;
     }
 
@@ -2176,17 +2199,16 @@ void LiveClipService::run()
         const int safeIndex =
             qBound(0, failedTaskIndex, int(selectStates.size()) - 1);
         const SelectTaskSpec spec = selectStates.at(safeIndex).spec;
-        emit finished(false,
-                      QStringLiteral("第 %1/%2 条成片选片失败（第 %3 段）：%4")
-                          .arg(spec.candidateOrdinal)
-                          .arg(targetTotal)
-                          .arg(spec.chunkIndex + 1)
-                          .arg(selectError));
+        fail(QStringLiteral("第 %1/%2 条成片选片失败（第 %3 段）：%4")
+                 .arg(spec.candidateOrdinal)
+                 .arg(targetTotal)
+                 .arg(spec.chunkIndex + 1)
+                 .arg(selectError));
         return;
     }
 
     if (projects.isEmpty()) {
-        emit finished(false, QStringLiteral("AI 没有选出可用的切片，请更换提示词后重试。"));
+        fail(QStringLiteral("AI 没有选出可用的切片，请更换提示词后重试。"));
         return;
     }
 
@@ -2440,10 +2462,9 @@ void LiveClipService::run()
 
     if (draftFailed) {
         const int safeIndex = qBound(0, failedDraftIndex, int(projects.size()) - 1);
-        emit finished(false,
-                      QStringLiteral("第 %1 条草稿生成失败：%2")
-                          .arg(safeIndex + 1)
-                          .arg(draftError));
+        fail(QStringLiteral("第 %1 条草稿生成失败：%2")
+                 .arg(safeIndex + 1)
+                 .arg(draftError));
         return;
     }
 
@@ -3091,7 +3112,6 @@ QString LiveClipService::resolveDraftInputPath(const MediaSource &source,
     // 复用预览缓存或无损合成一次，后续任务直接复用该文件。
     const QFileInfo playlist(source.localPath);
     const QString dirPath = playlist.absolutePath();
-    const qint64 playlistMs = MediaUtils::hlsPlaylistDurationMs(source.localPath);
     const QString sourceBase =
         QFileInfo(QUrl(source.sourceUri).path()).completeBaseName();
     // 兼容旧版本/外部工具在录制目录里生成的 MP4；标准产物 index.mp4
@@ -3109,17 +3129,9 @@ QString LiveClipService::resolveDraftInputPath(const MediaSource &source,
     }
     candidates << QDir(dirPath).filePath(QStringLiteral("recording.mp4"));
     for (const QString &candidate : candidates) {
-        const QFileInfo info(candidate);
-        if (!info.isFile() || info.size() <= 0
-            || info.lastModified() < playlist.lastModified()) {
-            continue;
-        }
-        qint64 durationMs = 0;
-        if (!FfmpegUtils::mediaDurationMs(candidate, &durationMs) || durationMs <= 0) {
-            continue;
-        }
-        // 中断恢复的录像最后一段可能被截断，允许少一个分片。
-        if (playlistMs > 0 && durationMs + 6000 < playlistMs) {
+        // 中断恢复的录像最后一段可能被截断，允许少一个分片（6000ms）；
+        // 时长偏短但包数与输入一致（时间戳跳变）同样视为完整。
+        if (!FfmpegUtils::recordingMp4IsComplete(candidate, source.localPath, 6000)) {
             continue;
         }
         qInfo() << "Draft clips will be cut from existing MP4:" << candidate;
