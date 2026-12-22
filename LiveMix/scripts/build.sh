@@ -230,6 +230,15 @@ detect_qt() {
             return
         fi
     done
+
+    # Windows Git Bash / MSYS2：Qt 在线安装器默认装在 C:\Qt\<版本>\msvc2022_64。
+    for candidate in /c/Qt/6.12*/msvc2022_64 "$HOME"/Qt/6.12*/msvc2022_64 \
+                     /c/Qt/6.*/msvc2022_64 "$HOME"/Qt/6.*/msvc2022_64; do
+        if is_qt_prefix "$candidate"; then
+            QT_PREFIX="$candidate"
+            return
+        fi
+    done
 }
 
 command -v cmake >/dev/null 2>&1 || fail "未找到 cmake，请先安装 CMake 3.21+"
@@ -250,7 +259,12 @@ fi
 
 configure_args=(-S "$ROOT_DIR" -B "$BUILD_DIR" "-DCMAKE_BUILD_TYPE=$BUILD_TYPE")
 if [ -n "$QT_PREFIX" ]; then
-    configure_args+=("-DCMAKE_PREFIX_PATH=$QT_PREFIX")
+    # Git Bash 下的 /c/... 路径需要转换成 CMake 能识别的 C:/... 形式。
+    cmake_qt_prefix="$QT_PREFIX"
+    if command -v cygpath >/dev/null 2>&1; then
+        cmake_qt_prefix="$(cygpath -m "$cmake_qt_prefix" 2>/dev/null || printf '%s' "$QT_PREFIX")"
+    fi
+    configure_args+=("-DCMAKE_PREFIX_PATH=$cmake_qt_prefix")
 fi
 if [ -n "$FFMPEG_DIR" ]; then
     configure_args+=("-DLIVEMIX_FFMPEG_DIR=$FFMPEG_DIR")
@@ -292,15 +306,20 @@ case "$(uname -s)" in
     *)
         for candidate in \
             "$BUILD_DIR/LiveMixStudio" \
+            "$BUILD_DIR/LiveMixStudio.exe" \
             "$BUILD_DIR/$BUILD_TYPE/LiveMixStudio" \
-            "$BUILD_DIR/Release/LiveMixStudio"; do
+            "$BUILD_DIR/$BUILD_TYPE/LiveMixStudio.exe" \
+            "$BUILD_DIR/Release/LiveMixStudio" \
+            "$BUILD_DIR/Release/LiveMixStudio.exe"; do
             if [ -x "$candidate" ]; then
                 BIN_PATH="$candidate"
                 break
             fi
         done
         if [ -z "$BIN_PATH" ]; then
-            BIN_PATH="$(find "$BUILD_DIR" -maxdepth 4 -type f -name LiveMixStudio -perm -111 -print -quit 2>/dev/null || true)"
+            BIN_PATH="$(find "$BUILD_DIR" -maxdepth 4 -type f \
+                \( -name LiveMixStudio -o -name LiveMixStudio.exe \) \
+                -perm -111 -print -quit 2>/dev/null || true)"
         fi
         ;;
 esac
@@ -328,6 +347,19 @@ if [ "$RUN" -eq 1 ]; then
         info "启动 LiveMix Studio"
         open "$APP_PATH"
     elif [ -n "$BIN_PATH" ]; then
+        case "$(uname -s)" in
+            MINGW*|MSYS*|CYGWIN*)
+                # Windows 调试版直接链接 Qt 动态库：把 Qt 的 bin 目录加入 PATH，
+                # 否则后台启动会因找不到 Qt6Cored.dll 等运行库立即退出、没有窗口。
+                if [ -n "$QT_PREFIX" ]; then
+                    qt_bin="$QT_PREFIX/bin"
+                    if command -v cygpath >/dev/null 2>&1; then
+                        qt_bin="$(cygpath -u "$qt_bin" 2>/dev/null || printf '%s' "$qt_bin")"
+                    fi
+                    export PATH="$qt_bin:$PATH"
+                fi
+                ;;
+        esac
         info "启动 LiveMix Studio"
         nohup "$BIN_PATH" >/dev/null 2>&1 &
     else
