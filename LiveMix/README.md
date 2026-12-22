@@ -427,29 +427,27 @@ DMG 脚本会自动构建 Release 版本、部署 Qt 框架与插件、把 `ffmp
 需要 macOS、Xcode Command Line Tools 和 `macdeployqt`。默认使用 ad-hoc 签名，适合本地安装；
 正式对外分发建议使用 Developer ID 签名并完成 Apple 公证。
 
-### 清理客户端测试环境（macOS）
+### 清理本地测试数据（macOS）
 
-用于真实测试全新安装和升级流程。脚本会退出正在运行的应用，清理已安装的
-`/Applications/LiveMixStudio.app`、`build/` 与 `build-dmg/` 中的本地构建应用包、
-缓存、日志、更新临时文件、开机启动项与本地配置/数据库；录制视频
-（`~/Movies/LiveMix/Recordings`）和导出成片始终保留。
+用于真实测试全新安装和升级流程。脚本会退出正在运行的应用，清理客户端运行时
+产生的缓存、日志、更新临时文件、开机启动项、偏好设置；默认保留本地数据库和
+配置（与 `--keep-data` 效果相同），传入 `--clean-data` 时再连同本地数据一起清理。
+不处理应用包、构建产物和安装包。录制视频（`~/Movies/LiveMix/Recordings`）
+和导出成片始终保留。
 
 ```bash
-# 交互确认后清理（删除本地数据前会提示）
+# 默认：交互确认后清理缓存与日志，保留本地数据库/配置
 ./scripts/clean-client.sh
 
-# 全部清理，不询问
-./scripts/clean-client.sh --yes
+# 连同本地数据库/配置一起清理（会提示确认）
+./scripts/clean-client.sh --clean-data
 
-# 只清理应用与缓存，保留本地数据库/配置
-./scripts/clean-client.sh --keep-data
+# 不询问，清理缓存与日志，保留本地数据库/配置
+./scripts/clean-client.sh --yes
 
 # 预览将清理的内容
 ./scripts/clean-client.sh --dry-run
 ```
-
-可选参数：`--keep-app` 保留已安装应用，`--clean-build` 同时删除 `build/` 与
-`build-dmg/`（保留 `dist/` 中的 DMG）。
 
 ### 打包 Windows 安装包
 
@@ -519,7 +517,7 @@ cmake --build build --config Release
 │   ├── build.ps1                    # Windows PowerShell 构建逻辑
 │   ├── build.bat                    # Windows 双击入口
 │   ├── pack-macos.sh                # macOS DMG 打包
-│   ├── clean-client.sh              # macOS 干净客户端测试环境清理
+│   ├── clean-client.sh              # macOS 本地测试数据清理
 │   ├── fetch-ffmpeg.sh              # 下载 macOS 静态 FFmpeg
 │   ├── fetch-ffmpeg.ps1             # 下载 Windows 静态 FFmpeg
 │   ├── LiveMixStudio.nsi            # NSIS 安装包模板

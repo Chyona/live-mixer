@@ -1,57 +1,49 @@
 #!/usr/bin/env bash
 #
-# LiveMix Studio — macOS 干净客户端环境清理脚本。
+# LiveMix Studio — macOS 本地测试数据清理脚本。
 #
-# 用于在本地真实测试「全新安装」与「升级」流程：清理已安装应用、缓存、日志、
-# 本地配置和数据库，让下一次启动等同于新用户首次安装；录制视频和用户成片
-# 始终保留，不被触碰。
+# 只清理开发/测试运行客户端过程中产生的本地数据与缓存，让下一次启动等同于
+# 新用户首次安装；不处理应用包、构建产物或安装包。录制视频和用户成片始终保留。
 #
 # Examples:
 #   ./scripts/clean-client.sh
-#   ./scripts/clean-client.sh --yes
-#   ./scripts/clean-client.sh --keep-data
-#   ./scripts/clean-client.sh --clean-build
+#   ./scripts/clean-client.sh --clean-data
 #   ./scripts/clean-client.sh --dry-run
 #
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-
 ASSUME_YES=0
-KEEP_DATA=0
-KEEP_APP=0
-CLEAN_BUILD=0
+KEEP_DATA=1
 DRY_RUN=0
 
 usage() {
     cat <<'EOF'
-LiveMix Studio 干净客户端环境清理脚本（macOS）
+LiveMix Studio 本地测试数据清理脚本（macOS）
 
 用法:
   ./scripts/clean-client.sh [选项]
 
 清理内容:
-  1. 已安装的 /Applications/LiveMixStudio.app，以及 build/、build-dmg/ 中的
-     本地开发/打包应用包（避免系统按同一 Bundle ID 打开旧版本；可用
-     --keep-app 保留）
-  2. 应用缓存、日志、更新临时文件、开机启动项、已保存窗口状态
-  3. 本地数据（数据库、配置、设备标识、历史记录）——必须删除才能模拟
-     全新用户，执行前会提示确认；录制视频与导出成片始终保留
+  默认（与 --keep-data 效果相同）清理应用运行数据，并保留本地数据：
+  1. 应用运行数据：缓存、日志、偏好设置、开机启动项、已保存窗口状态、
+     更新临时文件
+  2. 本地数据（数据库、配置、设备标识、历史记录）默认保留；传入
+     --clean-data 时一并清理，执行前会提示确认
+
+录制视频与用户成片（Recordings、Exports、口播成片、数字人口播、混剪成片、
+剪映草稿等）始终保留。
 
 选项:
-  -y, --yes          不交互确认，执行全部清理
-  --keep-data        保留本地数据（数据库、配置、设备标识、历史记录）
-  --keep-app         保留已安装应用及本地构建中的应用包
-  --clean-build      同时删除编译产物 build/ 与 build-dmg/（保留 dist/ 安装包）
+  -y, --yes          不交互确认，执行清理
+  --keep-data        保留本地数据（默认行为）
+  --clean-data       同时清理本地数据（数据库、配置、设备标识、历史记录）
   --dry-run          仅列出将会清理的内容，不执行任何删除
   -h, --help         显示帮助
 
 示例:
-  ./scripts/clean-client.sh                 # 交互确认后清理
-  ./scripts/clean-client.sh --yes           # 全部清理，不询问
-  ./scripts/clean-client.sh --keep-data     # 保留本地数据，仅清理应用与缓存
-  ./scripts/clean-client.sh --clean-build   # 连同编译产物一起清理
+  ./scripts/clean-client.sh                 # 交互确认后清理缓存与日志，保留本地数据
+  ./scripts/clean-client.sh --clean-data    # 连同本地数据一起清理（会提示确认）
+  ./scripts/clean-client.sh --yes           # 不询问，清理缓存与日志，保留本地数据
   ./scripts/clean-client.sh --dry-run       # 预览将清理哪些内容
 EOF
 }
@@ -77,11 +69,8 @@ while [ "$#" -gt 0 ]; do
         --keep-data)
             KEEP_DATA=1
             ;;
-        --keep-app)
-            KEEP_APP=1
-            ;;
-        --clean-build)
-            CLEAN_BUILD=1
+        --clean-data)
+            KEEP_DATA=0
             ;;
         --dry-run)
             DRY_RUN=1
@@ -154,26 +143,7 @@ find_app_pids() {
 # 收集清理目标
 # ---------------------------------------------------------------------------
 
-# 应用程序包（可用 --keep-app 保留）。
-# 开发构建 build/LiveMixStudio.app 与打包暂存 build-dmg/LiveMixStudio.app
-# 使用同一个 Bundle ID，会被 macOS LaunchServices 注册；不清理的话，
-# 安装到 /Applications 之前 Spotlight/启动台/IDE 可能打开旧的开发版本。
-APP_TARGETS=()
-if [ "$KEEP_APP" -eq 0 ]; then
-    for path in \
-        "/Applications/LiveMixStudio.app" \
-        "/Applications/LiveMixStudio.app.old" \
-        "/Applications/LiveMixStudio.app.updating" \
-        "$HOME_DIR/Applications/LiveMixStudio.app" \
-        "$ROOT_DIR/build/LiveMixStudio.app" \
-        "$ROOT_DIR/build-dmg/LiveMixStudio.app"; do
-        if path_exists "$path"; then
-            APP_TARGETS+=("$path")
-        fi
-    done
-fi
-
-# 缓存、日志、偏好设置、开机启动项等非用户数据（始终清理）
+# 缓存、日志、偏好设置、开机启动项等运行数据（始终清理）
 STATE_TARGETS=()
 for path in \
     "$CACHE_PARENT" \
@@ -194,14 +164,13 @@ for path in \
     fi
 done
 
-# 更新/打包过程可能遗留的临时目录
+# 应用自动更新/安装时可能遗留的临时目录
 TEMP_TARGETS=()
 while IFS= read -r path; do
     [ -n "$path" ] && TEMP_TARGETS+=("$path")
 done < <(
     find /tmp "${TMPDIR:-/tmp}" -maxdepth 1 \
-        \( -name 'livemix-update-*' -o -name 'livemix-mount-*' \
-           -o -name 'livemix-dmg.*' -o -name 'livemix-ffmpeg.*' \) \
+        \( -name 'livemix-update-*' -o -name 'livemix-mount-*' \) \
         2>/dev/null
 )
 
@@ -218,15 +187,6 @@ if [ "$KEEP_DATA" -eq 0 ]; then
     done
 fi
 
-BUILD_TARGETS=()
-if [ "$CLEAN_BUILD" -eq 1 ]; then
-    for path in "$ROOT_DIR/build" "$ROOT_DIR/build-dmg"; do
-        if path_exists "$path"; then
-            BUILD_TARGETS+=("$path")
-        fi
-    done
-fi
-
 # 始终保留的路径（仅用于展示）
 PRESERVED_PATHS=(
     "$HOME_DIR/Movies/LiveMix/Recordings"
@@ -236,7 +196,6 @@ PRESERVED_PATHS=(
     "$HOME_DIR/Movies/LiveMix/混剪成片"
     "$HOME_DIR/Movies/LiveMix/CapDraft"
     "$HOME_DIR/Movies/JianyingPro"
-    "$ROOT_DIR/dist"
 )
 
 print_paths() {
@@ -252,7 +211,7 @@ print_paths() {
     done
 }
 
-printf 'LiveMix Studio 干净客户端环境清理\n'
+printf 'LiveMix Studio 本地测试数据清理\n'
 printf '数据根目录: %s\n' "$HOME_DIR"
 
 # ---------------------------------------------------------------------------
@@ -288,16 +247,7 @@ fi
 # ---------------------------------------------------------------------------
 
 info "将清理以下内容"
-if [ "${#APP_TARGETS[@]}" -gt 0 ]; then
-    printf ' [应用包（已安装及本地构建）]\n'
-    print_paths "${APP_TARGETS[@]}"
-elif [ "$KEEP_APP" -eq 1 ]; then
-    printf ' [应用包（已安装及本地构建）]\n  已按 --keep-app 保留\n'
-else
-    printf ' [应用包（已安装及本地构建）]\n  （无）\n'
-fi
-
-printf ' [缓存 / 日志 / 偏好设置 / 临时文件]\n'
+printf ' [运行缓存 / 日志 / 偏好设置 / 临时文件]\n'
 if [ "${#STATE_TARGETS[@]}" -gt 0 ]; then
     print_paths "${STATE_TARGETS[@]}"
 fi
@@ -310,22 +260,13 @@ fi
 
 printf ' [本地数据]\n'
 if [ "$KEEP_DATA" -eq 1 ]; then
-    printf '  已按 --keep-data 保留（数据库、配置、设备标识、历史记录）\n'
+    printf '  默认保留（数据库、配置、设备标识、历史记录）；使用 --clean-data 可一并清理\n'
 elif [ "${#DATA_TARGETS[@]}" -gt 0 ]; then
     printf '  以下为本地数据（数据库、配置、设备标识、历史记录），\n'
     printf '  必须删除才能模拟全新用户首次安装：\n'
     print_paths "${DATA_TARGETS[@]}"
 else
     printf '  （无）\n'
-fi
-
-if [ "$CLEAN_BUILD" -eq 1 ]; then
-    printf ' [编译产物]\n'
-    if [ "${#BUILD_TARGETS[@]}" -gt 0 ]; then
-        print_paths "${BUILD_TARGETS[@]}"
-    else
-        printf '  （无）\n'
-    fi
 fi
 
 printf ' [始终保留]\n'
@@ -376,15 +317,6 @@ remove_empty_parent() {
     fi
 }
 
-info "清理应用包"
-if [ "${#APP_TARGETS[@]}" -gt 0 ]; then
-    for path in "${APP_TARGETS[@]}"; do
-        remove_path "$path" || true
-    done
-else
-    printf '  无需清理\n'
-fi
-
 info "清理缓存、日志与临时文件"
 if [ "${#STATE_TARGETS[@]}" -gt 0 ]; then
     for path in "${STATE_TARGETS[@]}"; do
@@ -407,14 +339,10 @@ fi
 if [ "${#STATE_TARGETS[@]}" -eq 0 ] && [ "${#TEMP_TARGETS[@]}" -eq 0 ]; then
     printf '  无需清理\n'
 fi
-if [ "$KEEP_DATA" -eq 0 ]; then
-    remove_empty_parent "$APP_SUPPORT_PARENT"
-    remove_empty_parent "$CONFIG_PARENT"
-fi
 
 info "清理本地数据"
 if [ "$KEEP_DATA" -eq 1 ]; then
-    printf '  已按 --keep-data 保留\n'
+    printf '  默认保留（使用 --clean-data 可一并清理）\n'
 elif [ "${#DATA_TARGETS[@]}" -gt 0 ]; then
     for path in "${DATA_TARGETS[@]}"; do
         remove_path "$path" || true
@@ -425,29 +353,5 @@ else
     printf '  无需清理\n'
 fi
 
-if [ "$CLEAN_BUILD" -eq 1 ]; then
-    info "清理编译产物"
-    if [ "${#BUILD_TARGETS[@]}" -gt 0 ]; then
-        for path in "${BUILD_TARGETS[@]}"; do
-            remove_path "$path" || true
-        done
-    else
-        printf '  无需清理\n'
-    fi
-fi
-
 info "清理完成"
 printf '录制视频与用户成片已保留，未做任何改动。\n'
-if [ -d "$ROOT_DIR/dist" ]; then
-    dmg_count=0
-    for dmg in "$ROOT_DIR/dist"/*.dmg; do
-        [ -f "$dmg" ] || continue
-        dmg_count=$((dmg_count + 1))
-        printf '可用安装包: %s\n' "$dmg"
-    done
-    if [ "$dmg_count" -eq 0 ]; then
-        printf 'dist/ 中没有 DMG，可运行 ./scripts/pack-macos.sh 重新打包。\n'
-    fi
-else
-    printf 'dist/ 中没有 DMG，可运行 ./scripts/pack-macos.sh 重新打包。\n'
-fi
