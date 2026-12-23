@@ -1,9 +1,12 @@
 // 文件作用：应用入口，初始化日志、主题与主窗口，并处理开发预览参数。
 #include "app/ApplicationStyle.h"
 #include "app/MainWindow.h"
+#include "core/AppConfig.h"
 #include "core/CrashHandler.h"
 #include "core/Logger.h"
 #include "oral/OralAdmissionsCli.h"
+#include "services/TelemetryService.h"
+#include "services/UpdateService.h"
 #include "ui/Icons.h"
 
 #include <QAbstractButton>
@@ -117,11 +120,23 @@ int main(int argc, char *argv[])
                                       parser.isSet(oralDraftOnlyOption));
     }
 
-    MainWindow window;
     const bool previewMode = parser.isSet(pageOption) || parser.isSet(modalOption)
         || parser.isSet(fullscreenOption) || parser.isSet(pipelineStepOption)
         || parser.isSet(clickOption) || parser.isSet(scrollBottomOption)
         || parser.isSet(screenshotOption) || parser.isSet(localFileOption);
+
+    // 上次启动时已在后台下载好的更新包：在创建主窗口前静默安装并退出当前进程，
+    // 由安装器/升级脚本替换应用后启动新版本；开发预览模式跳过以免误替换。
+    if (!previewMode && UpdateService::instance().hasPendingUpdate()) {
+        ConfigStore startupConfig;
+        startupConfig.load();
+        Telemetry::start(&startupConfig);
+        if (UpdateService::instance().installPendingUpdate()) {
+            return 0;
+        }
+    }
+
+    MainWindow window;
     window.initializeBackgroundServices(!previewMode);
     window.setPreviewLocalFile(parser.value(localFileOption));
     if (parser.isSet(pageOption)) {
