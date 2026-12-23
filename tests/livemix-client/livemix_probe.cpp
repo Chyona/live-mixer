@@ -1,0 +1,147 @@
+// LiveMix 客户端进程级测试探针（仅测试使用，不修改 LiveMix 源码）。
+//
+// 由 tst_livemix_process 以子进程方式调用，用于验证真实信号 / abort / terminate /
+// qFatal 崩溃兜底、日志落盘与轮转、设备指纹生成与损坏修复。
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QString>
+#include <QStringList>
+#include <QThread>
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <set>
+#include <stdexcept>
+#include <vector>
+
+#include "core/ClientIdentity.h"
+#include "core/CrashHandler.h"
+#include "core/Logger.h"
+
+#include "TestIdentity.h"
+
+namespace {
+
+void printLine(const QString &key, const QString &value)
+{
+    const QByteArray line = key.toUtf8() + '=' + value.toUtf8() + '\n';
+    std::fwrite(line.constData(), 1, static_cast<size_t>(line.size()), stdout);
+    std::fflush(stdout);
+}
+
+void installLoggingAndCrash()
+{
+    Logger::install();
+    CrashHandler::install();
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    app.setOrganizationName(livemixTestOrg());
+    app.setApplicationName(livemixTestApp());
+    app.setApplicationVersion(QStringLiteral("2.1.7"));
+
+    const QString mode = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+    if (mode == QLatin1String("logger-basic")) {
+        const bool installed = Logger::install();
+        printLine(QStringLiteral("INSTALL_OK"), installed ? QStringLiteral("1") : QStringLiteral("0"));
+        printLine(QStringLiteral("LOG_DIR"), Logger::logDirectory());
+        qInfo().noquote() << QStringLiteral("probe-line-1 中文");
+        qWarning().noquote() << QStringLiteral("probe-line-2");
+        const QString recent = Logger::recentLog(4096);
+        printLine(QStringLiteral("RECENT_OK"), recent.contains(QStringLiteral("probe-line-1 中文"))
+                                                 && recent.contains(QStringLiteral("probe-line-2"))
+                                             ? QStringLiteral("1")
+                                             : QStringLiteral("0"));
+        const QString bounded = Logger::recentLog(40);
+        printLine(QStringLiteral("BOUNDED_OK"),
+                  bounded.toUtf8().size() <= 40 ? QStringLiteral("1") : QStringLiteral("0"));
+        printLine(QStringLiteral("ZERO_OK"),
+                  Logger::recentLog(0).isEmpty() && Logger::recentLog(-5).isEmpty()
+                      ? QStringLiteral("1")
+                      : QStringLiteral("0"));
+        return 0;
+    }
+    if (mode == QLatin1String("logger-bad-dir")) {
+        const bool installed = Logger::install();
+        printLine(QStringLiteral("INSTALL_OK"), installed ? QStringLiteral("1") : QStringLiteral("0"));
+        qWarning().noquote() << QStringLiteral("no-dir-recent-line");
+        printLine(QStringLiteral("RECENT_OK"),
+                  Logger::recentLog(4096).contains(QStringLiteral("no-dir-recent-line"))
+                      ? QStringLiteral("1")
+                      : QStringLiteral("0"));
+        return 0;
+    }
+    if (mode == QLatin1String("logger-fatal")) {
+        Logger::install();
+        Logger::setFatalHook([](const QString &message) {
+            const QString path = qEnvironmentVariable("PROBE_HOOK_FILE");
+            QFile file(path);
+            if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                file.write(message.toUtf8());
+                file.flush();
+            }
+        });
+        qFatal("fatal-boom-xyz");
+    }
+    if (mode == QLatin1String("identity-clean")) {
+        printLine(QStringLiteral("FINGERPRINT"), ClientIdentity::fingerprint());
+        return 0;
+    }
+    if (mode == QLatin1String("identity-concurrent")) {
+        constexpr int kThreads = 8;
+        QStringList values(kThreads);
+        std::vector<QThread *> threads;
+        for (int i = 0; i < kThreads; ++i) {
+            QThread *thread = QThread::create([&, i] {
+                values[i] = ClientIdentity::fingerprint();
+            });
+            threads.push_back(thread);
+            thread->start();
+        }
+        for (QThread *thread : threads) {
+            thread->wait();
+            delete thread;
+        }
+        QString first = values.first();
+        bool allSame = true;
+        for (const QString &value : values) {
+            if (value != first) {
+                allSame = false;
+            }
+        }
+        printLine(QStringLiteral("UNIQUE_COUNT"), allSame ? QStringLiteral("1") : QStringLiteral("2"));
+        printLine(QStringLiteral("FINGERPRINT"), first);
+        return 0;
+    }
+    if (mode == QLatin1String("crash-segv") || mode == QLatin1String("crash-abort")) {
+        installLoggingAndCrash();
+        qInfo().noquote() << QStringLiteral("probe-before-crash");
+        if (mode == QLatin1String("crash-segv")) {
+            ::raise(SIGSEGV);
+        } else {
+            ::abort();
+        }
+        return 0;
+    }
+    if (mode == QLatin1String("crash-terminate")) {
+        installLoggingAndCrash();
+        qInfo().noquote() << QStringLiteral("probe-before-terminate");
+        throw std::runtime_error("uncaught exception for test");
+    }
+    if (mode == QLatin1String("crash-fatal")) {
+        installLoggingAndCrash();
+        qInfo().noquote() << QStringLiteral("before-fatal-log-line-中文");
+        qFatal("fatal-crash-message");
+    }
+    std::fprintf(stderr, "unknown probe mode: %s\n", qPrintable(mode));
+    return 2;
+}

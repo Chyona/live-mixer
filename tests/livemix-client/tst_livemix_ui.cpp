@@ -1,0 +1,307 @@
+// LiveMix 客户端 offscreen UI 状态测试（Qt Test + offscreen 平台）。
+//
+// 覆盖：ModalCard 展开状态与信号；VideoPreviewCard 的全屏/还原按钮状态与提示、
+// 媒体状态 InvalidMedia / 权限错误 / 通用播放失败的状态与禁用控制条、
+// 播放结束保留末帧蒙层与重播状态恢复。
+// 为稳定验证播放器状态机，测试仅在本编译单元内通过访问宏读取控件/状态成员，
+// 不修改 LiveMix 源码；所有控件在 QT_QPA_PLATFORM=offscreen 下构造，不依赖真实显示。
+
+#include <QtTest>
+#include <QAbstractButton>
+#include <QApplication>
+#include <QByteArray>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QGraphicsItem>
+#include <QGraphicsPixmapItem>
+#include <QGraphicsScene>
+#include <QGraphicsView>
+#include <QImage>
+#include <QLabel>
+#include <QMediaPlayer>
+#include <QProcess>
+#include <QSlider>
+#include <QStandardPaths>
+#include <QString>
+#include <QTemporaryDir>
+#include <QVideoFrame>
+
+#include "media/FfmpegLocator.h"
+#include "ui/Controls.h"
+#include "ui/Overlays.h"
+
+#define private public
+#include "ui/VideoPreview.h"
+#undef private
+
+#include "TestIdentity.h"
+
+namespace {
+
+
+void cleanTestPaths()
+{
+    for (QStandardPaths::StandardLocation location :
+         {QStandardPaths::AppConfigLocation, QStandardPaths::CacheLocation,
+          QStandardPaths::AppDataLocation}) {
+        const QString path = QStandardPaths::writableLocation(location);
+        if (!path.isEmpty() && path.contains(livemixTestOrg())) {
+            QDir(path).removeRecursively();
+        }
+    }
+}
+
+} // namespace
+
+class TestLiveMixUi : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+    void cleanupTestCase();
+
+    void modalCardExpandsAndEmitsSignal();
+    void videoPreviewExpansionUpdatesControls();
+    void videoPreviewInvalidMediaShowsErrorAndDisablesControls();
+    void videoPreviewPermissionErrorShowsHint();
+    void videoPreviewPlaybackErrorShowsMessage();
+    void videoPreviewEndedStateAndReplayReset();
+
+private:
+    QTemporaryDir *m_dir = nullptr;
+    QString m_videoPath;
+};
+
+void TestLiveMixUi::initTestCase()
+{
+    QCoreApplication::setOrganizationName(livemixTestOrg());
+    QCoreApplication::setApplicationName(livemixTestApp());
+    QCoreApplication::setApplicationVersion(QStringLiteral("2.1.7"));
+    cleanTestPaths();
+    m_dir = new QTemporaryDir();
+    QVERIFY(m_dir->isValid());
+
+    const QString ffmpeg = FfmpegLocator::ffmpegPath();
+    if (ffmpeg.isEmpty()) {
+        qWarning("未找到 ffmpeg，使用占位视频路径");
+        m_videoPath = m_dir->filePath(QStringLiteral("placeholder.mp4"));
+        return;
+    }
+    m_videoPath = m_dir->filePath(QStringLiteral("preview-2s.mp4"));
+    QProcess process;
+    process.start(ffmpeg, {
+        QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+        QStringLiteral("-loglevel"), QStringLiteral("error"),
+        QStringLiteral("-f"), QStringLiteral("lavfi"),
+        QStringLiteral("-i"), QStringLiteral("testsrc=size=160x120:rate=15"),
+        QStringLiteral("-f"), QStringLiteral("lavfi"),
+        QStringLiteral("-i"), QStringLiteral("sine=frequency=440:sample_rate=44100"),
+        QStringLiteral("-t"), QStringLiteral("2"),
+        QStringLiteral("-c:v"), QStringLiteral("libx264"),
+        QStringLiteral("-preset"), QStringLiteral("ultrafast"),
+        QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+        QStringLiteral("-c:a"), QStringLiteral("aac"),
+        QStringLiteral("-shortest"), m_videoPath,
+    });
+    if (!process.waitForFinished(30000) || process.exitStatus() != QProcess::NormalExit
+        || process.exitCode() != 0 || !QFileInfo::exists(m_videoPath)) {
+        qWarning() << "生成测试视频失败：" << process.readAllStandardError();
+        m_videoPath = m_dir->filePath(QStringLiteral("placeholder.mp4"));
+    }
+}
+
+void TestLiveMixUi::cleanupTestCase()
+{
+    cleanTestPaths();
+    delete m_dir;
+    m_dir = nullptr;
+}
+
+void TestLiveMixUi::modalCardExpandsAndEmitsSignal()
+{
+    ModalCard card(QStringLiteral("标题"), 800);
+    QVERIFY(!card.isExpandable());
+    card.setExpandable(true);
+    QVERIFY(card.isExpandable());
+    QVERIFY(!card.isExpanded());
+    QSignalSpy spy(&card, &ModalCard::expandedChanged);
+
+    card.setExpanded(true);
+    QVERIFY(card.isExpanded());
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toBool(), true);
+    // 重复设置同一状态不应重复发信号。
+    card.setExpanded(true);
+    QCOMPARE(spy.count(), 1);
+
+    card.setExpanded(false);
+    QVERIFY(!card.isExpanded());
+    QCOMPARE(spy.count(), 2);
+    QCOMPARE(spy.at(1).at(0).toBool(), false);
+
+    // 不允许展开的卡片忽略 setExpanded。
+    ModalCard fixed(QStringLiteral("固定"), 600);
+    fixed.setExpanded(true);
+    QVERIFY(!fixed.isExpanded());
+    QCOMPARE(fixed.preferredWidth(), 600);
+}
+
+void TestLiveMixUi::videoPreviewExpansionUpdatesControls()
+{
+    VideoPreviewCard card(QStringLiteral("预览"), m_videoPath);
+    QVERIFY(card.isExpandable());
+    QVERIFY(!card.shadowEnabled());
+    QVERIFY(card.m_expandButton != nullptr);
+    QCOMPARE(card.m_expandButton->text(), QStringLiteral("全屏预览"));
+    QVERIFY(card.m_expandButton->toolTip().contains(QStringLiteral("全屏预览")));
+    QCOMPARE(card.m_expandButton->accessibleName(), QStringLiteral("全屏预览"));
+    QVERIFY(card.m_videoHost != nullptr);
+    QCOMPARE(card.m_videoHost->height(), 441);
+
+    QSignalSpy spy(&card, &ModalCard::expandedChanged);
+    card.setExpanded(true);
+    QVERIFY(card.isExpanded());
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(card.m_expandButton->text(), QStringLiteral("退出全屏"));
+    QVERIFY2(card.m_expandButton->toolTip().contains(QStringLiteral("退出全屏")),
+             qPrintable(card.m_expandButton->toolTip()));
+    QVERIFY2(card.m_expandButton->accessibleName().contains(QStringLiteral("退出全屏")),
+             qPrintable(card.m_expandButton->accessibleName()));
+    QVERIFY(card.m_videoHost->minimumHeight() == 180);
+    QVERIFY(card.m_videoHost->maximumHeight() > 10000);
+    QCOMPARE(card.m_videoHost->sizePolicy().verticalPolicy(), QSizePolicy::Expanding);
+
+    card.setExpanded(false);
+    QVERIFY(!card.isExpanded());
+    QCOMPARE(spy.count(), 2);
+    QCOMPARE(card.m_expandButton->text(), QStringLiteral("全屏预览"));
+    QVERIFY(card.m_expandButton->toolTip().contains(QStringLiteral("全屏预览")));
+    QCOMPARE(card.m_videoHost->height(), 441);
+    QCOMPARE(card.m_videoHost->maximumHeight(), 441);
+    QCOMPARE(card.m_videoHost->sizePolicy().verticalPolicy(), QSizePolicy::Preferred);
+
+    // 点击按钮与按 F / 双击视频共用 toggleExpanded。
+    QTest::mouseClick(card.m_expandButton, Qt::LeftButton);
+    QVERIFY(card.isExpanded());
+    QTest::mouseClick(card.m_expandButton, Qt::LeftButton);
+    QVERIFY(!card.isExpanded());
+}
+
+void TestLiveMixUi::videoPreviewInvalidMediaShowsErrorAndDisablesControls()
+{
+    const QString missing = m_dir->filePath(QStringLiteral("missing-video.mp4"));
+    VideoPreviewCard card(QStringLiteral("缺失"), missing);
+    QVERIFY(card.m_player != nullptr);
+    QVERIFY(card.m_status != nullptr);
+    QVERIFY(card.m_playButton != nullptr);
+    QVERIFY(card.m_slider != nullptr);
+    QVERIFY(card.m_playButton->isEnabled());
+
+    const bool invoked = QMetaObject::invokeMethod(
+        card.m_player, "mediaStatusChanged", Qt::DirectConnection,
+        Q_ARG(QMediaPlayer::MediaStatus, QMediaPlayer::InvalidMedia));
+    QVERIFY(invoked);
+    QCoreApplication::processEvents();
+    QVERIFY(card.m_error);
+    QVERIFY2(card.m_status->text().contains(QStringLiteral("无法播放该视频")),
+             qPrintable(card.m_status->text()));
+    QVERIFY(!card.m_playButton->isEnabled());
+    QVERIFY(!card.m_slider->isEnabled());
+    // 出错后点击播放按钮不会触发播放。
+    QTest::mouseClick(card.m_playButton, Qt::LeftButton);
+    QVERIFY(card.m_error);
+}
+
+void TestLiveMixUi::videoPreviewPermissionErrorShowsHint()
+{
+    const QString missing = m_dir->filePath(QStringLiteral("denied-video.mp4"));
+    VideoPreviewCard card(QStringLiteral("权限"), missing);
+    QVERIFY(card.m_player != nullptr);
+    const bool invoked = QMetaObject::invokeMethod(
+        card.m_player, "errorOccurred", Qt::DirectConnection,
+        Q_ARG(QMediaPlayer::Error, QMediaPlayer::ResourceError),
+        Q_ARG(QString, QStringLiteral("Operation not permitted")));
+    QVERIFY(invoked);
+    QCoreApplication::processEvents();
+    QVERIFY(card.m_error);
+    QVERIFY(card.m_permissionError);
+    QVERIFY2(card.m_status->text().contains(QStringLiteral("无法读取视频")),
+             qPrintable(card.m_status->text()));
+    QVERIFY2(card.m_status->text().contains(QStringLiteral("完全磁盘访问权限")),
+             qPrintable(card.m_status->text()));
+    QVERIFY(!card.m_playButton->isEnabled());
+}
+
+void TestLiveMixUi::videoPreviewPlaybackErrorShowsMessage()
+{
+    const QString missing = m_dir->filePath(QStringLiteral("broken-video.mp4"));
+    VideoPreviewCard card(QStringLiteral("失败"), missing);
+    QVERIFY(card.m_player != nullptr);
+    const bool invoked = QMetaObject::invokeMethod(
+        card.m_player, "errorOccurred", Qt::DirectConnection,
+        Q_ARG(QMediaPlayer::Error, QMediaPlayer::FormatError),
+        Q_ARG(QString, QStringLiteral("decoder error 42")));
+    QVERIFY(invoked);
+    QCoreApplication::processEvents();
+    QVERIFY(card.m_error);
+    QVERIFY(!card.m_permissionError);
+    QVERIFY2(card.m_status->text().contains(QStringLiteral("播放失败")),
+             qPrintable(card.m_status->text()));
+    QVERIFY2(card.m_status->text().contains(QStringLiteral("decoder error 42")),
+             qPrintable(card.m_status->text()));
+    QVERIFY(!card.m_playButton->isEnabled());
+}
+
+void TestLiveMixUi::videoPreviewEndedStateAndReplayReset()
+{
+    VideoPreviewCard card(QStringLiteral("播放"), m_videoPath);
+    QVERIFY(card.m_player != nullptr);
+    QVERIFY(card.m_replayOverlay != nullptr);
+    QVERIFY(card.m_endFrameItem != nullptr);
+    QVERIFY(!card.m_ended);
+    QVERIFY(!card.m_replayOverlay->isVisible());
+
+    // 先处理构造阶段排队的加载/播放定时器，避免其异步播放状态覆盖结束态。
+    QCoreApplication::processEvents();
+    // 媒体状态 EndOfMedia 触发结束态：保留画面并显示居中重播入口。
+    const bool invoked = QMetaObject::invokeMethod(
+        card.m_player, "mediaStatusChanged", Qt::DirectConnection,
+        Q_ARG(QMediaPlayer::MediaStatus, QMediaPlayer::EndOfMedia));
+    QVERIFY(invoked);
+    QVERIFY(card.m_ended);
+    QVERIFY(card.m_replayOverlay->isVisible());
+    QCOMPARE(card.m_replayOverlay->toolTip(), QStringLiteral("点击重新播放"));
+    QCOMPARE(card.m_playButton->text(), QStringLiteral("播放预览"));
+    // 重复收到 EndOfMedia 不应重复处理。
+    QMetaObject::invokeMethod(
+        card.m_player, "mediaStatusChanged", Qt::DirectConnection,
+        Q_ARG(QMediaPlayer::MediaStatus, QMediaPlayer::EndOfMedia));
+    QVERIFY(card.m_ended);
+    QVERIFY(card.m_replayOverlay->isVisible());
+
+    // 重播：清除结束态、隐藏蒙层并回到从头播放意图。
+    card.m_playIntent = false;
+    card.replayFromStart();
+    QVERIFY(!card.m_ended);
+    QVERIFY(!card.m_replayOverlay->isVisible());
+    QVERIFY(card.m_playIntent);
+    QVERIFY(!card.m_endFrameItem->isVisible());
+}
+
+int main(int argc, char **argv)
+{
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
+    app.setOrganizationName(livemixTestOrg());
+    app.setApplicationName(livemixTestApp());
+    app.setApplicationVersion(QStringLiteral("2.1.7"));
+    cleanTestPaths();
+    TestLiveMixUi tc;
+    const int status = QTest::qExec(&tc, argc, argv);
+    cleanTestPaths();
+    return status;
+}
+
+#include "tst_livemix_ui.moc"

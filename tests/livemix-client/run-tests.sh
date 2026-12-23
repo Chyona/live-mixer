@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+#
+# LiveMix 客户端离线测试入口（0 积分）：
+#   1. 防扣费环境检查
+#   2. 启动本地 mock 网关（仅监听 127.0.0.1，模拟 LLM/ASR/后台/更新/生图接口）
+#   3. 独立 CMake 工程编译 Qt Test，直接编译 LiveMix/src 纯逻辑与 API 客户端
+#   4. 运行全部客户端测试套件
+#   5. 防扣费 postcheck + 累计账本审计（含非回环 Host 检查）
+#
+# 只读写 tests/livemix-client、临时目录与 LiveMixTests/LiveMixClientTests
+# 专属的 Qt 标准路径，不修改 LiveMix 源码或构建文件。
+#
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+MOCK_SRC="$HERE/mock-service-plane"
+GUARD="$HERE/guard-no-billing.sh"
+
+# 并行/隔离执行命名空间：设置后测试使用 LiveMixTests_<NS> / LiveMixClientTests_<NS>
+# 专属 Qt 标准路径与独立临时目录前缀，多个 worker 可同时运行互不干扰。
+TEST_NS="${LIVEMIX_TEST_NAMESPACE:-}"
+if [ -n "$TEST_NS" ]; then
+  TEST_ORG="LiveMixTests_${TEST_NS}"
+else
+  TEST_ORG="LiveMixTests"
+fi
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "未知参数: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+fail() {
+  echo "run-tests: $*" >&2
+  exit 1
+}
+
+for tool in cmake go python3 curl; do
+  command -v "$tool" >/dev/null 2>&1 || fail "需要 ${tool}"
+done
+
+# 清理测试专属的 Qt 标准路径（与应用正式路径 LiveMix/"LiveMix Studio" 隔离）。
+clean_test_paths() {
+  local p
+  for p in \
+    "$HOME/Library/Preferences/$TEST_ORG" \
+    "$HOME/Library/Caches/$TEST_ORG" \
+    "$HOME/Library/Application Support/$TEST_ORG" \
+    "$HOME/.config/$TEST_ORG" \
+    "$HOME/.cache/$TEST_ORG" \
+    "$HOME/.local/share/$TEST_ORG"; do
+    if [ -e "$p" ]; then
+      rm -rf "$p"
+    fi
+  done
+}
+
+# 1. 先确认环境里没有真实密钥，再启动任何测试。
+"$GUARD" check-env
+clean_test_paths
+
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/livemix-client-tests-${TEST_NS:-default}.XXXXXX")"
+if [ -n "$TEST_NS" ]; then
+  export LIVEMIX_TEST_NAMESPACE="$TEST_NS"
+fi
+MOCK_PID=""
+SUCCESS=0
+
+cleanup() {
+  local status=$?
+  if [ -n "$MOCK_PID" ]; then
+    kill "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+  fi
+  if [ "$status" -ne 0 ] && [ -f "$WORKDIR/mock.log" ]; then
+    echo "--- mock-service-plane.log ---" >&2
+    tail -n 50 "$WORKDIR/mock.log" >&2 || true
+    echo "--- workdir 保留用于排查: $WORKDIR ---" >&2
+  elif [ "$SUCCESS" -eq 1 ]; then
+    rm -rf "$WORKDIR"
+  fi
+  clean_test_paths
+  exit "$status"
+}
+trap cleanup EXIT
+
+# 2. 启动本地 mock service plane（随机空闲端口，仅回环）。
+PORT="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+MOCK_URL="http://127.0.0.1:$PORT"
+PROXY_PORT="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+MOCK_HTTPS_PROXY="127.0.0.1:$PROXY_PORT"
+MOCK_CA_CERT="$HERE/fixtures/ca.crt"
+TLS_CERT="$HERE/fixtures/server.crt"
+TLS_KEY="$HERE/fixtures/server.key"
+
+echo "==> 构建并启动 mock-service-plane（${MOCK_URL}，TLS 代理 ${MOCK_HTTPS_PROXY}）"
+( cd "$MOCK_SRC" && go build -o "$WORKDIR/mock-service-plane" . )
+MOCK_PROXY_ARGS=()
+if [ -f "$TLS_CERT" ] && [ -f "$TLS_KEY" ]; then
+  MOCK_PROXY_ARGS=(-proxy-listen "$MOCK_HTTPS_PROXY" -tls-cert "$TLS_CERT" -tls-key "$TLS_KEY")
+fi
+"$WORKDIR/mock-service-plane" \
+  -listen "127.0.0.1:$PORT" \
+  -asr-polls 0 \
+  "${MOCK_PROXY_ARGS[@]}" \
+  >"$WORKDIR/mock.log" 2>&1 &
+MOCK_PID=$!
+
+for _ in $(seq 1 60); do
+  if curl -fsS --max-time 1 "$MOCK_URL/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+
+"$GUARD" preflight --mock-url "$MOCK_URL"
+
+# 3. 独立 CMake 工程编译客户端测试（不修改 LiveMix）。
+# LIVEMIX_TEST_BUILD_DIR 可指定可复用的构建目录（soak 多轮时避免每轮重新编译）。
+if [ -n "${LIVEMIX_TEST_BUILD_DIR:-}" ]; then
+  BUILD_DIR="$LIVEMIX_TEST_BUILD_DIR"
+  mkdir -p "$BUILD_DIR"
+else
+  BUILD_DIR="$WORKDIR/build"
+fi
+CMAKE_ARGS=(-S "$HERE" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Debug)
+if [ -z "${CMAKE_PREFIX_PATH:-}" ]; then
+  if command -v brew >/dev/null 2>&1; then
+    QT_PREFIX="$(brew --prefix qt 2>/dev/null || true)"
+    if [ -n "$QT_PREFIX" ]; then
+      CMAKE_ARGS+=(-DCMAKE_PREFIX_PATH="$QT_PREFIX")
+    fi
+  fi
+fi
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
+
+echo "==> 配置 Qt Test 工程"
+cmake "${CMAKE_ARGS[@]}"
+echo "==> 编译测试（-j ${JOBS}）"
+cmake --build "$BUILD_DIR" -j "$JOBS"
+
+# 4. 运行客户端测试。所有网络请求固定指向本地 mock 网关。
+export MOCK_URL
+export LIVEMIX_BACKEND_URL="$MOCK_URL"
+export MOCK_HTTPS_PROXY
+export MOCK_CA_CERT
+run_suite() {
+  local name="$1"
+  shift
+  echo "==> ${name}"
+  "$@"
+}
+
+run_suite "tst_livemix_core（纯逻辑单元测试）" \
+  "$BUILD_DIR/tst_livemix_core" -o -,txt
+run_suite "tst_livemix_api（API 客户端 + 本地 mock 集成测试）" \
+  "$BUILD_DIR/tst_livemix_api" -o -,txt
+run_suite "tst_livemix_persistence（配置 / SQLite / 缓存 / 恢复）" \
+  "$BUILD_DIR/tst_livemix_persistence" -o -,txt
+run_suite "tst_livemix_logic（算法 / 规划 / 本地媒体工具）" \
+  "$BUILD_DIR/tst_livemix_logic" -o -,txt
+run_suite "tst_livemix_resilience（网络故障注入与容错）" \
+  "$BUILD_DIR/tst_livemix_resilience" -o -,txt
+run_suite "tst_livemix_telemetry（心跳 / 上报 / 崩溃记录 / 连通性）" \
+  "$BUILD_DIR/tst_livemix_telemetry" -o -,txt
+run_suite "tst_livemix_process（日志 / 真实崩溃信号 / 设备指纹）" \
+  "$BUILD_DIR/tst_livemix_process" -o -,txt
+run_suite "tst_livemix_update（自动升级下载与校验）" \
+  "$BUILD_DIR/tst_livemix_update" -o -,txt
+run_suite "tst_livemix_remote_services（固定域名服务 / 草稿下载 / 成片导出）" \
+  "$BUILD_DIR/tst_livemix_remote_services" -o -,txt
+run_suite "tst_livemix_ui（offscreen 弹窗与视频预览状态）" \
+  "$BUILD_DIR/tst_livemix_ui" -o -,txt
+
+# 5. 防扣费 postcheck：累计账本里不允许未模拟路由或非回环 Host。
+"$GUARD" postcheck --mock-url "$MOCK_URL"
+
+SUCCESS=1
+echo "✅ LiveMix 客户端离线测试通过（0 积分）。"
