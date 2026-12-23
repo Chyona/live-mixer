@@ -4,8 +4,8 @@
 // 流程：HLS 录制源先合成完整 MP4（已存在则复用）→ 流式抽取对齐 PCM 并按样本
 // 分片（每片 1 小时、两侧上下文重叠、静音优先切点）→ 最多 5 段并发提交 ASR
 // （分片级缓存 + 失败自适应二分，无总时长上限）→ 按绝对样本偏移与归属区间
-// 合并为全局时间轴转写稿（结果缓存 SQLite）→ 按转写时长均衡切成每段不超过
-// 30 分钟的若干段，最多 3 段并发调用 LLM 选片（返回句段索引）→ 每个选中句段
+// 合并为全局时间轴转写稿（结果缓存 SQLite）→ 按目标成片数把转写时长均衡切成
+// 若干时间段（每段 5–60 分钟素材），最多 3 段并发调用 LLM 选片（返回句段索引）→ 每个选中句段
 // 独立裁剪（按前后句缓冲，不合并相邻片段，裁剪时对音轨做 loudnorm 响度归一化）
 // → 最多 3 条并发上传并生成剪映草稿，落库统一在服务线程完成。
 // 该对象会被移动到独立 QThread 中执行，通过信号把进度传回界面线程。
@@ -21,13 +21,16 @@
 #include <atomic>
 
 // 成片数量规则：每条成片至少使用 5 分钟素材，避免切得过碎导致内容重复；
-// 最多使用 30 分钟素材，避免条数过少浪费素材。
-// 允许条数 = [ceil(素材总时长 / 30 分钟), floor(素材总时长 / 5 分钟)]。
+// 最多使用 60 分钟素材，避免条数过少浪费素材。
+// 允许条数 = [ceil(素材总时长 / 60 分钟), floor(素材总时长 / 5 分钟)]；
+// 默认条数按每 30 分钟素材生成 1 条成片。
 constexpr qint64 kMinClipMaterialMs = 5LL * 60 * 1000;
-constexpr qint64 kMaxClipMaterialMs = 30LL * 60 * 1000;
+constexpr qint64 kMaxClipMaterialMs = 60LL * 60 * 1000;
+constexpr qint64 kDefaultClipMaterialMs = 30LL * 60 * 1000;
 
 int minClipCountForDuration(qint64 durationMs);
 int maxClipCountForDuration(qint64 durationMs);
+int defaultClipCountForDuration(qint64 durationMs);
 
 struct LiveClipRequest
 {
@@ -38,7 +41,7 @@ struct LiveClipRequest
     QString promptText;     // 选片系统提示词（内置提示词由后端导入）
     QString promptLabel;    // 过程页展示的提示词名称
     QString cacheDir;
-    // 目标成片数量；<= 0 表示自动（按每条最多 30 分钟素材取最少条数）。
+    // 目标成片数量；<= 0 表示自动（默认每 30 分钟素材生成 1 条成片）。
     // 指定时需落在 [minClipCountForDuration, maxClipCountForDuration] 内。
     int targetClipCount = -1;
     // 成片设置：每条成片 1.0×–1.5× 随机取速，或固定为 fixedSpeed。
@@ -107,7 +110,7 @@ private:
                           const QString &fingerprintPath, AsrTranscript *transcript,
                           QString *error);
     // 把转写按成片数量均分为等长时间窗；窗口数即目标成片数。
-    // 条数范围由 5–30 分钟/条的素材预算保证，因此窗口时长不超过 LLM 单次上限。
+    // 条数范围由 5–60 分钟/条的素材预算保证，因此窗口时长不超过 60 分钟。
     QVector<TranscriptChunk> buildChunks(const AsrTranscript &transcript,
                                          int chunkCount) const;
 
