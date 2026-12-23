@@ -1,8 +1,9 @@
 #pragma once
 
-// 文件作用：源视频的应用内播放弹窗。
+// 文件作用：应用内视频预览弹窗（源视频、成片与素材视频共用）。
 // 使用 Qt Multimedia 播放本地视频；HLS 录像先转封装开头一小段立即播放，
-// 完整文件在后台继续生成，并通过第二个播放器无缝交接，同时提供进度定位。
+// 完整文件在后台继续生成，并通过第二个播放器无缝交接，同时提供进度定位，
+// 以及全屏 / 退出全屏预览（双击视频或按 F 切换，Esc 先退出全屏再关闭）。
 
 #include "Overlays.h"
 
@@ -32,8 +33,10 @@ public:
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void expansionChanged(bool expanded) override;
 
 private:
+    void toggleExpanded();
     void setStatus(const QString &text, bool error);
     void startPlayback(const QString &filePath);
     void prepareHlsPreview(const QString &playlistPath);
@@ -53,6 +56,8 @@ private:
 
     QMediaPlayer *m_player = nullptr;
     QAudioOutput *m_audio = nullptr;
+    QWidget *m_videoHost = nullptr;
+    GlyphButton *m_expandButton = nullptr;
     // 完整预览在后台预加载到的第二个播放器；切换时直接交换输出，避免换源卡顿。
     QMediaPlayer *m_preloadPlayer = nullptr;
     QAudioOutput *m_preloadAudio = nullptr;

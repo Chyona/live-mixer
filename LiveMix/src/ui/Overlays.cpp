@@ -21,6 +21,7 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextEdit>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -168,6 +169,7 @@ QWidget *makeShortcutBadge(const QString &text, QWidget *parent)
 ModalCard::ModalCard(const QString &title, int width, QWidget *parent)
     : QWidget(parent)
 {
+    m_preferredWidth = width;
     setFixedWidth(width);
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
 
@@ -227,10 +229,29 @@ void ModalCard::addFooterButton(QWidget *button)
     }
 }
 
+void ModalCard::setExpanded(bool expanded)
+{
+    if (!m_expandable || m_expanded == expanded) {
+        return;
+    }
+    m_expanded = expanded;
+    expansionChanged(expanded);
+    emit expandedChanged(expanded);
+}
+
+void ModalCard::expansionChanged(bool)
+{
+}
+
 void ModalCard::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
+    if (m_expanded) {
+        // 全屏预览：整块铺黑与视频黑边融为一体，不留圆角与边框。
+        painter.fillRect(rect(), Qt::black);
+        return;
+    }
     const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     painter.setPen(QPen(Theme::BorderStrong, 1.0));
     painter.setBrush(Theme::Surface1);
@@ -346,7 +367,14 @@ ModalOverlay::ModalOverlay(QWidget *host)
 
     m_escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     m_escape->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(m_escape, &QShortcut::activated, this, &ModalOverlay::closeModal);
+    connect(m_escape, &QShortcut::activated, this, [this] {
+        // 全屏预览时 Esc 先退出全屏，再次按下才关闭弹窗。
+        if (m_card && m_card->isExpanded()) {
+            m_card->setExpanded(false);
+            return;
+        }
+        closeModal();
+    });
 }
 
 void ModalOverlay::showModal(ModalCard *card)
@@ -378,10 +406,15 @@ void ModalOverlay::showModal(ModalCard *card)
     }
 
     connect(card, &ModalCard::closeRequested, this, &ModalOverlay::closeModal);
+    connect(card, &ModalCard::expandedChanged, this,
+            [this](bool expanded) { applyExpandedState(expanded); });
 
     refreshBackdrop();
     card->adjustSize();
     centerCard();
+    if (card->isExpanded()) {
+        applyExpandedState(true);
+    }
     show();
     raise();
     card->show();
@@ -395,6 +428,7 @@ void ModalOverlay::showModal(ModalCard *card)
     slide->setEasingCurve(QEasingCurve::OutCubic);
     slide->setStartValue(card->pos());
     slide->setEndValue(finalPosition);
+    m_slideAnimation = slide;
     slide->start(QAbstractAnimation::DeleteWhenStopped);
 }
 
@@ -402,6 +436,10 @@ void ModalOverlay::closeModal()
 {
     if (!isVisible() && m_card.isNull()) {
         return;
+    }
+    // 全屏预览中关闭：先恢复主窗口原来的窗口状态，避免应用停留在全屏。
+    if (m_card && m_card->isExpanded()) {
+        leaveHostFullScreen();
     }
     hide();
     if (m_card) {
@@ -423,11 +461,96 @@ void ModalOverlay::relayout()
     if (!m_card) {
         return;
     }
+    if (m_card->isExpanded()) {
+        applyExpandedState(true);
+        return;
+    }
     if (m_card->layout()) {
         m_card->layout()->activate();
     }
     m_card->adjustSize();
     centerCard();
+}
+
+void ModalOverlay::applyExpandedState(bool expanded)
+{
+    if (!m_card) {
+        return;
+    }
+    // 弹窗入场位移动画可能仍在运行，先停止，避免它把全屏后的卡片拉回原位。
+    if (m_slideAnimation) {
+        m_slideAnimation->stop();
+        m_slideAnimation = nullptr;
+    }
+    QWidget *host = parentWidget();
+    if (expanded) {
+        // 让宿主主窗口进入系统全屏，预览卡片再铺满整个显示器。
+        if (QWidget *top = window(); top && !top->isFullScreen()
+            && !m_hostEnteredFullScreen) {
+            m_restoreMaximized = top->isMaximized();
+            m_hostEnteredFullScreen = true;
+            top->showFullScreen();
+        }
+        if (host) {
+            setGeometry(host->rect());
+        }
+        m_card->setMinimumSize(0, 0);
+        m_card->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+        m_card->setGeometry(rect());
+        if (m_card->layout()) {
+            m_card->layout()->activate();
+        }
+        return;
+    }
+    // 退出全屏并恢复主窗口原状态（普通或最大化）。
+    leaveHostFullScreen();
+    if (host) {
+        setGeometry(host->rect().adjusted(1, 1, -1, -1));
+    }
+    // 还原为设计稿固定宽度，高度按内容重新计算后居中。
+    m_card->setFixedWidth(m_card->preferredWidth());
+    m_card->setMinimumHeight(0);
+    m_card->setMaximumHeight(QWIDGETSIZE_MAX);
+    if (m_card->layout()) {
+        m_card->layout()->activate();
+    }
+    m_card->adjustSize();
+    centerCard();
+}
+
+void ModalOverlay::leaveHostFullScreen()
+{
+    if (!m_hostEnteredFullScreen) {
+        return;
+    }
+    m_hostEnteredFullScreen = false;
+    QWidget *top = window();
+    if (!top) {
+        return;
+    }
+    const bool maximize = m_restoreMaximized;
+    if (maximize) {
+        top->showMaximized();
+    } else {
+        top->showNormal();
+    }
+#ifdef Q_OS_MACOS
+    // macOS 原生全屏切换有动画：入场动画尚未结束时请求退出可能被系统忽略，
+    // 延迟复查一次，确保主窗口不会停留在全屏状态。
+    QPointer<QWidget> guard(top);
+    QTimer::singleShot(1000, this, [this, guard, maximize] {
+        if (!guard || m_hostEnteredFullScreen) {
+            return;
+        }
+        if (guard->isFullScreen()) {
+            if (maximize) {
+                guard->showMaximized();
+            } else {
+                guard->showNormal();
+            }
+        }
+    });
+#endif
 }
 
 void ModalOverlay::centerCard()
@@ -458,6 +581,11 @@ void ModalOverlay::paintEvent(QPaintEvent *)
 void ModalOverlay::mousePressEvent(QMouseEvent *event)
 {
     if (m_card && !m_card->geometry().contains(event->position().toPoint())) {
+        if (m_card->isExpanded()) {
+            // 全屏预览时避免点边缘误关闭：使用「退出全屏」按钮或 Esc 退出。
+            event->accept();
+            return;
+        }
         closeModal();
         event->accept();
         return;
@@ -468,10 +596,16 @@ void ModalOverlay::mousePressEvent(QMouseEvent *event)
 bool ModalOverlay::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == parentWidget() && event->type() == QEvent::Resize) {
+        const bool expanded = m_card && m_card->isExpanded();
         if (parentWidget()) {
-            setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
+            setGeometry(expanded ? parentWidget()->rect()
+                                 : parentWidget()->rect().adjusted(1, 1, -1, -1));
         }
-        centerCard();
+        if (expanded) {
+            applyExpandedState(true);
+        } else {
+            centerCard();
+        }
     }
     return QWidget::eventFilter(watched, event);
 }

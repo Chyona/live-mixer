@@ -8,6 +8,7 @@
 
 class QHBoxLayout;
 class QLabel;
+class QPropertyAnimation;
 class QShortcut;
 class QTextEdit;
 class QVBoxLayout;
@@ -27,18 +28,30 @@ public:
     // 视频等原生渲染内容不需要父级阴影特效。
     void setShadowEnabled(bool enabled) { m_shadowEnabled = enabled; }
     bool shadowEnabled() const { return m_shadowEnabled; }
+    // 可全屏卡片：进入系统全屏并铺满整个显示器（视频预览等）。
+    void setExpandable(bool expandable) { m_expandable = expandable; }
+    bool isExpandable() const { return m_expandable; }
+    void setExpanded(bool expanded);
+    bool isExpanded() const { return m_expanded; }
+    int preferredWidth() const { return m_preferredWidth; }
 
 signals:
     void closeRequested();
+    void expandedChanged(bool expanded);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
+    // 全屏/还原时子类调整内部布局（如让视频区域随卡片伸缩）。
+    virtual void expansionChanged(bool expanded);
 
 private:
     QVBoxLayout *m_contentLayout = nullptr;
     QHBoxLayout *m_footerLayout = nullptr;
     QHBoxLayout *m_titleLayout = nullptr;
+    int m_preferredWidth = 0;
     bool m_shadowEnabled = true;
+    bool m_expandable = false;
+    bool m_expanded = false;
 };
 
 // 图片素材的应用内预览：等比适配弹窗，并在底栏显示尺寸与体积。
@@ -75,11 +88,17 @@ protected:
 private:
     void refreshBackdrop();
     void centerCard();
+    void applyExpandedState(bool expanded);
+    void leaveHostFullScreen();
     void dismiss();
 
     QPointer<ModalCard> m_card;
+    QPointer<QPropertyAnimation> m_slideAnimation;
     QPixmap m_backdrop;
     QShortcut *m_escape = nullptr;
+    // 记录进入全屏前的窗口状态，退出全屏/关闭预览时恢复。
+    bool m_hostEnteredFullScreen = false;
+    bool m_restoreMaximized = false;
 };
 
 class FullscreenEditor : public QWidget

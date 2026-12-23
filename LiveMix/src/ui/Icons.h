@@ -57,6 +57,7 @@ enum class Glyph {
     Wand,
     Image,
     Expand,
+    Collapse,
     ChevronRight,
     // 数字人口播：数字人形象与口型同步。
     DigitalHuman,

@@ -1,4 +1,4 @@
-// 文件作用：应用内视频播放弹窗实现，负责播放器状态、进度条与错误提示。
+// 文件作用：应用内视频预览弹窗实现，负责播放器状态、进度条、全屏预览与错误提示。
 #include "VideoPreview.h"
 
 #include "../app/ApplicationStyle.h"
@@ -246,18 +246,19 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
 {
     // 视频窗口会创建原生渲染表面，父级阴影特效可能影响其绘制，这里不添加阴影。
     setShadowEnabled(false);
+    setExpandable(true);
     contentLayout()->setSpacing(10);
 
-    auto *videoHost = new QWidget(this);
-    videoHost->setFixedHeight(441);
-    videoHost->setStyleSheet(QStringLiteral("background:#000;border-radius:8px;"));
-    auto *videoLayout = new QVBoxLayout(videoHost);
+    m_videoHost = new QWidget(this);
+    m_videoHost->setFixedHeight(441);
+    m_videoHost->setStyleSheet(QStringLiteral("background:#000;border-radius:8px;"));
+    auto *videoLayout = new QVBoxLayout(m_videoHost);
     videoLayout->setContentsMargins(0, 0, 0, 0);
     videoLayout->setSpacing(0);
 
     // 使用 QGraphicsVideoItem 而非 QVideoWidget：画面走 Qt 绘制管线，
     // 截图、窗口合成与跨平台表现更一致。
-    m_view = new QGraphicsView(videoHost);
+    m_view = new QGraphicsView(m_videoHost);
     m_view->setFrameShape(QFrame::NoFrame);
     m_view->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -271,7 +272,21 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
     m_view->setScene(m_scene);
     m_view->viewport()->installEventFilter(this);
     videoLayout->addWidget(m_view);
-    contentLayout()->addWidget(videoHost);
+    contentLayout()->addWidget(m_videoHost);
+
+    // 标题栏提供全屏 / 退出全屏按钮（视频区域双击或按 F 也可切换）。
+    m_expandButton = new GlyphButton(Icons::Glyph::Expand, 24, this);
+    m_expandButton->setGlyphSize(14);
+    m_expandButton->setColors(Theme::Text3, Theme::Text1);
+    m_expandButton->setBackgroundColors(Qt::transparent, Theme::Surface3);
+    m_expandButton->setToolTipText(QStringLiteral("全屏预览（双击视频或按 F）"));
+    m_expandButton->setText(QStringLiteral("全屏预览"));
+    m_expandButton->setAccessibleName(QStringLiteral("全屏预览"));
+    connect(m_expandButton, &QAbstractButton::clicked, this,
+            &VideoPreviewCard::toggleExpanded);
+    if (QHBoxLayout *title = titleLayout()) {
+        title->insertWidget(qMax(0, title->count() - 1), m_expandButton);
+    }
 
     m_status = Ui::label(QString(), 12, 400, Theme::Text2, this);
     m_status->setAlignment(Qt::AlignCenter);
@@ -396,6 +411,11 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
     space->setContext(Qt::WindowShortcut);
     connect(space, &QShortcut::activated, m_playButton, &QAbstractButton::click);
 
+    auto *expandShortcut = new QShortcut(QKeySequence(Qt::Key_F), this);
+    expandShortcut->setContext(Qt::WindowShortcut);
+    connect(expandShortcut, &QShortcut::activated, this,
+            &VideoPreviewCard::toggleExpanded);
+
     QTimer::singleShot(0, this, [this] { updateVideoGeometry(); });
 
     if (filePath.endsWith(QLatin1String(".m3u8"), Qt::CaseInsensitive)) {
@@ -513,11 +533,65 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
 
 bool VideoPreviewCard::eventFilter(QObject *watched, QEvent *event)
 {
-    if (m_view && watched == m_view->viewport()
-        && event->type() == QEvent::Resize) {
-        updateVideoGeometry();
+    if (m_view && watched == m_view->viewport()) {
+        if (event->type() == QEvent::Resize) {
+            updateVideoGeometry();
+        } else if (event->type() == QEvent::MouseButtonDblClick) {
+            auto *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() == Qt::LeftButton) {
+                toggleExpanded();
+                return true;
+            }
+        }
     }
     return ModalCard::eventFilter(watched, event);
+}
+
+void VideoPreviewCard::toggleExpanded()
+{
+    if (!isExpandable()) {
+        return;
+    }
+    setExpanded(!isExpanded());
+}
+
+void VideoPreviewCard::expansionChanged(bool expanded)
+{
+    if (m_videoHost) {
+        if (expanded) {
+            // 全屏时让视频区域随卡片尺寸伸缩，占满标题栏与播放控制条之外的空间。
+            m_videoHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+            m_videoHost->setMinimumHeight(180);
+            m_videoHost->setMaximumHeight(QWIDGETSIZE_MAX);
+            contentLayout()->setStretchFactor(m_videoHost, 1);
+        } else {
+            m_videoHost->setFixedHeight(441);
+            m_videoHost->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+            contentLayout()->setStretchFactor(m_videoHost, 0);
+        }
+        if (QWidget *body = contentLayout()->parentWidget()) {
+            body->setSizePolicy(QSizePolicy::Preferred,
+                                expanded ? QSizePolicy::Expanding
+                                         : QSizePolicy::Preferred);
+        }
+        updateVideoGeometry();
+        QTimer::singleShot(0, this, [this] {
+            if (m_view) {
+                updateVideoGeometry();
+            }
+        });
+    }
+    if (m_expandButton) {
+        m_expandButton->setGlyph(expanded ? Icons::Glyph::Collapse
+                                          : Icons::Glyph::Expand);
+        const QString tip =
+            expanded ? QStringLiteral("退出全屏（Esc）")
+                     : QStringLiteral("全屏预览（双击视频或按 F）");
+        m_expandButton->setToolTipText(tip);
+        m_expandButton->setAccessibleName(tip);
+        m_expandButton->setText(expanded ? QStringLiteral("退出全屏")
+                                         : QStringLiteral("全屏预览"));
+    }
 }
 
 void VideoPreviewCard::updateVideoGeometry()
