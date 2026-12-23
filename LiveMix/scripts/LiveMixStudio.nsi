@@ -58,6 +58,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) LiveMix"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 ; 静默自动升级时等待旧版本进程退出，避免覆盖正在运行的可执行文件。
+; 用户重复点击启动时可能出现短暂的提示窗口进程，最长等待 120 秒。
 Function WaitForOldAppExit
   StrCpy $0 0
   wait_loop:
@@ -66,7 +67,7 @@ Function WaitForOldAppExit
     Pop $2
     StrCmp $1 "0" 0 wait_done
     IntOp $0 $0 + 1
-    IntCmp $0 60 wait_done
+    IntCmp $0 240 wait_done
     Sleep 500
     Goto wait_loop
   wait_done:
