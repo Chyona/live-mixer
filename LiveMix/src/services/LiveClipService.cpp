@@ -2,8 +2,8 @@
 // 录制源处理：HLS/TS 只用于录制恢复；成片前先无损合成完整 MP4（已存在时
 // 直接复用），之后的音频提取、ASR 与裁剪都按本地 MP4 处理。
 // 选片策略：指定成片数量 N 时，把素材按 N 均分为等长时间窗，每个窗口生成
-// 一条成片（窗口时长 = 总时长 / N，条数范围保证其落在 5–30 分钟）；自动模式
-// 按每条最多 30 分钟素材取最少条数。切点尽量落在句号上。
+// 一条成片（窗口时长 = 总时长 / N，条数范围保证其落在 5–60 分钟）；自动模式
+// 默认按每 30 分钟素材生成 1 条成片。切点尽量落在句号上。
 // ASR 分片 1 小时、最多 5 段并发提交；LLM 选片与草稿创建各最多 3 路并发；
 // 遇到服务端限流（429 / 限流文案）时按指数退避 + 抖动重试。
 // 模型返回句段索引与标题/描述/话题，再把每个选中句段独立裁剪（按前后句缓冲，
@@ -1590,6 +1590,15 @@ int maxClipCountForDuration(qint64 durationMs)
     return int(qMax<qint64>(1, durationMs / kMinClipMaterialMs));
 }
 
+int defaultClipCountForDuration(qint64 durationMs)
+{
+    if (durationMs <= 0) {
+        return 1;
+    }
+    return int(qMax<qint64>(1, (durationMs + kDefaultClipMaterialMs - 1)
+                                   / kDefaultClipMaterialMs));
+}
+
 LiveClipService::LiveClipService(const LiveClipRequest &request, QObject *parent)
     : QObject(parent)
     , m_request(request)
@@ -1668,7 +1677,7 @@ void LiveClipService::run()
     }
 
     const int requestedClips = m_request.targetClipCount;
-    // 成片数量受素材时长约束：每 5 分钟素材最多 1 条，每条最多 30 分钟素材。
+    // 成片数量受素材时长约束：每 5 分钟素材最多 1 条，每条最多 60 分钟素材。
     // 弹窗已按同一规则限制输入，这里再做一次防御校验，避免重试/任务恢复绕过。
     if (requestedClips > 0 && m_sourceDurationMs > 0) {
         const int minAllowed = minClipCountForDuration(m_sourceDurationMs);
@@ -1677,15 +1686,15 @@ void LiveClipService::run()
             fail(QStringLiteral(
                      "素材时长 %1，成片数量需在 %2–%3 条之间：每 5 分钟素材最多"
                      "生成 1 条，数量过多会导致切片重复，可能被抖音等平台判违规；"
-                     "每条最多使用 30 分钟素材，数量过少会浪费素材。")
+                     "每条最多使用 60 分钟素材，数量过少会浪费素材。")
                      .arg(MediaUtils::formatDuration(m_sourceDurationMs))
                      .arg(minAllowed)
                      .arg(maxAllowed));
             return;
         }
     }
-    // 自动模式：按每条最多 30 分钟素材取最少条数。
-    const int estimatedChunks = minClipCountForDuration(m_sourceDurationMs);
+    // 自动模式：默认每 30 分钟素材生成 1 条成片。
+    const int estimatedChunks = defaultClipCountForDuration(m_sourceDurationMs);
 
     PipelineUi::Event runStarted;
     runStarted.type = PipelineUi::EventType::RunStarted;
@@ -1748,10 +1757,10 @@ void LiveClipService::run()
     }
 
     // 指定数量时，素材按目标条数均分为等长时间窗：每条成片独占一个窗口，
-    // 窗口时长 = 素材总时长 / 条数（60 分钟选 6 条 → 每条 10 分钟素材）。
-    // 自动模式按每条最多 30 分钟素材取最少条数，与弹窗展示保持一致。
+    // 窗口时长 = 素材总时长 / 条数（60 分钟选 2 条 → 每条 30 分钟素材）。
+    // 自动模式默认每 30 分钟素材生成 1 条成片，与弹窗展示保持一致。
     const qint64 asrDurationMs = transcript.durationMs();
-    const int autoClips = minClipCountForDuration(
+    const int autoClips = defaultClipCountForDuration(
         m_sourceDurationMs > 0 ? m_sourceDurationMs : asrDurationMs);
     const int utteranceCount = int(transcript.utterances.size());
     if (utteranceCount <= 0) {
@@ -1759,10 +1768,10 @@ void LiveClipService::run()
         return;
     }
     int targetTotal = requestedClips > 0 ? requestedClips : autoClips;
-    // 防御：源时长缺失或元数据异常时，确保单个窗口不超过 LLM 单次 30 分钟上限。
+    // 防御：源时长缺失或元数据异常时，确保单个窗口不超过 60 分钟素材上限。
     const int llmWindowCount = minClipCountForDuration(asrDurationMs);
     if (targetTotal < llmWindowCount) {
-        qWarning() << "Clip count raised to keep each LLM window <= 30 min:"
+        qWarning() << "Clip count raised to keep each LLM window <= 60 min:"
                    << targetTotal << "->" << llmWindowCount;
         targetTotal = llmWindowCount;
     }
@@ -1816,7 +1825,7 @@ void LiveClipService::run()
     }
     emit pipelineEvent(selectPlan);
 
-    // ---- 第二步：最多 3 段并发调用 LLM；每段不超过 30 分钟，长转写按总时长均衡切分 ----
+    // ---- 第二步：最多 3 段并发调用 LLM；每段不超过 60 分钟，长转写按总时长均衡切分 ----
     QVector<SelectedProject> projects;
     projects.reserve(targetTotal);
     qint64 totalCompletionTokens = 0;
@@ -3034,9 +3043,9 @@ LiveClipService::buildChunks(const AsrTranscript &transcript, int chunkCount) co
         return chunks;
     }
 
-    // 按目标成片数量把转写均分为等长时间窗（60 分钟选 6 条 → 6×10 分钟）。
-    // 条数范围由 5–30 分钟/条的素材预算保证，因此窗口不会超过 LLM 单次 30
-    // 分钟上限。切点尽量落在句号上，避免把一句话拆到两个窗口。
+    // 按目标成片数量把转写均分为等长时间窗（60 分钟选 2 条 → 2×30 分钟）。
+    // 条数范围由 5–60 分钟/条的素材预算保证，因此窗口不会超过 60 分钟上限。
+    // 切点尽量落在句号上，避免把一句话拆到两个窗口。
     const qint64 asrDurationMs = transcript.durationMs();
     const int utteranceCount = int(utterances.size());
     chunkCount = qBound(1, chunkCount, utteranceCount);

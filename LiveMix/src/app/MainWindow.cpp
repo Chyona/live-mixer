@@ -3657,8 +3657,9 @@ void MainWindow::openStartPipeline(qint64 sourceId)
         QStringLiteral("视频"), videoInput,
         QStringLiteral("成片数量按素材时长限制：每 5 分钟素材最多生成 1 条"
                        "（避免切片重复，可能被抖音等平台判违规），每条最多使用 "
-                       "30 分钟素材（避免浪费）。先提取 MP3 并调用 ASR，再按目标"
-                       "条数把素材均分为等长时间段，切点尽量落在句号上。"),
+                       "60 分钟素材（避免浪费），默认每 30 分钟素材生成 1 条。"
+                       "先提取 MP3 并调用 ASR，再按目标条数把素材均分为等长时间段，"
+                       "切点尽量落在句号上。"),
         false, card);
     card->contentLayout()->addWidget(videoField);
 
@@ -3697,13 +3698,15 @@ void MainWindow::openStartPipeline(qint64 sourceId)
     card->contentLayout()->addWidget(promptGroup);
 
     // 成片数量：自动，或按素材时长指定条数。
-    // 每 5 分钟素材最多 1 条，避免过度切片导致内容重复；每条最多使用 30 分钟
-    // 素材，避免条数过少浪费素材。
+    // 每 5 分钟素材最多 1 条，避免过度切片导致内容重复；每条最多使用 60 分钟
+    // 素材，避免条数过少浪费素材；默认每 30 分钟素材生成 1 条。
     const qint64 sourceDurationMs = source.durationMs;
     const int minClipCount = minClipCountForDuration(sourceDurationMs);
     const int maxClipCount = maxClipCountForDuration(sourceDurationMs);
     const QString durationText = MediaUtils::formatDuration(sourceDurationMs);
-    const int defaultClipCount = qBound(minClipCount, 6, maxClipCount);
+    const int defaultClipCount =
+        qBound(minClipCount, defaultClipCountForDuration(sourceDurationMs),
+               maxClipCount);
     auto *countGroup = new QWidget(card);
     auto *countLayout = new QVBoxLayout(countGroup);
     countLayout->setContentsMargins(0, 0, 0, 0);
@@ -3763,7 +3766,7 @@ void MainWindow::openStartPipeline(qint64 sourceId)
 
     card->contentLayout()->addWidget(makeNotice(
         QStringLiteral("流程：提取 MP3 → ASR 转写（缓存到本地）→ 按成片数量把素材"
-                       "均分为等长时间段（每条成片独占一段，每段 5–30 分钟素材），"
+                       "均分为等长时间段（每条成片独占一段，每段 5–60 分钟素材），"
                        "由 AI 在各自时间段内按提示词选片并合并成成片 → 裁剪并生成"
                        "剪映草稿。草稿只在点击「导出到剪映」时下载。"),
         card));
@@ -3773,7 +3776,7 @@ void MainWindow::openStartPipeline(qint64 sourceId)
 
     auto applyCountUi =
         [countAutoButton, countFixedButton, countInputRow, countHint, countInput,
-         start, minClipCount, maxClipCount, sourceDurationMs,
+         start, minClipCount, maxClipCount, defaultClipCount, sourceDurationMs,
          durationText](bool focusInput) {
             const bool automatic = countAutoButton->isSelected();
             countFixedButton->setSelected(!automatic);
@@ -3786,8 +3789,8 @@ void MainWindow::openStartPipeline(qint64 sourceId)
 
             if (automatic) {
                 hint = QStringLiteral(
-                    "自动：按素材时长生成最少条数（每条最多使用 30 分钟素材，"
-                    "当前为 %1 条）。").arg(minClipCount);
+                    "自动：默认每 30 分钟素材生成 1 条成片（当前为 %1 条）。")
+                           .arg(defaultClipCount);
             } else if (!ok || value <= 0) {
                 hint = QStringLiteral("请输入 %1–%2 之间的整数。")
                            .arg(minClipCount)
@@ -3802,7 +3805,7 @@ void MainWindow::openStartPipeline(qint64 sourceId)
                 isError = true;
             } else if (value < minClipCount) {
                 hint = QStringLiteral(
-                    "素材时长 %1，至少需要生成 %2 条：每条最多使用 30 分钟素材，"
+                    "素材时长 %1，至少需要生成 %2 条：每条最多使用 60 分钟素材，"
                     "数量过少会浪费素材。")
                            .arg(durationText)
                            .arg(minClipCount);
