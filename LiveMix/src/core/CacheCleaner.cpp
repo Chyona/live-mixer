@@ -1,5 +1,7 @@
 #include "CacheCleaner.h"
 
+#include "../services/TelemetryService.h"
+
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
@@ -150,6 +152,10 @@ CacheCleaner::CleanupResult CacheCleaner::enforceLimit(const QString &cacheDir,
         }
         if (!QFile::remove(file.path)) {
             qWarning() << "Unable to remove cache file:" << file.path;
+            Telemetry::reportDegraded(
+                QStringLiteral("cache"), QStringLiteral("删除缓存文件失败"),
+                QStringLiteral("path=%1; size=%2").arg(file.path).arg(file.size),
+                QString(), QStringLiteral("cleanup"));
             continue;
         }
         total -= file.size;

@@ -16,6 +16,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <utility>
+
+#include <cstdint>
 
 namespace {
 
@@ -27,10 +30,13 @@ QMutex g_mutex;
 QFile g_file;
 QDate g_fileDate; // Date the current file targets; set even when opening fails.
 bool g_openFailed = false;
+qint64 g_lastOpenAttemptMs = 0;
 bool g_installed = false;
 QString g_logDir;
 std::deque<QString> g_recentLines;
 int g_recentBytes = 0;
+std::function<void(const QString &)> g_fatalHook;
+constexpr qint64 kOpenRetryIntervalMs = 60 * 1000;
 
 const char *levelName(QtMsgType type)
 {
@@ -199,19 +205,47 @@ void messageHandler(QtMsgType type, const QMessageLogContext &context,
             }
             g_fileDate = today;
             g_openFailed = false;
+            g_lastOpenAttemptMs = 0;
         }
-        if (!g_file.isOpen() && !g_openFailed && !openLogFileLocked(today)) {
-            g_openFailed = true;
+        const qint64 nowMs = now.toMSecsSinceEpoch();
+        if (!g_file.isOpen() && !g_openFailed) {
+            g_lastOpenAttemptMs = nowMs;
+            if (!openLogFileLocked(today)) {
+                g_openFailed = true;
+            }
+        } else if (!g_file.isOpen() && g_openFailed
+                   && nowMs - g_lastOpenAttemptMs >= kOpenRetryIntervalMs) {
+            // 日志目录可能因磁盘/权限临时不可写，定期重新尝试以免整段会话丢失日志。
+            g_lastOpenAttemptMs = nowMs;
+            if (openLogFileLocked(today)) {
+                g_openFailed = false;
+            }
         }
         if (g_file.isOpen()) {
-            g_file.write(line);
-            g_file.flush();
+            const qint64 written = g_file.write(line);
+            if (written != line.size() || !g_file.flush()) {
+                // 磁盘满或文件被占用：关闭文件，稍后重试，避免静默丢失后续日志。
+                g_file.close();
+                g_openFailed = true;
+                g_lastOpenAttemptMs = now.toMSecsSinceEpoch();
+            }
         }
     }
 
     // Mirror to stderr so logs stay visible when launched from a terminal.
     std::fwrite(line.constData(), 1, static_cast<size_t>(line.size()), stderr);
     std::fflush(stderr);
+
+    if (type == QtFatalMsg) {
+        std::function<void(const QString &)> hook;
+        {
+            QMutexLocker locker(&g_mutex);
+            hook = g_fatalHook;
+        }
+        if (hook) {
+            hook(message);
+        }
+    }
 }
 
 } // namespace
@@ -236,6 +270,12 @@ QString Logger::logDirectory()
 {
     QMutexLocker locker(&g_mutex);
     return g_logDir;
+}
+
+void Logger::setFatalHook(std::function<void(const QString &message)> hook)
+{
+    QMutexLocker locker(&g_mutex);
+    g_fatalHook = std::move(hook);
 }
 
 QString Logger::recentLog(int maxBytes)

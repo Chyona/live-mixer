@@ -115,36 +115,29 @@ QString readResourceId(const QJsonObject &item)
 
 bool checkResponse(const HttpResponse &response, QJsonObject *data, QString *error)
 {
-    if (!response.networkOk) {
+    const auto fail = [&](const QString &message) {
         if (error) {
-            *error = response.error.isEmpty() ? QStringLiteral("网络请求失败。")
-                                              : response.error;
+            *error = httpErrorMessage(response, message);
         }
         return false;
+    };
+    if (!response.networkOk) {
+        return fail(response.error.isEmpty() ? QStringLiteral("网络请求失败。")
+                                             : response.error);
     }
     if (response.httpStatus != 200) {
-        if (error) {
-            *error = QStringLiteral("素材服务返回 HTTP %1。")
-                         .arg(response.httpStatus);
-        }
-        return false;
+        return fail(QStringLiteral("素材服务返回 HTTP %1。").arg(response.httpStatus));
     }
     if (response.json.isEmpty()) {
-        if (error) {
-            *error = QStringLiteral("素材服务返回了无法解析的响应。");
-        }
-        return false;
+        return fail(QStringLiteral("素材服务返回了无法解析的响应。"));
     }
     const int code = response.json.value(QStringLiteral("code")).toInt(-1);
     if (code != 0) {
-        if (error) {
-            const QString message =
-                response.json.value(QStringLiteral("message")).toString();
-            *error = message.isEmpty()
-                ? QStringLiteral("素材服务返回错误码 %1。").arg(code)
-                : message;
-        }
-        return false;
+        const QString message =
+            response.json.value(QStringLiteral("message")).toString();
+        return fail(message.isEmpty()
+                        ? QStringLiteral("素材服务返回错误码 %1。").arg(code)
+                        : message);
     }
     if (data) {
         *data = response.json.value(QStringLiteral("data")).toObject();

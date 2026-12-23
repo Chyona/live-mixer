@@ -1,6 +1,7 @@
 // 文件作用：应用入口，初始化日志、主题与主窗口，并处理开发预览参数。
 #include "app/ApplicationStyle.h"
 #include "app/MainWindow.h"
+#include "core/CrashHandler.h"
 #include "core/Logger.h"
 #include "oral/OralAdmissionsCli.h"
 #include "ui/Icons.h"
@@ -25,6 +26,7 @@ int main(int argc, char *argv[])
     if (!Logger::install()) {
         qWarning() << "Unable to write log files under" << Logger::logDirectory();
     }
+    CrashHandler::install();
     qInfo() << "LiveMix Studio" << QApplication::applicationVersion()
             << "starting; log directory:" << Logger::logDirectory();
 

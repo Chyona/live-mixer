@@ -11,6 +11,7 @@
 #include "../api/HttpClient.h"
 #include "../core/MediaUtils.h"
 #include "../media/FfmpegUtils.h"
+#include "../services/TelemetryService.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -228,6 +229,14 @@ void PipelineService::run()
 
     m_clock.start();
     initRun();
+    const auto failRun = [this](Stage stage, const QString &message) {
+        QString finalMessage = message;
+        if (isCancelled()) {
+            finalMessage = QStringLiteral("已取消生成");
+        }
+        addLog(stage, finalMessage, StudioData::Tone::Muted, false);
+        emit finished(false, finalMessage, DigitalResult());
+    };
 
     const QString cacheDir = m_request.cacheDir.trimmed();
     m_workDir = QDir(cacheDir).filePath(
@@ -235,10 +244,8 @@ void PipelineService::run()
             .arg(m_request.runId)
             .arg(QDateTime::currentMSecsSinceEpoch()));
     if (!QDir().mkpath(m_workDir)) {
-        const QString error = QStringLiteral("无法创建数字人临时目录：%1")
-                                  .arg(m_workDir);
-        addLog(Stage::Parse, error, StudioData::Tone::Muted);
-        emit finished(false, error, DigitalResult());
+        failRun(Stage::Parse,
+                QStringLiteral("无法创建数字人临时目录：%1").arg(m_workDir));
         return;
     }
 
@@ -249,12 +256,7 @@ void PipelineService::run()
 
     QString error;
     if (!prepareAvatar(&capcut, &http, &error)) {
-        if (isCancelled()) {
-            emit finished(false, QStringLiteral("已取消生成"), DigitalResult());
-            return;
-        }
-        addLog(Stage::Parse, error, StudioData::Tone::Muted);
-        emit finished(false, error, DigitalResult());
+        failRun(Stage::Parse, error);
         return;
     }
     if (isCancelled()) {
@@ -262,8 +264,7 @@ void PipelineService::run()
         return;
     }
     if (!prepareVoice(&api, &capcut, &error)) {
-        addLog(Stage::Voice, error, StudioData::Tone::Muted);
-        emit finished(false, error, DigitalResult());
+        failRun(Stage::Voice, error);
         return;
     }
     if (isCancelled()) {
@@ -271,8 +272,7 @@ void PipelineService::run()
         return;
     }
     if (!driveAvatar(&api, &error)) {
-        addLog(Stage::Drive, error, StudioData::Tone::Muted);
-        emit finished(false, error, DigitalResult());
+        failRun(Stage::Drive, error);
         return;
     }
     if (isCancelled()) {
@@ -280,8 +280,7 @@ void PipelineService::run()
         return;
     }
     if (!composeDraft(&capcut, &assets, &api, &http, &error)) {
-        addLog(Stage::Render, error, StudioData::Tone::Muted);
-        emit finished(false, error, DigitalResult());
+        failRun(Stage::Render, error);
         return;
     }
 
@@ -334,8 +333,27 @@ void PipelineService::finishStage(Stage stage, const QString &detail)
     setStage(stage, StudioData::StageStatus::Done, 100.0, detail);
 }
 
+namespace {
+
+QString digitalStageName(Stage stage)
+{
+    switch (stage) {
+    case Stage::Parse:
+        return QStringLiteral("Parse");
+    case Stage::Voice:
+        return QStringLiteral("Voice");
+    case Stage::Drive:
+        return QStringLiteral("Drive");
+    case Stage::Render:
+        return QStringLiteral("Render");
+    }
+    return QStringLiteral("Unknown");
+}
+
+} // namespace
+
 void PipelineService::addLog(Stage stage, const QString &text,
-                             StudioData::Tone tone)
+                             StudioData::Tone tone, bool degradedReport)
 {
     LogEntry entry;
     entry.id = QStringLiteral("log-%1").arg(++m_logSeq);
@@ -346,6 +364,24 @@ void PipelineService::addLog(Stage stage, const QString &text,
     m_run.logs.append(entry);
     if (m_run.logs.size() > 300) {
         m_run.logs.remove(0, m_run.logs.size() - 300);
+    }
+    // 过程日志同时写入应用日志文件：上报只附带 Qt 日志，失败前必须留下根因。
+    if (tone == StudioData::Tone::Muted) {
+        qWarning().noquote() << "[digital]" << text;
+        if (degradedReport) {
+            const QString detail = QStringLiteral(
+                "runId=%1; stage=%2; progress=%3; elapsedMs=%4; log=%5")
+                .arg(m_request.runId)
+                .arg(digitalStageName(stage))
+                .arg(m_run.progress, 0, 'f', 1)
+                .arg(m_run.elapsedMs)
+                .arg(text);
+            Telemetry::reportDegraded(QStringLiteral("digital"), text, detail,
+                                      QString::number(m_request.runId),
+                                      digitalStageName(stage));
+        }
+    } else {
+        qInfo().noquote() << "[digital]" << text;
     }
     emitRun();
 }
@@ -1177,7 +1213,7 @@ bool PipelineService::addBgmTrack(CapCutClient *capcut, AssetsClient *assets,
     Q_UNUSED(error);
     if (!m_request.includeBgm) {
         addLog(Stage::Render, QStringLiteral("BGM 已在成片设置中关闭"),
-               StudioData::Tone::Muted);
+               StudioData::Tone::Muted, false);
         return true;
     }
     BgmTrack track;
@@ -1240,7 +1276,9 @@ bool PipelineService::renderAndDownload(CapCutClient *capcut, HttpClient *http,
     clock.start();
     int lastProgress = -1;
     QString lastStatus;
+    QString lastPollError;
     QString videoUrl;
+    bool renderCompleted = false;
     while (clock.elapsed() < kRenderTimeoutMs) {
         if (isCancelled()) {
             if (error) {
@@ -1251,6 +1289,7 @@ bool PipelineService::renderAndDownload(CapCutClient *capcut, HttpClient *http,
         CapCutVideoStatus status;
         QString statusError;
         if (!capcut->genVideoStatus(draftUrl, &status, &statusError)) {
+            lastPollError = statusError;
             addLog(Stage::Render,
                    QStringLiteral("查询渲染状态失败，正在重试：%1")
                        .arg(statusError),
@@ -1260,6 +1299,7 @@ bool PipelineService::renderAndDownload(CapCutClient *capcut, HttpClient *http,
         }
         const QString state = status.status.toLower();
         if (state == QLatin1String("completed")) {
+            renderCompleted = true;
             videoUrl = status.videoUrl;
             break;
         }
@@ -1286,7 +1326,15 @@ bool PipelineService::renderAndDownload(CapCutClient *capcut, HttpClient *http,
     }
     if (videoUrl.trimmed().isEmpty()) {
         if (error) {
-            *error = QStringLiteral("云端渲染完成，但没有返回成片地址。");
+            if (renderCompleted) {
+                *error = QStringLiteral("云端渲染完成，但没有返回成片地址。");
+            } else {
+                *error = QStringLiteral("云端渲染超时（超过 30 分钟），请稍后在剪映草稿中查看。");
+                if (!lastPollError.isEmpty()) {
+                    *error += QStringLiteral("（最近状态查询错误：%1）")
+                                  .arg(lastPollError);
+                }
+            }
         }
         return false;
     }
@@ -1356,6 +1404,10 @@ bool PipelineService::renderAndDownload(CapCutClient *capcut, HttpClient *http,
         if (FfmpegUtils::extractThumbnail(m_videoPath, 1000, previewPath,
                                           &previewError)) {
             m_previewPath = previewPath;
+        } else {
+            addLog(Stage::Render,
+                   QStringLiteral("成片首帧预览生成失败：%1").arg(previewError),
+                   StudioData::Tone::Muted);
         }
     }
     setStage(Stage::Render, StudioData::StageStatus::Running, 92.0,
@@ -1369,7 +1421,7 @@ bool PipelineService::downloadDraft(CapCutClient *capcut, QString *error)
     if (m_request.draftRoot.trimmed().isEmpty()) {
         addLog(Stage::Render,
                QStringLiteral("未配置剪映草稿目录，草稿保留在云端"),
-               StudioData::Tone::Muted);
+               StudioData::Tone::Muted, false);
         return true;
     }
     setStage(Stage::Render, StudioData::StageStatus::Running, 94.0,

@@ -1,6 +1,7 @@
 #include "DigitalPage.h"
 
 #include "DigitalPageHelpers.h"
+#include "../services/TelemetryService.h"
 #include "DigitalPageWidgets.h"
 
 #include "../core/AppConfig.h"
@@ -89,6 +90,10 @@ void DigitalPage::toggleVoiceSample(const QString &voiceId)
         path = DigitalUi::sampleAudioLocalPath(voice.id);
     }
     if (path.isEmpty() || !QFileInfo::exists(path)) {
+        Telemetry::reportDegraded(
+            QStringLiteral("playback"), QStringLiteral("音色示例音文件不可用"),
+            QStringLiteral("voiceId=%1; path=%2").arg(voiceId, path), voiceId,
+            QStringLiteral("sample"));
         emit toastRequested(QStringLiteral("该音色暂无可用示例音"));
         return;
     }
@@ -643,6 +648,10 @@ void DigitalPage::openCloneVoiceDialog()
         const QString path =
             DigitalUi::sampleAudioLocalPath(defaultVoiceId());
         if (path.isEmpty()) {
+            Telemetry::reportDegraded(
+                QStringLiteral("playback"), QStringLiteral("音色克隆示例样本不可用"),
+                QStringLiteral("voiceId=%1").arg(defaultVoiceId()), QString(),
+                QStringLiteral("sample"));
             emit toastRequested(QStringLiteral("示例样本不可用"));
             return;
         }
@@ -691,7 +700,14 @@ void DigitalPage::openCloneVoiceDialog()
                 }
             });
     connect(state->player, &QMediaPlayer::errorOccurred, card,
-            [stopPreview](QMediaPlayer::Error, const QString &) {
+            [state, stopPreview](QMediaPlayer::Error error, const QString &message) {
+                Telemetry::reportRuntimeError(
+                    QStringLiteral("playback"), QStringLiteral("人声样本试听失败"),
+                    QStringLiteral("path=%1; errorCode=%2; error=%3")
+                        .arg(state->samplePath)
+                        .arg(static_cast<int>(error))
+                        .arg(message),
+                    QString(), QStringLiteral("voice_sample"));
                 stopPreview();
             });
     connect(state->nameEdit, &QLineEdit::textChanged, card,
@@ -828,14 +844,24 @@ void DigitalPage::openCloneVoiceDialog()
                                 if (state->refresh) {
                                     state->refresh();
                                 }
+                                const QString failureMessage =
+                                    error.isEmpty() ? QStringLiteral("请稍后重试。")
+                                                    : error;
+                                Telemetry::reportRuntimeError(
+                                    QStringLiteral("voice_clone"),
+                                    QStringLiteral("克隆音色失败"),
+                                    QStringLiteral("name=%1; sample=%2; error=%3")
+                                        .arg(state->nameEdit->text().trimmed(),
+                                             state->sampleLabel,
+                                             failureMessage),
+                                    QString(), QStringLiteral("clone"),
+                                    failureMessage.contains(QStringLiteral("已取消")));
                                 QMessageBox::warning(
                                     this, QStringLiteral("克隆音色失败"),
-                                    error.isEmpty()
-                                        ? QStringLiteral("请稍后重试。")
-                                        : error);
+                                    failureMessage);
                                 emit toastRequested(
                                     QStringLiteral("克隆音色失败：%1")
-                                        .arg(error));
+                                        .arg(failureMessage));
                                 return;
                             }
                             state->voice = makeClonedVoice(

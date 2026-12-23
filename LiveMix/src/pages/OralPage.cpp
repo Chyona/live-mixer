@@ -4509,6 +4509,9 @@ void OralPage::probeSourceMetadata(const QString &path)
 {
     const QString ffprobe = FfmpegLocator::ffprobePath();
     if (ffprobe.isEmpty()) {
+        Telemetry::reportDegraded(
+            QStringLiteral("oral"), QStringLiteral("未找到 ffprobe，无法读取素材元数据"),
+            QStringLiteral("path=%1").arg(path), QString(), QStringLiteral("metadata"));
         return;
     }
     auto *process = new QProcess(this);
@@ -4516,6 +4519,15 @@ void OralPage::probeSourceMetadata(const QString &path)
             this,
             [this, process, path](int exitCode, QProcess::ExitStatus status) {
                 if (exitCode != 0 || status != QProcess::NormalExit) {
+                    const QString stderrText =
+                        QString::fromLocal8Bit(process->readAllStandardError()).trimmed();
+                    qWarning() << "[oral] ffprobe metadata failed:" << path << exitCode
+                               << stderrText;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("oral"), QStringLiteral("读取素材元数据失败"),
+                        QStringLiteral("path=%1; exitCode=%2; stderr=%3")
+                            .arg(path).arg(exitCode).arg(stderrText.right(600)),
+                        QString(), QStringLiteral("metadata"));
                     process->deleteLater();
                     return;
                 }
@@ -4770,6 +4782,10 @@ void OralPage::startNextThumbnailJob()
         ? FfmpegUtils::posterFrameCachePath(path)
         : FfmpegUtils::thumbnailCachePath(path);
     if (!QDir().mkpath(QFileInfo(cachePath).absolutePath())) {
+        Telemetry::reportDegraded(
+            QStringLiteral("oral"), QStringLiteral("创建预览缓存目录失败"),
+            QStringLiteral("path=%1; cache=%2").arg(path, cachePath),
+            QString(), QStringLiteral("thumbnail"));
         m_failedPreviewPaths.insert(path);
         startNextThumbnailJob();
         return;
@@ -4793,6 +4809,15 @@ void OralPage::startNextThumbnailJob()
                     image = QImage(cachePath);
                 }
                 if (image.isNull()) {
+                    qWarning() << "[oral] preview frame extraction failed:" << path
+                               << exitCode;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("oral"), QStringLiteral("生成素材预览帧失败"),
+                        QStringLiteral("path=%1; exitCode=%2; poster=%3")
+                            .arg(path).arg(exitCode)
+                            .arg(posterFrame ? QStringLiteral("true")
+                                             : QStringLiteral("false")),
+                        QString(), QStringLiteral("thumbnail"));
                     m_failedPreviewPaths.insert(path);
                 } else if (posterFrame) {
                     applyPosterFrame(path, image);
@@ -4802,13 +4827,19 @@ void OralPage::startNextThumbnailJob()
                 startNextThumbnailJob();
             });
     connect(process, &QProcess::errorOccurred, this,
-            [this, process, path](QProcess::ProcessError error) {
+            [this, process, path, ffmpeg](QProcess::ProcessError error) {
                 if (error != QProcess::FailedToStart || m_thumbnailProcess != process) {
                     return;
                 }
+                const QString errorText = process->errorString();
                 process->deleteLater();
                 m_thumbnailProcess = nullptr;
                 m_thumbnailInFlight = PreviewFrameJob();
+                Telemetry::reportDegraded(
+                    QStringLiteral("oral"), QStringLiteral("启动预览帧生成进程失败"),
+                    QStringLiteral("path=%1; ffmpeg=%2; error=%3")
+                        .arg(path, ffmpeg, errorText),
+                    QString(), QStringLiteral("thumbnail"));
                 m_failedPreviewPaths.insert(path);
                 startNextThumbnailJob();
             });
@@ -5674,6 +5705,25 @@ void OralPage::onPipelineRunUpdated(const StudioData::OralRun &run)
         true);
 }
 
+namespace {
+
+QString oralStageKey(StudioData::OralStage stage)
+{
+    switch (stage) {
+    case StudioData::OralStage::Analyze:
+        return QStringLiteral("Analyze");
+    case StudioData::OralStage::Match:
+        return QStringLiteral("Match");
+    case StudioData::OralStage::Compose:
+        return QStringLiteral("Compose");
+    case StudioData::OralStage::Render:
+        return QStringLiteral("Render");
+    }
+    return QStringLiteral("Unknown");
+}
+
+} // namespace
+
 void OralPage::onPipelineFinished(bool success, const QString &message,
                                   const StudioData::OralResult &result)
 {
@@ -5698,10 +5748,42 @@ void OralPage::onPipelineFinished(bool success, const QString &message,
     if (!success) {
         m_run.done = true;
         updateProcessing();
-        Telemetry::reportTaskFailure(QStringLiteral("oral"), message);
+        const QString failureMessage = message.trimmed().isEmpty()
+            ? QStringLiteral("智能口播生成失败（未返回错误原因）")
+            : message;
+        const QString stageKey = oralStageKey(m_run.stage);
+        QString stageLabel;
+        QString stageDetail;
+        double stageProgress = 0.0;
+        for (const StudioData::OralStageState &stage : m_run.stages) {
+            if (stage.key == m_run.stage) {
+                stageLabel = stage.label;
+                stageDetail = stage.detail;
+                stageProgress = stage.progress;
+                break;
+            }
+        }
+        const QString detail = QStringLiteral(
+            "runId=%1; stage=%2; stageLabel=%3; stageProgress=%4; overallProgress=%5; "
+            "elapsedMs=%6; templateId=%7; source=%8; matchedMaterials=%9; "
+            "subtitleCount=%10; stageDetail=%11")
+            .arg(m_runId)
+            .arg(stageKey)
+            .arg(stageLabel)
+            .arg(stageProgress, 0, 'f', 1)
+            .arg(m_run.progress, 0, 'f', 1)
+            .arg(m_run.elapsedMs)
+            .arg(m_project.templateId)
+            .arg(QFileInfo(m_project.source.filePath).fileName())
+            .arg(m_run.matchedMaterials)
+            .arg(m_run.subtitleCount)
+            .arg(stageDetail);
+        Telemetry::reportTaskFailure(
+            QStringLiteral("oral"), failureMessage, QString::number(m_runId),
+            stageKey, detail, failureMessage.contains(QStringLiteral("已取消")));
         QMessageBox::warning(this, QStringLiteral("智能口播生成失败"),
-                             message);
-        emit toastRequested(QStringLiteral("智能口播生成失败：%1").arg(message));
+                             failureMessage);
+        emit toastRequested(QStringLiteral("智能口播生成失败：%1").arg(failureMessage));
         m_project.step = 2;
         showSetup();
         return;
@@ -5729,8 +5811,10 @@ void OralPage::onPipelineFinished(bool success, const QString &message,
 void OralPage::destroyPipeline()
 {
     if (m_pipelineService) {
-        // cancel() 只写原子标记，可从界面线程直接调用。
+        // cancel() 只写原子标记，可从界面线程直接调用；先断开界面回调，
+        // 避免旧线程晚到信号被误当成新任务结果或错误上报。
         m_pipelineService->cancel();
+        disconnect(m_pipelineService, nullptr, this, nullptr);
     }
     if (m_pipelineThread) {
         m_pipelineThread->quit();
@@ -5780,8 +5864,14 @@ void OralPage::loadHistory()
 
 void OralPage::saveHistory()
 {
-    QString dir = QFileInfo(oralHistoryFilePath()).absolutePath();
+    const QString path = oralHistoryFilePath();
+    const QString dir = QFileInfo(path).absolutePath();
     if (!QDir().mkpath(dir)) {
+        qWarning() << "Failed to create oral history directory:" << dir;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("创建口播历史目录失败"),
+            QStringLiteral("path=%1").arg(dir), QString(),
+            QStringLiteral("save_history"));
         return;
     }
     QJsonArray results;
@@ -5791,12 +5881,25 @@ void OralPage::saveHistory()
     QJsonObject root;
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("results"), results);
-    QSaveFile file(oralHistoryFilePath());
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "Failed to open oral history file:" << path
+                   << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存口播历史失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_history"));
         return;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    file.commit();
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(data) != data.size() || !file.commit()) {
+        qWarning() << "Failed to commit oral history file:" << path
+                   << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存口播历史失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_history"));
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -6076,7 +6179,14 @@ void OralPage::rebuildResult()
         m_resultPlayer->setVideoOutput(m_resultVideoItem);
         m_resultPlayer->setSource(QUrl::fromLocalFile(m_resultFilePath));
         connect(m_resultPlayer, &QMediaPlayer::errorOccurred, this,
-                [this](QMediaPlayer::Error, const QString &errorText) {
+                [this](QMediaPlayer::Error error, const QString &errorText) {
+                    Telemetry::reportRuntimeError(
+                        QStringLiteral("playback"), QStringLiteral("成片播放失败"),
+                        QStringLiteral("path=%1; errorCode=%2; error=%3")
+                            .arg(m_resultFilePath)
+                            .arg(static_cast<int>(error))
+                            .arg(errorText),
+                        m_result.id, QStringLiteral("result_playback"));
                     if (!errorText.isEmpty()) {
                         emit toastRequested(
                             QStringLiteral("成片播放失败：%1").arg(errorText));
@@ -6909,6 +7019,12 @@ void OralPage::onDraftFinished(bool success, const QString &localPath,
             m_resultDraftHint->setText(
                 QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"));
         }
+        Telemetry::reportRuntimeError(
+            QStringLiteral("draft_download"), QStringLiteral("智能口播草稿导出失败"),
+            QStringLiteral("draftId=%1; title=%2; error=%3")
+                .arg(m_result.draftId, m_result.title, error),
+            m_result.id, QStringLiteral("draft_export"),
+            error.contains(QStringLiteral("已取消")));
         emit toastRequested(QStringLiteral("剪映草稿导出失败：%1").arg(error));
         return;
     }

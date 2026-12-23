@@ -3,6 +3,7 @@
 #include "../core/AppConfig.h"
 #include "../core/MediaUtils.h"
 #include "../data/MediaRepository.h"
+#include "../services/TelemetryService.h"
 #include "FfmpegLocator.h"
 #include "MediaProbe.h"
 
@@ -1017,6 +1018,8 @@ struct RecordingService::Job
     // ffmpeg HLS 录制。
     QProcess *process = nullptr;
     QFile *logFile = nullptr;
+    int lastExitCode = -1;
+    bool lastCrashExit = false;
     QByteArray stdoutBuffer;
     QString stderrTail;
     qint64 firstOutTimeMs = -1;
@@ -1263,6 +1266,13 @@ void RecordingService::finishLinkProbe(Probe *probe, bool timedOut)
     const StartResult result =
         startStreamRecording(uri, title, forceHls, QString(), pendingId);
     if (!result.ok) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), result.error,
+            QStringLiteral("pendingId=%1; title=%2; uri=%3")
+                .arg(pendingId)
+                .arg(title)
+                .arg(QUrl(uri).adjusted(QUrl::RemoveQuery | QUrl::RemoveUserInfo).toString()),
+            QString::number(pendingId), QStringLiteral("start_stream"));
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -1563,6 +1573,15 @@ void RecordingService::finishDouyinStreamProbe(DouyinResolve *resolve, bool time
     const StartResult result =
         startStreamRecording(roomUri, resolvedTitle, false, streamUri, pendingId);
     if (!result.ok) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), result.error,
+            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; roomId=%4; streamKind=%5")
+                .arg(pendingId)
+                .arg(resolvedTitle)
+                .arg(roomUri)
+                .arg(roomId)
+                .arg(streamKind),
+            QString::number(pendingId), QStringLiteral("start_stream"));
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -1588,9 +1607,21 @@ void RecordingService::failDouyinResolve(DouyinResolve *resolve, const QString &
         resolve->reply->deleteLater();
         resolve->reply = nullptr;
     }
+    const QString detail = QStringLiteral(
+        "pendingId=%1; phase=%2; pageUri=%3; roomId=%4; streamKind=%5; title=%6")
+        .arg(pendingId)
+        .arg(resolve->phase == DouyinResolve::Phase::Page ? QStringLiteral("Page")
+                                                          : QStringLiteral("Probe"))
+        .arg(resolve->pageUri)
+        .arg(resolve->roomId)
+        .arg(resolve->streamKind)
+        .arg(resolve->title);
     delete resolve;
 
     qWarning().noquote() << message;
+    Telemetry::reportRuntimeError(
+        QStringLiteral("recording"), message, detail, QString::number(pendingId),
+        QStringLiteral("resolve"));
     emit recordingFinished(-1, pendingId, false, message);
 }
 
@@ -1924,6 +1955,7 @@ void RecordingService::finishWechatChannelsStreamProbe(
     const QString streamUri = resolve->streamUri;
     const QString streamKind = resolve->streamKind;
     const QString authorName = resolve->authorName;
+    const QString exportId = resolve->exportId;
     const qint64 pendingId = resolve->pendingId;
     m_wechatChannelsResolves.remove(resolve);
     delete resolve;
@@ -1938,6 +1970,15 @@ void RecordingService::finishWechatChannelsStreamProbe(
         pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
         pendingId);
     if (!result.ok) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), result.error,
+            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; exportId=%4; streamKind=%5")
+                .arg(pendingId)
+                .arg(resolvedTitle)
+                .arg(pageUri)
+                .arg(exportId)
+                .arg(streamKind),
+            QString::number(pendingId), QStringLiteral("start_stream"));
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -1964,9 +2005,23 @@ void RecordingService::failWechatChannelsResolve(WechatChannelsResolve *resolve,
         resolve->reply->deleteLater();
         resolve->reply = nullptr;
     }
+    const QString detail = QStringLiteral(
+        "pendingId=%1; phase=%2; pageUri=%3; exportId=%4; shortUri=%5; streamKind=%6; title=%7")
+        .arg(pendingId)
+        .arg(resolve->phase == WechatChannelsResolve::Phase::Info
+                 ? QStringLiteral("Info")
+                 : QStringLiteral("Probe"))
+        .arg(resolve->pageUri)
+        .arg(resolve->exportId)
+        .arg(resolve->shortUri)
+        .arg(resolve->streamKind)
+        .arg(resolve->title);
     delete resolve;
 
     qWarning().noquote() << message;
+    Telemetry::reportRuntimeError(
+        QStringLiteral("recording"), message, detail, QString::number(pendingId),
+        QStringLiteral("resolve"));
     emit recordingFinished(-1, pendingId, false, message);
 }
 
@@ -2348,6 +2403,15 @@ void RecordingService::finishKuaishouStreamProbe(KuaishouResolve *resolve,
         pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
         pendingId);
     if (!result.ok) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), result.error,
+            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; userId=%4; streamKind=%5")
+                .arg(pendingId)
+                .arg(resolvedTitle)
+                .arg(pageUri)
+                .arg(userId)
+                .arg(streamKind),
+            QString::number(pendingId), QStringLiteral("start_stream"));
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -2380,9 +2444,22 @@ void RecordingService::failKuaishouResolve(KuaishouResolve *resolve,
         resolve->reply->deleteLater();
         resolve->reply = nullptr;
     }
+    const QString detail = QStringLiteral(
+        "pendingId=%1; phase=%2; pageUri=%3; userId=%4; streamKind=%5; title=%6; retries=%7")
+        .arg(pendingId)
+        .arg(resolve->phase == KuaishouResolve::Phase::Page ? QStringLiteral("Page")
+                                                            : QStringLiteral("Probe"))
+        .arg(resolve->pageUri)
+        .arg(resolve->userId)
+        .arg(resolve->streamKind)
+        .arg(resolve->title)
+        .arg(resolve->pageRetryCount);
     delete resolve;
 
     qWarning().noquote() << message;
+    Telemetry::reportRuntimeError(
+        QStringLiteral("recording"), message, detail, QString::number(pendingId),
+        QStringLiteral("resolve"));
     emit recordingFinished(-1, pendingId, false, message);
 }
 
@@ -2869,6 +2946,15 @@ void RecordingService::finishBilibiliStreamProbe(BilibiliResolve *resolve,
         pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
         pendingId, browserUserAgent(), QStringLiteral("https://live.bilibili.com/"));
     if (!result.ok) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), result.error,
+            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; roomId=%4; streamKind=%5")
+                .arg(pendingId)
+                .arg(resolvedTitle)
+                .arg(pageUri)
+                .arg(roomId)
+                .arg(streamKind),
+            QString::number(pendingId), QStringLiteral("start_stream"));
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -2895,9 +2981,26 @@ void RecordingService::failBilibiliResolve(BilibiliResolve *resolve,
         resolve->reply->deleteLater();
         resolve->reply = nullptr;
     }
+    const QString phaseName = resolve->phase == BilibiliResolve::Phase::Info
+        ? QStringLiteral("Info")
+        : (resolve->phase == BilibiliResolve::Phase::PlayInfo
+               ? QStringLiteral("PlayInfo")
+               : QStringLiteral("Probe"));
+    const QString detail = QStringLiteral(
+        "pendingId=%1; phase=%2; pageUri=%3; roomId=%4; roomTitle=%5; streamKind=%6; title=%7")
+        .arg(pendingId)
+        .arg(phaseName)
+        .arg(resolve->pageUri)
+        .arg(resolve->roomId)
+        .arg(resolve->roomTitle)
+        .arg(resolve->streamKind)
+        .arg(resolve->title);
     delete resolve;
 
     qWarning().noquote() << message;
+    Telemetry::reportRuntimeError(
+        QStringLiteral("recording"), message, detail, QString::number(pendingId),
+        QStringLiteral("resolve"));
     emit recordingFinished(-1, pendingId, false, message);
 }
 
@@ -3100,8 +3203,12 @@ void RecordingService::startDownloadJob(const QString &sourceUri, const QString 
                                         qint64 pendingId)
 {
     if (!m_repository || !m_repository->isOpen() || !m_configStore) {
-        emit recordingFinished(-1, pendingId, false,
-                               QStringLiteral("本地数据库或配置不可用，无法下载。"));
+        const QString message = QStringLiteral("本地数据库或配置不可用，无法下载。");
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), message,
+            QStringLiteral("pendingId=%1; title=%2").arg(pendingId).arg(title),
+            QString::number(pendingId), QStringLiteral("start_download"));
+        emit recordingFinished(-1, pendingId, false, message);
         return;
     }
 
@@ -3111,6 +3218,12 @@ void RecordingService::startDownloadJob(const QString &sourceUri, const QString 
     QString dirError;
     if (!prepareOutputDirectory(config.storage.recordingDir, resolvedTitle, &outputDir,
                                 &dirError)) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), dirError,
+            QStringLiteral("pendingId=%1; title=%2; recordingDir=%3")
+                .arg(pendingId)
+                .arg(resolvedTitle, config.storage.recordingDir),
+            QString::number(pendingId), QStringLiteral("start_download"));
         emit recordingFinished(-1, pendingId, false, dirError);
         return;
     }
@@ -3125,9 +3238,17 @@ void RecordingService::startDownloadJob(const QString &sourceUri, const QString 
         &dbError);
     if (handle.sourceId < 0 || handle.sessionId < 0) {
         QDir(outputDir).removeRecursively();
-        emit recordingFinished(-1, pendingId, false,
-                               dbError.isEmpty() ? QStringLiteral("无法创建下载记录。")
-                                                 : dbError);
+        const QString message = dbError.isEmpty()
+            ? QStringLiteral("无法创建下载记录。")
+            : dbError;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), message,
+            QStringLiteral("pendingId=%1; title=%2; outputUrl=%3")
+                .arg(pendingId)
+                .arg(resolvedTitle)
+                .arg(QUrl(sourceUri).adjusted(QUrl::RemoveQuery | QUrl::RemoveUserInfo).toString()),
+            QString::number(pendingId), QStringLiteral("start_download"));
+        emit recordingFinished(-1, pendingId, false, message);
         return;
     }
 
@@ -3390,6 +3511,18 @@ void RecordingService::beginAudioNormalization(Job *job)
                                        QStringLiteral("下载完成（音频已转换为 AAC）"));
                 } else {
                     qWarning() << "Audio normalization failed for" << current->tempPath;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("recording"),
+                        QStringLiteral("下载视频音频归一化失败"),
+                        QStringLiteral("tempPath=%1; exitCode=%2; exitStatus=%3; "
+                                       "normalizedPath=%4")
+                            .arg(current->tempPath)
+                            .arg(exitCode)
+                            .arg(exitStatus == QProcess::NormalExit
+                                     ? QStringLiteral("NormalExit")
+                                     : QStringLiteral("CrashExit"))
+                            .arg(current->normalizedTempPath),
+                        QString::number(current->sourceId), QStringLiteral("normalize"));
                     QFile::remove(current->normalizedTempPath);
                     finishDownloadFile(
                         current, false, QStringLiteral("下载完成（音频格式转换失败）"),
@@ -3438,6 +3571,15 @@ void RecordingService::finishDownloadFile(Job *job, bool normalized,
         QFile::remove(job->tempPath);
     }
     job->warning = warning;
+    if (!warning.isEmpty()) {
+        Telemetry::reportDegraded(
+            QStringLiteral("recording"), warning,
+            QStringLiteral("sourceId=%1; title=%2; tempPath=%3; normalized=%4")
+                .arg(job->sourceId)
+                .arg(job->title, job->tempPath,
+                     normalized ? QStringLiteral("true") : QStringLiteral("false")),
+            QString::number(job->sourceId), QStringLiteral("download_finish"));
+    }
     finalize(job, true, message);
 }
 
@@ -3620,6 +3762,8 @@ void RecordingService::handleFinished(Job *job, int exitCode,
 
     handleStandardOutput(job);
     handleStandardError(job);
+    job->lastExitCode = exitCode;
+    job->lastCrashExit = exitStatus != QProcess::NormalExit;
 
     const QFileInfo playlistInfo(job->outputPath);
     const bool playlistValid = playlistInfo.isFile() && playlistInfo.size() > 0;
@@ -3729,6 +3873,25 @@ void RecordingService::finalize(Job *job, bool success, const QString &message)
 
     QString finalMessage = message;
     QString dbError;
+    if (!success && !finalMessage.contains(QStringLiteral("已取消"))
+        && !finalMessage.contains(QStringLiteral("应用退出"))
+        && !finalMessage.contains(QStringLiteral("下载已中断"))) {
+        const QString detail = QStringLiteral(
+            "mode=%1; sourceId=%2; sessionId=%3; title=%4; outputPath=%5; "
+            "exitCode=%6; crashExit=%7; stderrTail=%8")
+            .arg(job->mode == Job::Mode::Stream ? QStringLiteral("stream")
+                                                : QStringLiteral("download"))
+            .arg(job->sourceId)
+            .arg(job->sessionId)
+            .arg(job->title)
+            .arg(job->outputPath)
+            .arg(job->lastExitCode)
+            .arg(job->lastCrashExit ? QStringLiteral("true") : QStringLiteral("false"))
+            .arg(job->stderrTail.right(1500));
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), finalMessage, detail,
+            QString::number(job->sourceId), QStringLiteral("record"));
+    }
     const QString warning = success ? job->warning : QString();
     if (!m_repository->finishRecording(
             job->sourceId, job->sessionId,
@@ -3743,6 +3906,14 @@ void RecordingService::finalize(Job *job, bool success, const QString &message)
             ? dbError
             : finalMessage + QStringLiteral("（%1）").arg(dbError);
         qWarning() << "Failed to persist recording result:" << dbError;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存录制结果失败"),
+            QStringLiteral("sourceId=%1; sessionId=%2; success=%3; error=%4")
+                .arg(job->sourceId)
+                .arg(job->sessionId)
+                .arg(success ? QStringLiteral("true") : QStringLiteral("false"))
+                .arg(dbError),
+            QString::number(job->sourceId), QStringLiteral("finish_recording"));
     }
 
     const qint64 sourceId = job->sourceId;

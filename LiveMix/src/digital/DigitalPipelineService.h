@@ -67,7 +67,7 @@ private:
                   double progress, const QString &detail);
     void finishStage(DigitalData::Stage stage, const QString &detail);
     void addLog(DigitalData::Stage stage, const QString &text,
-                StudioData::Tone tone);
+                StudioData::Tone tone, bool degradedReport = true);
     void emitRun();
     void updateOverall();
 

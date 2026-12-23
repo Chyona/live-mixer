@@ -13,6 +13,7 @@
 #include <QStringList>
 #include <QUrl>
 #include <QVector>
+#include <QUrl>
 
 #include <functional>
 
@@ -26,11 +27,18 @@ public:
     // 响应头（键统一转为小写），用于读取 Retry-After 等限流提示。
     QHash<QByteArray, QByteArray> headers;
     QString error;            // 网络层错误或超时说明
+    QUrl requestUrl;          // 请求地址（diagnostic() 仅输出脱敏后的 scheme/host/path）
+    QString requestMethod;    // GET / POST 等
 
     bool isHttpOk() const { return networkOk && httpStatus >= 200 && httpStatus < 300; }
     // 解析 Retry-After（秒或 HTTP 日期）为毫秒；缺失/无效时返回 0。
     int retryAfterMs(int maxMs = 60000) const;
+    // 生成适合日志/上报的技术诊断：方法、脱敏 URL、HTTP 状态、网络错误与响应体摘要。
+    QString diagnostic() const;
 };
+
+// 给面向用户的错误消息追加 HTTP 技术诊断（用于错误日志与上报详情）。
+QString httpErrorMessage(const HttpResponse &response, const QString &message);
 
 class HttpClient
 {
@@ -92,7 +100,8 @@ public:
     static QJsonObject parseJsonObject(const QByteArray &body);
 
 private:
-    HttpResponse waitForReply(class QNetworkReply *reply, int timeoutMs,
+    HttpResponse waitForReply(class QNetworkReply *reply, const QUrl &url,
+                              const QByteArray &method, int timeoutMs,
                               const std::function<bool()> &shouldAbort = {});
 
     QNetworkAccessManager m_manager;

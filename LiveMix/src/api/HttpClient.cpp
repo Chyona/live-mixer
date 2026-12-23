@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHttpMultiPart>
+#include <QRegularExpression>
 #include <QJsonDocument>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -33,6 +34,40 @@ QString uploadFileName(const QString &filePath)
     const QString suffix = QFileInfo(filePath).suffix().toLower();
     return suffix.isEmpty() ? QStringLiteral("upload.bin")
                             : QStringLiteral("upload.") + suffix;
+}
+
+QString sanitizedUrl(const QUrl &url)
+{
+    if (!url.isValid() || url.isEmpty()) {
+        return QString();
+    }
+    QUrl copy;
+    copy.setScheme(url.scheme());
+    copy.setHost(url.host());
+    if (url.port() > 0) {
+        copy.setPort(url.port());
+    }
+    copy.setPath(url.path());
+    // 不保留 query / fragment / userInfo：素材签名地址与参数可能含凭证。
+    return copy.toString();
+}
+
+QString sanitizedBodySnippet(const QByteArray &body)
+{
+    if (body.isEmpty()) {
+        return QString();
+    }
+    QString text = QString::fromUtf8(body.left(400));
+    text.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    text.replace(QRegularExpression(QStringLiteral("sk-[A-Za-z0-9_-]{8,}")),
+                 QStringLiteral("sk-***"));
+    text.replace(
+        QRegularExpression(QStringLiteral("(?i)(bearer\\s+)[A-Za-z0-9._-]{8,}")),
+        QStringLiteral("\\1***"));
+    if (body.size() > 400) {
+        text += QStringLiteral("…");
+    }
+    return text.trimmed();
 }
 
 } // namespace
@@ -73,7 +108,44 @@ int HttpResponse::retryAfterMs(int maxMs) const
     return 0;
 }
 
-HttpResponse HttpClient::waitForReply(QNetworkReply *reply, int timeoutMs,
+QString HttpResponse::diagnostic() const
+{
+    QStringList parts;
+    if (!requestMethod.isEmpty()) {
+        parts.append(requestMethod);
+    }
+    const QString urlText = sanitizedUrl(requestUrl);
+    if (!urlText.isEmpty()) {
+        parts.append(urlText);
+    }
+    if (httpStatus > 0) {
+        parts.append(QStringLiteral("HTTP %1").arg(httpStatus));
+    } else if (!networkOk) {
+        parts.append(QStringLiteral("no-http-response"));
+    } else {
+        parts.append(QStringLiteral("HTTP 0"));
+    }
+    if (!networkOk && !error.isEmpty()) {
+        parts.append(QStringLiteral("error=%1").arg(error));
+    }
+    const QString bodySnippet = sanitizedBodySnippet(body);
+    if (!bodySnippet.isEmpty()) {
+        parts.append(QStringLiteral("body=%1").arg(bodySnippet));
+    }
+    return parts.join(QStringLiteral(" · "));
+}
+
+QString httpErrorMessage(const HttpResponse &response, const QString &message)
+{
+    const QString detail = response.diagnostic();
+    if (detail.isEmpty()) {
+        return message;
+    }
+    return QStringLiteral("%1（%2）").arg(message, detail);
+}
+
+HttpResponse HttpClient::waitForReply(QNetworkReply *reply, const QUrl &url,
+                                      const QByteArray &method, int timeoutMs,
                                       const std::function<bool()> &shouldAbort)
 {
     HttpResponse response;
@@ -82,6 +154,7 @@ HttpResponse HttpClient::waitForReply(QNetworkReply *reply, int timeoutMs,
     QTimer timer;
     QTimer abortTimer;
     bool timedOut = false;
+    bool aborted = false;
 
     timer.setSingleShot(true);
     QObject::connect(&timer, &QTimer::timeout, reply, [&] {
@@ -92,6 +165,7 @@ HttpResponse HttpClient::waitForReply(QNetworkReply *reply, int timeoutMs,
         abortTimer.setInterval(120);
         QObject::connect(&abortTimer, &QTimer::timeout, reply, [&] {
             if (shouldAbort()) {
+                aborted = true;
                 reply->abort();
             }
         });
@@ -108,6 +182,8 @@ HttpResponse HttpClient::waitForReply(QNetworkReply *reply, int timeoutMs,
     timer.stop();
     abortTimer.stop();
 
+    response.requestUrl = url;
+    response.requestMethod = QString::fromLatin1(method);
     response.httpStatus =
         reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     response.networkOk = reply->error() == QNetworkReply::NoError;
@@ -118,8 +194,13 @@ HttpResponse HttpClient::waitForReply(QNetworkReply *reply, int timeoutMs,
         response.headers.insert(name.toLower(), reply->rawHeader(name));
     }
     if (!response.networkOk) {
-        response.error = timedOut ? QStringLiteral("请求超时（%1 秒）").arg(timeoutMs / 1000)
-                                  : reply->errorString();
+        if (timedOut) {
+            response.error = QStringLiteral("请求超时（%1 秒）").arg(timeoutMs / 1000);
+        } else if (aborted) {
+            response.error = QStringLiteral("请求已取消");
+        } else {
+            response.error = reply->errorString();
+        }
     }
 
     reply->deleteLater();
@@ -131,7 +212,8 @@ HttpResponse HttpClient::get(const QUrl &url, int timeoutMs,
 {
     QNetworkRequest request(url);
     applyCommonHeaders(&request);
-    return waitForReply(m_manager.get(request), timeoutMs, shouldAbort);
+    return waitForReply(m_manager.get(request), url, QByteArrayLiteral("GET"),
+                        timeoutMs, shouldAbort);
 }
 
 HttpResponse HttpClient::getWithHeaders(
@@ -143,7 +225,8 @@ HttpResponse HttpClient::getWithHeaders(
     for (const QPair<QByteArray, QByteArray> &header : headers) {
         request.setRawHeader(header.first, header.second);
     }
-    return waitForReply(m_manager.get(request), timeoutMs, shouldAbort);
+    return waitForReply(m_manager.get(request), url, QByteArrayLiteral("GET"),
+                        timeoutMs, shouldAbort);
 }
 
 HttpResponse HttpClient::postJson(const QUrl &url, const QJsonObject &payload,
@@ -161,7 +244,8 @@ HttpResponse HttpClient::postJson(const QUrl &url, const QJsonObject &payload,
     applyCommonHeaders(&request);
 
     const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    return waitForReply(m_manager.post(request, body), timeoutMs, shouldAbort);
+    return waitForReply(m_manager.post(request, body), url, QByteArrayLiteral("POST"),
+                        timeoutMs, shouldAbort);
 }
 
 HttpResponse HttpClient::postJsonStream(
@@ -170,6 +254,8 @@ HttpResponse HttpClient::postJsonStream(
     const std::function<bool()> &shouldAbort)
 {
     HttpResponse response;
+    response.requestUrl = url;
+    response.requestMethod = QStringLiteral("POST");
 
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader,
@@ -263,6 +349,8 @@ HttpResponse HttpClient::postMultipart(
     const std::function<bool()> &shouldAbort)
 {
     HttpResponse response;
+    response.requestUrl = url;
+    response.requestMethod = QStringLiteral("POST");
 
     auto *multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
 
@@ -309,7 +397,8 @@ HttpResponse HttpClient::postMultipart(
     QNetworkReply *reply = m_manager.post(request, multiPart);
     multiPart->setParent(reply); // 请求结束后释放文件与表单
 
-    response = waitForReply(reply, timeoutMs, shouldAbort);
+    response = waitForReply(reply, url, QByteArrayLiteral("POST"), timeoutMs,
+                            shouldAbort);
     return response;
 }
 
@@ -431,9 +520,21 @@ bool HttpClient::downloadToFile(const QUrl &url, const QString &targetPath,
     QTimer abortTimer;
     bool timedOut = false;
     bool aborted = false;
+    QByteArray responseHead;
+    QString writeError;
 
-    QObject::connect(reply, &QNetworkReply::readyRead, &loop,
-                     [&] { file.write(reply->readAll()); });
+    QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&] {
+        const QByteArray chunk = reply->readAll();
+        if (responseHead.size() < 400) {
+            responseHead.append(chunk.left(400 - responseHead.size()));
+        }
+        if (file.write(chunk) != chunk.size()) {
+            if (writeError.isEmpty()) {
+                writeError = file.errorString();
+            }
+            reply->abort();
+        }
+    });
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     if (progress) {
         QObject::connect(reply, &QNetworkReply::downloadProgress, &loop,
@@ -466,10 +567,17 @@ bool HttpClient::downloadToFile(const QUrl &url, const QString &targetPath,
     timer.stop();
     abortTimer.stop();
 
-    file.write(reply->readAll());
+    const QByteArray tail = reply->readAll();
+    if (responseHead.size() < 400) {
+        responseHead.append(tail.left(400 - responseHead.size()));
+    }
+    if (file.write(tail) != tail.size() && writeError.isEmpty()) {
+        writeError = file.errorString();
+    }
 
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const bool ok = !timedOut && !aborted && reply->error() == QNetworkReply::NoError
+    bool ok = !timedOut && !aborted && writeError.isEmpty()
+        && reply->error() == QNetworkReply::NoError
         && status >= 200 && status < 300;
     // 错误信息要能直接展示在界面上，不能带出带签名的完整 URL。
     QString replyError;
@@ -491,6 +599,25 @@ bool HttpClient::downloadToFile(const QUrl &url, const QString &targetPath,
             text = text.mid(dash + 3);
         }
         replyError = text;
+    }
+    if (!writeError.isEmpty()) {
+        replyError = QStringLiteral("写入下载文件失败：%1").arg(writeError);
+        ok = false;
+    }
+    if (!ok) {
+        QStringList parts;
+        parts.append(QStringLiteral("GET"));
+        const QString safeUrl = sanitizedUrl(url);
+        if (!safeUrl.isEmpty()) {
+            parts.append(safeUrl);
+        }
+        parts.append(status > 0 ? QStringLiteral("HTTP %1").arg(status)
+                                : QStringLiteral("no-http-response"));
+        const QString bodySnippet = sanitizedBodySnippet(responseHead);
+        if (!bodySnippet.isEmpty()) {
+            parts.append(QStringLiteral("body=%1").arg(bodySnippet));
+        }
+        replyError += QStringLiteral("（%1）").arg(parts.join(QStringLiteral(" · ")));
     }
     reply->deleteLater();
 

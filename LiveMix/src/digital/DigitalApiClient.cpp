@@ -69,7 +69,8 @@ QString apiError(const HttpResponse &response)
     if (message.isEmpty() && response.httpStatus > 0) {
         message = QStringLiteral("HTTP %1").arg(response.httpStatus);
     }
-    return message.isEmpty() ? QStringLiteral("请求失败。") : message;
+    return httpErrorMessage(response,
+                            message.isEmpty() ? QStringLiteral("请求失败。") : message);
 }
 
 QString contentText(const QJsonValue &value)
@@ -582,9 +583,10 @@ bool ApiClient::alignCaptions(const QString &apiKey, const QString &audioUrl,
                                         .value(QStringLiteral("message"))
                                         .toString()
                                         .trimmed();
-            *error = message.isEmpty()
-                ? QStringLiteral("字幕对齐失败：错误码 %1").arg(code)
-                : QStringLiteral("字幕对齐失败：%1").arg(message);
+            *error = httpErrorMessage(
+                response, message.isEmpty()
+                              ? QStringLiteral("字幕对齐失败：错误码 %1").arg(code)
+                              : QStringLiteral("字幕对齐失败：%1").arg(message));
         }
         return false;
     }

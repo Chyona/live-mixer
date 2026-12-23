@@ -10,6 +10,7 @@
 #include "../core/MediaUtils.h"
 #include "../media/FfmpegUtils.h"
 #include "../oral/OralAsrClient.h"
+#include "../services/TelemetryService.h"
 #include "../oral/OralMediaUtils.h"
 #include "MixcutEditPlanBuilder.h"
 #include "MixcutLlmClient.h"
@@ -18,6 +19,7 @@
 #include "MixcutTtsClient.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -290,8 +292,31 @@ void PipelineService::setStage(StudioData::MixcutStage stage,
     emitRun();
 }
 
+namespace {
+
+QString mixcutStageName(StudioData::MixcutStage stage)
+{
+    switch (stage) {
+    case StudioData::MixcutStage::Parse:
+        return QStringLiteral("Parse");
+    case StudioData::MixcutStage::Voice:
+        return QStringLiteral("Voice");
+    case StudioData::MixcutStage::Match:
+        return QStringLiteral("Match");
+    case StudioData::MixcutStage::Design:
+        return QStringLiteral("Design");
+    case StudioData::MixcutStage::Timeline:
+        return QStringLiteral("Timeline");
+    case StudioData::MixcutStage::Render:
+        return QStringLiteral("Render");
+    }
+    return QStringLiteral("Unknown");
+}
+
+} // namespace
+
 void PipelineService::addLog(StudioData::MixcutStage stage, const QString &text,
-                             StudioData::Tone tone)
+                             StudioData::Tone tone, bool degradedReport)
 {
     StudioData::MixcutLogEntry entry;
     entry.id = QStringLiteral("log-%1").arg(++m_logSequence);
@@ -303,6 +328,25 @@ void PipelineService::addLog(StudioData::MixcutStage stage, const QString &text,
     // 过程页最多保留最近 500 条，避免长任务日志无限增长。
     if (m_run.logs.size() > 500) {
         m_run.logs.remove(0, m_run.logs.size() - 500);
+    }
+    // 过程日志同时写入应用日志文件：上报只附带 Qt 日志，失败前必须留下根因。
+    if (tone == StudioData::Tone::Muted) {
+        qWarning().noquote() << "[mixcut]" << text;
+        if (degradedReport) {
+            const QString detail = QStringLiteral(
+                "runId=%1; stage=%2; progress=%3; elapsedMs=%4; durationMs=%5; log=%6")
+                .arg(m_request.runId)
+                .arg(mixcutStageName(stage))
+                .arg(m_run.progress, 0, 'f', 1)
+                .arg(m_run.elapsedMs)
+                .arg(m_run.durationMs)
+                .arg(text);
+            Telemetry::reportDegraded(QStringLiteral("mixcut"), text, detail,
+                                      QString::number(m_request.runId),
+                                      mixcutStageName(stage));
+        }
+    } else {
+        qInfo().noquote() << "[mixcut]" << text;
     }
     emitRun();
 }
@@ -324,6 +368,14 @@ void PipelineService::cancel()
 void PipelineService::run()
 {
     initRun();
+    const auto failRun = [this](StudioData::MixcutStage stage, const QString &message) {
+        QString finalMessage = message;
+        if (isCancelled()) {
+            finalMessage = QStringLiteral("已取消生成");
+        }
+        addLog(stage, finalMessage, StudioData::Tone::Muted, false);
+        emit finished(false, finalMessage, StudioData::MixcutResult());
+    };
     addLog(StudioData::MixcutStage::Parse,
            QStringLiteral("开始智能混剪：%1 个素材 · %2 字文案 · %3 音色")
                .arg(m_request.project.materials.size())
@@ -332,24 +384,21 @@ void PipelineService::run()
            StudioData::Tone::Info);
 
     if (m_request.apiKey.trimmed().isEmpty()) {
-        const QString message = QStringLiteral("请先在设置中填写 API Key，再开始混剪。");
-        addLog(StudioData::MixcutStage::Parse, message, StudioData::Tone::Muted);
-        emit finished(false, message, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Parse,
+                QStringLiteral("请先在设置中填写 API Key，再开始混剪。"));
         return;
     }
     if (m_request.project.script.trimmed().isEmpty()) {
-        const QString message = QStringLiteral("口播文案为空，请先生成或填写文案。");
-        addLog(StudioData::MixcutStage::Parse, message, StudioData::Tone::Muted);
-        emit finished(false, message, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Parse,
+                QStringLiteral("口播文案为空，请先生成或填写文案。"));
         return;
     }
 
     m_workDir = QDir(m_request.cacheDir)
                     .filePath(QStringLiteral("work_%1").arg(m_request.runId));
     if (!QDir().mkpath(m_workDir)) {
-        const QString message = QStringLiteral("无法创建混剪工作目录：%1").arg(m_workDir);
-        addLog(StudioData::MixcutStage::Parse, message, StudioData::Tone::Muted);
-        emit finished(false, message, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Parse,
+                QStringLiteral("无法创建混剪工作目录：%1").arg(m_workDir));
         return;
     }
 
@@ -371,8 +420,7 @@ void PipelineService::run()
 
     QString error;
     if (!analyzeMaterials(&http, &plan.library, &error)) {
-        addLog(StudioData::MixcutStage::Parse, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Parse, error);
         return;
     }
     setStage(StudioData::MixcutStage::Parse, StudioData::StageStatus::Done, 100,
@@ -391,8 +439,7 @@ void PipelineService::run()
     }
 
     if (!understandSpeech(&http, &llm, &plan, &error)) {
-        addLog(StudioData::MixcutStage::Voice, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Voice, error);
         return;
     }
     m_run.durationMs = plan.durationMs;
@@ -413,8 +460,7 @@ void PipelineService::run()
     }
 
     if (!planTimeline(&llm, &plan, &error)) {
-        addLog(StudioData::MixcutStage::Match, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Match, error);
         return;
     }
     setStage(StudioData::MixcutStage::Match, StudioData::StageStatus::Done, 100,
@@ -432,8 +478,7 @@ void PipelineService::run()
     }
 
     if (!buildPackaging(&http, &llm, &plan, &error)) {
-        addLog(StudioData::MixcutStage::Design, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Design, error);
         return;
     }
     setStage(StudioData::MixcutStage::Design, StudioData::StageStatus::Done, 100,
@@ -455,8 +500,7 @@ void PipelineService::run()
     }
 
     if (!finalizeTimeline(&plan, &error)) {
-        addLog(StudioData::MixcutStage::Timeline, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Timeline, error);
         return;
     }
     setStage(StudioData::MixcutStage::Timeline, StudioData::StageStatus::Done, 100,
@@ -469,18 +513,15 @@ void PipelineService::run()
     // 6. 合成：落轨 → 云渲染 → 下载成片与剪映草稿。
     CapCutDraft draft;
     if (!composeDraft(&plan, &capcut, &http, m_workDir, &draft, &error)) {
-        addLog(StudioData::MixcutStage::Render, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Render, error);
         return;
     }
     m_draftId = draft.id;
 
     const QString outputDir = m_request.outputDir;
     if (!QDir().mkpath(outputDir)) {
-        const QString message =
-            QStringLiteral("无法创建成片输出目录：%1").arg(outputDir);
-        addLog(StudioData::MixcutStage::Render, message, StudioData::Tone::Muted);
-        emit finished(false, message, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Render,
+                QStringLiteral("无法创建成片输出目录：%1").arg(outputDir));
         return;
     }
     const QString outputPath =
@@ -489,8 +530,7 @@ void PipelineService::run()
     QString draftPath;
     if (!renderAndDownload(plan, &capcut, draft, outputPath, &draftPath,
                            &error)) {
-        addLog(StudioData::MixcutStage::Render, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::MixcutResult());
+        failRun(StudioData::MixcutStage::Render, error);
         return;
     }
 
@@ -789,7 +829,7 @@ bool PipelineService::analyzeMaterials(HttpClient *http, MaterialLibrary *librar
                               "其余使用本地特征标签，控制分析耗时与费用")
                    .arg(clips.size())
                    .arg(kMaxLlmClipAnalysis),
-               StudioData::Tone::Muted);
+               StudioData::Tone::Muted, false);
     }
     int analyzed = 0;
     const int batchSize = 8;
@@ -1124,7 +1164,9 @@ bool PipelineService::analyzeSemantics(LlmClient *llm, EditPlan *plan,
            QStringLiteral("语义分析失败，使用本地兜底：%1").arg(llmError),
            StudioData::Tone::Muted);
     buildFallbackSemantics(plan);
-    *error = llmError;
+    if (error) {
+        error->clear();
+    }
     return true;
 }
 
@@ -2284,6 +2326,7 @@ bool PipelineService::renderAndDownload(const EditPlan &plan,
     renderClock.start();
     int lastReported = -1;
     bool completed = false;
+    QString lastStatusError;
     while (renderClock.elapsed() < kRenderTimeoutMs) {
         if (isCancelled()) {
             if (error) {
@@ -2294,6 +2337,7 @@ bool PipelineService::renderAndDownload(const EditPlan &plan,
         CapCutVideoStatus status;
         QString statusError;
         if (!capcut->genVideoStatus(draft, &status, &statusError)) {
+            lastStatusError = statusError;
             addLog(StudioData::MixcutStage::Render,
                    QStringLiteral("查询渲染状态失败：%1").arg(statusError),
                    StudioData::Tone::Muted);
@@ -2332,6 +2376,10 @@ bool PipelineService::renderAndDownload(const EditPlan &plan,
     if (!completed) {
         if (error) {
             *error = QStringLiteral("云渲染超时（超过 30 分钟），请稍后在剪映草稿中查看。");
+            if (!lastStatusError.isEmpty()) {
+                *error += QStringLiteral("（最近状态查询错误：%1）")
+                              .arg(lastStatusError);
+            }
         }
         return false;
     }

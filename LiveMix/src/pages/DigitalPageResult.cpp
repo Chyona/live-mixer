@@ -1,6 +1,7 @@
 #include "DigitalPage.h"
 
 #include "DigitalPageHelpers.h"
+#include "../services/TelemetryService.h"
 
 #include "../digital/DigitalAvatarCache.h"
 #include "../ui/Controls.h"
@@ -445,7 +446,7 @@ void DigitalPage::rebuildResult()
         m_resultPlayer->setVideoOutput(m_resultVideoItem);
         m_resultPlayer->setSource(QUrl::fromLocalFile(exportPath));
         connect(m_resultPlayer, &QMediaPlayer::errorOccurred, this,
-                [this](QMediaPlayer::Error, const QString &errorText) {
+                [this, exportPath](QMediaPlayer::Error error, const QString &errorText) {
                     m_playing = false;
                     if (m_playTimer) {
                         m_playTimer->stop();
@@ -455,6 +456,13 @@ void DigitalPage::rebuildResult()
                         m_resultMediaStack->setCurrentIndex(0);
                     }
                     updatePlaybackControls();
+                    Telemetry::reportRuntimeError(
+                        QStringLiteral("playback"), QStringLiteral("成片播放失败"),
+                        QStringLiteral("path=%1; errorCode=%2; error=%3")
+                            .arg(exportPath)
+                            .arg(static_cast<int>(error))
+                            .arg(errorText),
+                        m_result.id, QStringLiteral("result_playback"));
                     if (!errorText.isEmpty()) {
                         emit toastRequested(
                             QStringLiteral("成片播放失败：%1").arg(errorText));
@@ -713,6 +721,10 @@ void DigitalPage::rebuildResult()
         const QString dir = QFileInfo(exportPath).absolutePath();
         QDir().mkpath(dir);
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(dir))) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("filesystem"), QStringLiteral("无法打开成片目录"),
+                QStringLiteral("dir=%1; exists=%2").arg(dir).arg(QDir(dir).exists()),
+                m_result.id, QStringLiteral("open_dir"));
             emit toastRequested(
                 QStringLiteral("无法打开成片目录：%1").arg(dir));
         }
@@ -736,11 +748,19 @@ void DigitalPage::rebuildResult()
             return;
         }
         if (!QDir(draftPath).exists()) {
+            Telemetry::reportDegraded(
+                QStringLiteral("filesystem"), QStringLiteral("剪映草稿目录不存在"),
+                QStringLiteral("path=%1").arg(draftPath), m_result.id,
+                QStringLiteral("open_draft"));
             emit toastRequested(
                 QStringLiteral("剪映草稿目录不存在：%1").arg(draftPath));
             return;
         }
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(draftPath))) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("filesystem"), QStringLiteral("无法打开剪映草稿目录"),
+                QStringLiteral("path=%1").arg(draftPath), m_result.id,
+                QStringLiteral("open_draft"));
             emit toastRequested(
                 QStringLiteral("无法打开剪映草稿目录：%1").arg(draftPath));
         }

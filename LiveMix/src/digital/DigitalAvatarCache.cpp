@@ -5,6 +5,7 @@
 #include "DigitalAssetsClient.h"
 #include "../api/HttpClient.h"
 #include "../media/FfmpegUtils.h"
+#include "../services/TelemetryService.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -15,6 +16,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QDebug>
 
 namespace Digital {
 namespace AvatarCache {
@@ -41,12 +43,26 @@ void writeMetadata(const QString &avatarId, qint64 durationMs, int width,
     object.insert(QStringLiteral("file_size"), double(fileSize));
     object.insert(QStringLiteral("downloaded_at"),
                   double(QDateTime::currentMSecsSinceEpoch()));
-    QSaveFile file(metadataPath(avatarId));
+    const QString path = metadataPath(avatarId);
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "Failed to open avatar metadata file:" << path
+                   << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("写入数字人缓存元数据失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            avatarId, QStringLiteral("avatar_cache"));
         return;
     }
-    file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
-    file.commit();
+    const QByteArray data = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    if (file.write(data) != data.size() || !file.commit()) {
+        qWarning() << "Failed to commit avatar metadata file:" << path
+                   << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("写入数字人缓存元数据失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            avatarId, QStringLiteral("avatar_cache"));
+    }
 }
 
 } // namespace
@@ -194,7 +210,15 @@ bool ensureVideo(HttpClient *http, const DigitalData::DigitalAvatar &avatar,
     writeMetadata(id, durationMs, width, height, fileSize);
 
     QString thumbError;
-    FfmpegUtils::extractThumbnail(path, 500, thumbnailPath(id), &thumbError);
+    if (!FfmpegUtils::extractThumbnail(path, 500, thumbnailPath(id), &thumbError)
+        && !thumbError.isEmpty()) {
+        qWarning() << "Avatar thumbnail extraction failed:" << id << thumbError;
+        Telemetry::reportDegraded(
+            QStringLiteral("avatar_download"), QStringLiteral("预置数字人封面生成失败"),
+            QStringLiteral("avatarId=%1; path=%2; error=%3")
+                .arg(id, path, thumbError),
+            id, QStringLiteral("thumbnail"));
+    }
 
     if (localPath) {
         *localPath = path;

@@ -36,6 +36,25 @@ using namespace DigitalData;
 
 namespace {
 
+QString digitalStageKey(DigitalData::Stage stage)
+{
+    switch (stage) {
+    case DigitalData::Stage::Parse:
+        return QStringLiteral("Parse");
+    case DigitalData::Stage::Voice:
+        return QStringLiteral("Voice");
+    case DigitalData::Stage::Drive:
+        return QStringLiteral("Drive");
+    case DigitalData::Stage::Render:
+        return QStringLiteral("Render");
+    }
+    return QStringLiteral("Unknown");
+}
+
+} // namespace
+
+namespace {
+
 class ProcessingStagePanel : public QWidget
 {
 public:
@@ -228,13 +247,42 @@ void DigitalPage::onPipelineFinished(
 
     if (!success) {
         m_hasRun = false;
-        if (!message.isEmpty()) {
-            Telemetry::reportTaskFailure(QStringLiteral("digital"), message);
-            QMessageBox::warning(this, QStringLiteral("数字人口播生成失败"),
-                                 message);
-            emit toastRequested(
-                QStringLiteral("数字人口播生成失败：%1").arg(message));
+        const QString failureMessage = message.trimmed().isEmpty()
+            ? QStringLiteral("数字人口播生成失败（未返回错误原因）")
+            : message;
+        const QString stageKey = digitalStageKey(m_run.stage);
+        QString stageLabel;
+        QString stageDetail;
+        double stageProgress = 0.0;
+        for (const StageState &stage : m_run.stages) {
+            if (stage.key == m_run.stage) {
+                stageLabel = stage.label;
+                stageDetail = stage.detail;
+                stageProgress = stage.progress;
+                break;
+            }
         }
+        const QString detail = QStringLiteral(
+            "runId=%1; stage=%2; stageLabel=%3; stageProgress=%4; overallProgress=%5; "
+            "elapsedMs=%6; avatar=%7; voiceId=%8; templateId=%9; ratio=%10; stageDetail=%11")
+            .arg(m_runId)
+            .arg(stageKey)
+            .arg(stageLabel)
+            .arg(stageProgress, 0, 'f', 1)
+            .arg(m_run.progress, 0, 'f', 1)
+            .arg(m_run.elapsedMs)
+            .arg(m_project.avatar.name)
+            .arg(m_project.voiceId)
+            .arg(m_project.templateId)
+            .arg(m_project.ratio)
+            .arg(stageDetail);
+        Telemetry::reportTaskFailure(
+            QStringLiteral("digital"), failureMessage, QString::number(m_runId),
+            stageKey, detail, failureMessage.contains(QStringLiteral("已取消")));
+        QMessageBox::warning(this, QStringLiteral("数字人口播生成失败"),
+                             failureMessage);
+        emit toastRequested(
+            QStringLiteral("数字人口播生成失败：%1").arg(failureMessage));
         showStudio();
         return;
     }

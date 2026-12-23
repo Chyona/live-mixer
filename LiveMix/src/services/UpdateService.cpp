@@ -3,6 +3,7 @@
 #include "../core/AppConfig.h"
 #include "../core/Brand.h"
 #include "../core/ClientIdentity.h"
+#include "../core/CrashHandler.h"
 #include "../core/ServiceEndpoints.h"
 #include "BackendConnectivity.h"
 #include "TelemetryService.h"
@@ -26,6 +27,7 @@
 #include <QProcess>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QSharedPointer>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QStringList>
@@ -369,7 +371,8 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
     reply->deleteLater();
 
     auto failCheck = [this, userInitiated, parent](const QString &reason,
-                                                  bool backendUnreachable) {
+                                                  bool backendUnreachable,
+                                                  const QString &detail = QString()) {
         if (backendUnreachable) {
             if (!userInitiated) {
                 // 断网或服务端不可用：静默等待网络恢复后重新检查，不弹窗、不上报。
@@ -384,7 +387,8 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
             return;
         }
         // 服务器可达但返回异常：入队上报，仅用户主动检查时提示。
-        reportFailure(QStringLiteral("检查更新失败"), reason);
+        reportFailure(QStringLiteral("检查更新失败"),
+                      detail.isEmpty() ? reason : detail);
         if (!userInitiated || !parent) {
             return;
         }
@@ -424,7 +428,14 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
         } else {
             reason = networkError.isEmpty() ? QStringLiteral("网络异常") : networkError;
         }
-        failCheck(reason, unreachable);
+        failCheck(reason, unreachable,
+                  QStringLiteral("status=%1; networkError=%2; errorString=%3; url=%4")
+                      .arg(status)
+                      .arg(static_cast<int>(networkErrorCode))
+                      .arg(networkError)
+                      .arg(ServiceEndpoints::backendApiUrl(
+                               QStringLiteral("/openapi/webui/v1/client-versions/latest"))
+                               .toString()));
         return;
     }
     BackendConnectivity::instance().reportReachable();
@@ -433,13 +444,21 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
     const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
     const QJsonObject root = document.object();
     if (!document.isObject() || root.value(QStringLiteral("code")).toInt(-1) != 0) {
-        failCheck(QStringLiteral("服务端返回异常"), false);
+        failCheck(QStringLiteral("服务端返回异常"), false,
+                  QStringLiteral("status=%1; parseError=%2; code=%3; body=%4")
+                      .arg(status)
+                      .arg(parseError.errorString())
+                      .arg(root.value(QStringLiteral("code")).toInt(-1))
+                      .arg(QString::fromUtf8(body.left(500))));
         return;
     }
     const QJsonObject data = root.value(QStringLiteral("data")).toObject();
     const QString remoteVersion = data.value(QStringLiteral("version")).toString().trimmed();
     if (remoteVersion.isEmpty()) {
-        failCheck(QStringLiteral("缺少版本信息"), false);
+        failCheck(QStringLiteral("缺少版本信息"), false,
+                  QStringLiteral("status=%1; body=%2")
+                      .arg(status)
+                      .arg(QString::fromUtf8(body.left(500))));
         return;
     }
 
@@ -463,6 +482,13 @@ void UpdateService::handleCheckReply(QNetworkReply *reply, bool userInitiated, Q
     if (!selectPlatformAsset(data, &info)) {
         // 无法自动升级（缺少当前平台安装包或校验信息）时，无论自动检查还是
         // 手动检查，都要提示用户前往官网手动下载。
+        reportFailure(
+            QStringLiteral("检查更新失败：当前平台缺少可用安装包或下载配置有误"),
+            QStringLiteral("remoteVersion=%1; platform=%2; osArch=%3; data=%4")
+                .arg(remoteVersion, QSysInfo::productType(),
+                     QSysInfo::currentCpuArchitecture(),
+                     QString::fromUtf8(
+                         QJsonDocument(data).toJson(QJsonDocument::Compact).left(500))));
         if (!parent) {
             return;
         }
@@ -617,6 +643,7 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
 
     QNetworkReply *reply = m_network->get(request);
     m_downloadReply = reply;
+    auto writeError = QSharedPointer<QString>::create();
     const QPointer<QNetworkReply> replyGuard(reply);
     const QPointer<QProgressDialog> progressGuard(progress);
     const QPointer<QWidget> parentGuard(parent);
@@ -639,18 +666,23 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
                     progressGuard->setRange(0, 0);
                 }
             });
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply, file] {
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply, file, writeError] {
         const QByteArray chunk = reply->readAll();
         if (chunk.isEmpty()) {
             return;
         }
         m_hash.addData(chunk);
         if (file->write(chunk) != chunk.size()) {
+            if (writeError->isEmpty()) {
+                *writeError = file->errorString().isEmpty()
+                    ? QStringLiteral("写入字节数不匹配")
+                    : file->errorString();
+            }
             reply->abort();
         }
     });
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, file, filePath, info, progressGuard, parentGuard] {
+            [this, reply, file, filePath, info, progressGuard, parentGuard, writeError] {
                 const bool cancelled = m_downloadCancelled;
                 const int status =
                     reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -674,11 +706,21 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
                     QFile::remove(filePath);
                     return;
                 }
+                if (!writeError->isEmpty()) {
+                    QFile::remove(filePath);
+                    const QString message = QStringLiteral("更新包写入本地失败");
+                    failUpdate(parent, message,
+                               QStringLiteral("path=%1; error=%2").arg(filePath, *writeError),
+                               QStringLiteral("%1：%2").arg(message, *writeError));
+                    return;
+                }
                 if (!networkOk || status != 200) {
                     QFile::remove(filePath);
                     const QString message = QStringLiteral("更新包下载失败（HTTP %1）")
                                                 .arg(status);
-                    failUpdate(parent, message, errorString,
+                    failUpdate(parent, message,
+                               QStringLiteral("url=%1; status=%2; error=%3")
+                                   .arg(info.url).arg(status).arg(errorString),
                                QStringLiteral("%1：%2").arg(message, errorString));
                     return;
                 }
@@ -769,6 +811,9 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         }
     }
     if (appPath.isEmpty()) {
+        reportFailure(QStringLiteral("当前运行环境不是 .app 应用包，无法自动安装"),
+                      QStringLiteral("exePath=%1; version=%2")
+                          .arg(QCoreApplication::applicationFilePath(), info.version));
         QMessageBox::information(
             parent, QStringLiteral("无法自动安装"),
             QStringLiteral("当前运行环境不是 .app 应用包，无法自动覆盖安装。"
@@ -777,6 +822,8 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         return;
     }
     if (!isPackagedAppBundle(appPath)) {
+        reportFailure(QStringLiteral("当前为开发构建，不支持自动覆盖安装"),
+                      QStringLiteral("appPath=%1; version=%2").arg(appPath, info.version));
         QMessageBox::information(
             parent, QStringLiteral("无法自动安装"),
             QStringLiteral("当前为开发构建，不支持自动覆盖安装。"
@@ -806,6 +853,14 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
                                                       QUuid::WithoutBraces)));
     const QString installPath = QDir(updateDir).filePath(QStringLiteral("install.sh"));
     const QString launchPath = QDir(updateDir).filePath(QStringLiteral("launch.sh"));
+    QString helperFailDir = CrashHandler::crashDirectory();
+    if (helperFailDir.isEmpty()) {
+        helperFailDir =
+            QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    }
+    QDir().mkpath(helperFailDir);
+    const QString helperFailPath =
+        QDir(helperFailDir).filePath(QStringLiteral("crash-update-helper.txt"));
 
     const QString installScript = QStringLiteral(
         "#!/bin/sh\n"
@@ -849,7 +904,10 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "APP=%2\n"
         "INSTALL=%3\n"
         "UPDATEDIR=%4\n"
+        "FAILFILE=%6\n"
         "fallback() {\n"
+        "  CODE=\"${1:-1}\"\n"
+        "  printf 'kind=update_helper\\nexitCode=%s\\nmessage=update helper script failed\\n' \"$CODE\" > \"$FAILFILE\" 2>/dev/null\n"
         "  if [ ! -d \"$APP\" ] && [ -d \"$APP.old\" ]; then\n"
         "    /bin/mv \"$APP.old\" \"$APP\" >/dev/null 2>&1\n"
         "  fi\n"
@@ -864,37 +922,52 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         "while kill -0 \"$PID\" 2>/dev/null; do /bin/sleep 0.2; done\n"
         "PARENT=$(/usr/bin/dirname \"$APP\")\n"
         "if [ -w \"$PARENT\" ]; then\n"
-        "  /bin/sh \"$INSTALL\" || fallback\n"
+        "  /bin/sh \"$INSTALL\" || fallback $?\n"
         "else\n"
         "  /usr/bin/osascript -e \"do shell script \\\"/bin/sh $INSTALL\\\" "
-        "with administrator privileges\" || fallback\n"
+        "with administrator privileges\" || fallback $?\n"
         "fi\n"
         "/usr/bin/open \"$APP\"\n"
         "/bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
         "exit 0\n")
                                       .arg(QString::number(getpid()), shellQuote(appPath),
                                            shellQuote(installPath), shellQuote(updateDir),
-                                           Brand::downloadPage());
+                                           Brand::downloadPage(),
+                                           shellQuote(helperFailPath));
 
-    auto writeScript = [](const QString &path, const QString &content) -> bool {
+    auto writeScript = [](const QString &path, const QString &content,
+                          QString *errorText) -> bool {
         QFile file(path);
         if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (errorText) {
+                *errorText = QStringLiteral("path=%1; error=%2")
+                                 .arg(path, file.errorString());
+            }
             return false;
         }
         const QByteArray data = content.toUtf8();
         if (file.write(data) != data.size()) {
+            if (errorText) {
+                *errorText = QStringLiteral("path=%1; write=%2; error=%3")
+                                 .arg(path)
+                                 .arg(data.size())
+                                 .arg(file.errorString());
+            }
             return false;
         }
         file.close();
         QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         return true;
     };
-    if (!writeScript(installPath, installScript) || !writeScript(launchPath, launchScript)) {
+    QString scriptError;
+    if (!writeScript(installPath, installScript, &scriptError)
+        || !writeScript(launchPath, launchScript, &scriptError)) {
         QFile::remove(installPath);
         QFile::remove(launchPath);
         QDir(updateDir).removeRecursively();
         const QString message = QStringLiteral("写入更新脚本失败");
-        failUpdate(parent, message, updateDir, message);
+        failUpdate(parent, message,
+                   scriptError.isEmpty() ? updateDir : scriptError, message);
         return;
     }
 
@@ -903,7 +976,9 @@ void UpdateService::beginInstall(const UpdateInfo &info, const QString &filePath
         QFile::remove(launchPath);
         QDir(updateDir).removeRecursively();
         const QString message = QStringLiteral("启动更新脚本失败");
-        failUpdate(parent, message, installPath, message);
+        failUpdate(parent, message,
+                   QStringLiteral("script=%1; error=startDetached failed").arg(launchPath),
+                   message);
         return;
     }
     qInfo() << "Starting macOS update helper" << launchPath;

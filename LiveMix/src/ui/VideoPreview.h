@@ -67,6 +67,7 @@ private:
     GlyphButton *m_playButton = nullptr;
     QProcess *m_prepare = nullptr;      // 开头预览（前 60 秒）的转封装进程
     QProcess *m_fullPrepare = nullptr;  // 完整预览的后台转封装进程
+    QString m_filePath;
     QString m_hlsPlaylistPath;
     QString m_hlsFullCachePath;
     QString m_prepareTempPath;

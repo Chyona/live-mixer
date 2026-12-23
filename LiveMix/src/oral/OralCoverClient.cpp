@@ -67,19 +67,13 @@ QString requestErrorMessage(const HttpResponse &response)
     const QString topLevel =
         response.json.value(QStringLiteral("message")).toString().trimmed();
     if (!topLevel.isEmpty()) {
-        return topLevel;
+        return httpErrorMessage(response, topLevel);
     }
     if (!response.error.isEmpty()) {
-        return response.error;
+        return httpErrorMessage(response, response.error);
     }
-    QString fallback = QStringLiteral("HTTP %1").arg(response.httpStatus);
-    // 网关偶尔返回非 JSON 错误页；带上截断后的响应体，否则日志里只剩
-    // 一个状态码，无法判断是限流、额度还是模型不可用。
-    const QString body = QString::fromUtf8(response.body).simplified();
-    if (!body.isEmpty()) {
-        fallback += QStringLiteral("：%1").arg(body.left(300));
-    }
-    return fallback;
+    return httpErrorMessage(response,
+                            QStringLiteral("HTTP %1").arg(response.httpStatus));
 }
 
 // 兼容 choices[0].message.content 的字符串与 [{type:"text", text:"..."}] 形式。

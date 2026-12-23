@@ -21,6 +21,7 @@
 #include "../data/MediaRepository.h"
 #include "../media/AsrAudioChunker.h"
 #include "../media/FfmpegUtils.h"
+#include "../services/TelemetryService.h"
 #include "CaptionTiming.h"
 
 #include <QDateTime>
@@ -542,6 +543,11 @@ AsrChunkJobResult executeAsrChunkJob(
                                                &cachedChunk, &cacheFound,
                                                &cacheError)) {
                 qWarning() << "读取分片 ASR 缓存失败，忽略缓存:" << cacheError;
+                Telemetry::reportDegraded(
+                    QStringLiteral("liveclip"), QStringLiteral("读取分片 ASR 缓存失败"),
+                    QStringLiteral("sourceId=%1; error=%2")
+                        .arg(input.sourceId).arg(cacheError),
+                    QString::number(input.sourceId), QStringLiteral("asr_cache"));
                 cacheFound = false;
             }
         }
@@ -774,6 +780,11 @@ AsrChunkJobResult executeAsrChunkJob(
             if (!repository.saveAsrChunk(input.sourceId, cacheKey, ownedChunk,
                                          &saveError)) {
                 qWarning() << "保存分片 ASR 缓存失败:" << saveError;
+                Telemetry::reportDegraded(
+                    QStringLiteral("liveclip"), QStringLiteral("保存分片 ASR 缓存失败"),
+                    QStringLiteral("sourceId=%1; error=%2")
+                        .arg(input.sourceId).arg(saveError),
+                    QString::number(input.sourceId), QStringLiteral("asr_cache"));
             }
         }
         *ownedOut = kept;
@@ -1188,6 +1199,11 @@ QVector<SfxCategory> buildSfxCategories(const QVector<SfxAsset> &assets)
         if (it == byResourceId.constEnd()) {
             qWarning() << "SFX asset not found in assets service:" << entry.name
                        << entry.resourceId;
+            Telemetry::reportDegraded(
+                QStringLiteral("liveclip"), QStringLiteral("内置音效缺少素材服务资源"),
+                QStringLiteral("name=%1; resourceId=%2")
+                    .arg(entry.name, entry.resourceId),
+                QString(), QStringLiteral("sfx_catalog"));
             continue;
         }
         categories.append({it->name, it->resourceId, it->url, it->durationMs,
@@ -1711,6 +1727,13 @@ void LiveClipService::run()
         QString updateError;
         if (!repository.updateSourceDuration(source.id, actualDurationMs, &updateError)) {
             qWarning() << "Unable to persist corrected source duration:" << updateError;
+            Telemetry::reportRuntimeError(
+                QStringLiteral("persistence"), QStringLiteral("保存修正后的素材时长失败"),
+                QStringLiteral("sourceId=%1; durationMs=%2; error=%3")
+                    .arg(source.id)
+                    .arg(actualDurationMs)
+                    .arg(updateError),
+                QString::number(source.id), QStringLiteral("update_source_duration"));
         }
     }
 
@@ -2836,6 +2859,11 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
                                                &cachedChunk, &cacheFound,
                                                &cacheError)) {
                 qWarning() << "读取分片 ASR 缓存失败，忽略缓存:" << cacheError;
+                Telemetry::reportDegraded(
+                    QStringLiteral("liveclip"), QStringLiteral("读取分片 ASR 缓存失败"),
+                    QStringLiteral("sourceId=%1; error=%2")
+                        .arg(m_request.sourceId).arg(cacheError),
+                    QString::number(m_request.sourceId), QStringLiteral("asr_cache"));
                 cacheFound = false;
             }
         }
@@ -3525,6 +3553,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 return false;
             } else {
                 qWarning() << "Video effect skipped:" << effectError;
+                Telemetry::reportDegraded(
+                    QStringLiteral("liveclip"), QStringLiteral("自动包装特效写入失败"),
+                    QStringLiteral("sourceId=%1; error=%2")
+                        .arg(m_request.sourceId).arg(effectError),
+                    QString::number(m_request.sourceId), QStringLiteral("packaging"));
                 packagingDetails.append(QStringLiteral("特效未写入"));
             }
         } else {
@@ -3558,6 +3591,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 return false;
             } else {
                 qWarning() << "Video sticker skipped:" << stickerError;
+                Telemetry::reportDegraded(
+                    QStringLiteral("liveclip"), QStringLiteral("自动包装贴纸写入失败"),
+                    QStringLiteral("sourceId=%1; error=%2")
+                        .arg(m_request.sourceId).arg(stickerError),
+                    QString::number(m_request.sourceId), QStringLiteral("packaging"));
                 packagingDetails.append(QStringLiteral("贴纸未写入"));
             }
         } else {
@@ -3586,6 +3624,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
             return false;
         } else {
             qWarning() << "Video filter skipped:" << filterError;
+            Telemetry::reportDegraded(
+                QStringLiteral("liveclip"), QStringLiteral("自动包装滤镜写入失败"),
+                QStringLiteral("sourceId=%1; error=%2")
+                    .arg(m_request.sourceId).arg(filterError),
+                QString::number(m_request.sourceId), QStringLiteral("packaging"));
             packagingDetails.append(QStringLiteral("滤镜未写入"));
         }
     }
@@ -3612,9 +3655,20 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 return false;
             }
             qWarning() << "Dedup images skipped:" << imageError;
+            Telemetry::reportDegraded(
+                QStringLiteral("liveclip"), QStringLiteral("去重图片获取失败"),
+                QStringLiteral("sourceId=%1; error=%2")
+                    .arg(m_request.sourceId).arg(imageError),
+                QString::number(m_request.sourceId), QStringLiteral("packaging"));
             packagingDetails.append(QStringLiteral("去重图片未获取"));
         } else if (images.isEmpty()) {
             qWarning() << "Dedup images skipped: no image tagged" << kDedupImageTag;
+            Telemetry::reportDegraded(
+                QStringLiteral("liveclip"), QStringLiteral("去重图片为空"),
+                QStringLiteral("sourceId=%1; tag=%2")
+                    .arg(m_request.sourceId)
+                    .arg(kDedupImageTag),
+                QString::number(m_request.sourceId), QStringLiteral("packaging"));
             packagingDetails.append(QStringLiteral("去重图片未获取"));
         } else {
             const QVector<DedupImagePlacement> placements =
@@ -3643,6 +3697,15 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                             return false;
                         }
                         qWarning() << "Dedup image refresh failed:" << resolveError;
+                        Telemetry::reportDegraded(
+                            QStringLiteral("liveclip"),
+                            QStringLiteral("去重图片地址刷新失败"),
+                            QStringLiteral("sourceId=%1; resourceId=%2; error=%3")
+                                .arg(m_request.sourceId)
+                                .arg(placement.resourceId)
+                                .arg(resolveError),
+                            QString::number(m_request.sourceId),
+                            QStringLiteral("packaging"));
                         continue;
                     }
                 }
@@ -3662,6 +3725,12 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                     return false;
                 } else {
                     qWarning() << "Dedup image skipped:" << addError;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("liveclip"), QStringLiteral("去重图片写入失败"),
+                        QStringLiteral("sourceId=%1; error=%2")
+                            .arg(m_request.sourceId).arg(addError),
+                        QString::number(m_request.sourceId),
+                        QStringLiteral("packaging"));
                 }
             }
             if (applied > 0) {
@@ -3728,6 +3797,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 return false;
             }
             qWarning() << "SFX catalog unavailable:" << sfxCatalogError;
+            Telemetry::reportDegraded(
+                QStringLiteral("liveclip"), QStringLiteral("音效素材目录获取失败"),
+                QStringLiteral("sourceId=%1; error=%2")
+                    .arg(m_request.sourceId).arg(sfxCatalogError),
+                QString::number(m_request.sourceId), QStringLiteral("packaging"));
             sfxNote = QStringLiteral("音效素材不可用");
         }
 
@@ -3761,6 +3835,11 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                     return false;
                 }
                 qWarning() << "SFX selection failed:" << sfxError;
+                Telemetry::reportDegraded(
+                    QStringLiteral("liveclip"), QStringLiteral("音效选点失败"),
+                    QStringLiteral("sourceId=%1; error=%2")
+                        .arg(m_request.sourceId).arg(sfxError),
+                    QString::number(m_request.sourceId), QStringLiteral("packaging"));
                 sfxNote = QStringLiteral("音效未生成");
             } else {
                 const qint64 timelineEndUs = offsetMs * 1000;
@@ -3813,6 +3892,16 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                         qWarning() << "SFX resource refresh failed:"
                                    << category.name << category.resourceId
                                    << resolveError;
+                        Telemetry::reportDegraded(
+                            QStringLiteral("liveclip"),
+                            QStringLiteral("音效资源地址刷新失败"),
+                            QStringLiteral("sourceId=%1; name=%2; resourceId=%3; error=%4")
+                                .arg(m_request.sourceId)
+                                .arg(category.name)
+                                .arg(category.resourceId)
+                                .arg(resolveError),
+                            QString::number(m_request.sourceId),
+                            QStringLiteral("packaging"));
                         continue;
                     }
                     CapCutAudioInfo info;
@@ -3847,6 +3936,15 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                     } else {
                         failed = true;
                         qWarning() << "SFX batch failed:" << audioError;
+                        Telemetry::reportDegraded(
+                            QStringLiteral("liveclip"), QStringLiteral("音效写入失败"),
+                            QStringLiteral("sourceId=%1; batch=%2/%3; error=%4")
+                                .arg(m_request.sourceId)
+                                .arg(batch + 1)
+                                .arg(batches.size())
+                                .arg(audioError),
+                            QString::number(m_request.sourceId),
+                            QStringLiteral("packaging"));
                     }
                 }
                 sfxCount = written;
@@ -3903,6 +4001,14 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                         return false;
                     }
                     qWarning() << "BGM resource refresh failed:" << resolveError;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("liveclip"), QStringLiteral("背景音乐地址刷新失败"),
+                        QStringLiteral("sourceId=%1; resourceId=%2; error=%3")
+                            .arg(m_request.sourceId)
+                            .arg(track.resourceId)
+                            .arg(resolveError),
+                        QString::number(m_request.sourceId),
+                        QStringLiteral("packaging"));
                 }
             }
             qint64 bgmMs = track.durationMs;
@@ -3926,15 +4032,35 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                     return false;
                 } else {
                     qWarning() << "BGM skipped:" << audioError;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("liveclip"), QStringLiteral("背景音乐写入失败"),
+                        QStringLiteral("sourceId=%1; name=%2; error=%3")
+                            .arg(m_request.sourceId)
+                            .arg(track.name)
+                            .arg(audioError),
+                        QString::number(m_request.sourceId),
+                        QStringLiteral("packaging"));
                     bgmNote = QStringLiteral("背景音乐未写入");
                 }
             } else {
                 qWarning() << "BGM skipped: cannot determine duration for"
                            << track.name;
+                Telemetry::reportDegraded(
+                    QStringLiteral("liveclip"), QStringLiteral("背景音乐时长未知"),
+                    QStringLiteral("sourceId=%1; name=%2")
+                        .arg(m_request.sourceId)
+                        .arg(track.name),
+                    QString::number(m_request.sourceId),
+                    QStringLiteral("packaging"));
                 bgmNote = QStringLiteral("背景音乐时长未知");
             }
         } else {
             qWarning() << "Random BGM failed:" << bgmError;
+            Telemetry::reportDegraded(
+                QStringLiteral("liveclip"), QStringLiteral("背景音乐获取失败"),
+                QStringLiteral("sourceId=%1; error=%2")
+                    .arg(m_request.sourceId).arg(bgmError),
+                QString::number(m_request.sourceId), QStringLiteral("packaging"));
             bgmNote = QStringLiteral("背景音乐未获取");
         }
     }
@@ -3981,6 +4107,12 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                         return false;
                     }
                     qWarning() << "Caption translation failed:" << translationError;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("liveclip"), QStringLiteral("字幕翻译失败"),
+                        QStringLiteral("sourceId=%1; error=%2")
+                            .arg(m_request.sourceId).arg(translationError),
+                        QString::number(m_request.sourceId),
+                        QStringLiteral("packaging"));
                     englishNote = QStringLiteral("英文译文生成失败");
                 } else {
                     // 不同中文行数需要不同的英文轨位置，而 capcut-mate 每批字幕
@@ -4041,6 +4173,13 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                                 ++failedGroups;
                                 qWarning() << "Add English captions failed:"
                                            << englishError;
+                                Telemetry::reportDegraded(
+                                    QStringLiteral("liveclip"),
+                                    QStringLiteral("英文轨写入失败"),
+                                    QStringLiteral("sourceId=%1; error=%2")
+                                        .arg(m_request.sourceId).arg(englishError),
+                                    QString::number(m_request.sourceId),
+                                    QStringLiteral("packaging"));
                             }
                             ++writtenGroups;
                         }
