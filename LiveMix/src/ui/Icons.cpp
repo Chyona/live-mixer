@@ -109,6 +109,8 @@ const char *sourceFor(Glyph glyph)
         return R"(<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/>)";
     case Glyph::Expand:
         return R"(<path d="M9 3H3v6M15 3h6v6M21 15v6h-6M3 15v6h6"/>)";
+    case Glyph::Collapse:
+        return R"(<path d="M4 10h6V4M20 10h-6V4M20 14h-6v6M4 14h6v6"/>)";
     case Glyph::ChevronRight:
         return R"(<path d="m9 18 6-6-6-6"/>)";
     case Glyph::DigitalHuman:
