@@ -241,6 +241,8 @@ class MediaThumbnail : public QWidget
 public:
     enum Mode { Cool, Recording };
     enum BadgeTone { BadgeOk, BadgeRun, BadgeError, BadgeNeutral };
+    // 封面交互动作：决定悬停提示、中心图标与光标；None 表示普通展示封面。
+    enum class Action { None, PreviewVideo, ExportVideo, ViewProgress, RetryExport };
 
     explicit MediaThumbnail(Mode mode = Cool, QWidget *parent = nullptr);
 
@@ -250,15 +252,26 @@ public:
     void setRecordingLabel(const QString &text);
     void setPreviewImage(const QImage &image);
     void setTopRadius(int radius);
+    void setAction(Action action);
+    Action action() const { return m_action; }
+    // 导出进度（0–100），负数表示不显示底部进度条。
+    void setProgressPercent(int percent);
     bool hasHeightForWidth() const override;
     int heightForWidth(int width) const override;
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
 
+signals:
+    void clicked();
+
 protected:
     void paintEvent(QPaintEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void hideEvent(QHideEvent *event) override;
+    void enterEvent(QEnterEvent *event) override;
+    void leaveEvent(QEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
 
 private:
     Mode m_mode;
@@ -268,6 +281,10 @@ private:
     QString m_recordingLabel;
     QImage m_previewImage;
     int m_topRadius = 9;
+    Action m_action = Action::None;
+    int m_progressPercent = -1;
+    bool m_hovered = false;
+    bool m_pressed = false;
     bool m_blinkOn = true;
     QTimer *m_blinkTimer = nullptr;
 };

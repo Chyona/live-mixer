@@ -16,7 +16,7 @@
 
 namespace {
 
-constexpr int kSchemaVersion = 6;
+constexpr int kSchemaVersion = 7;
 
 // SQLite NOT NULL TEXT columns reject a null QString, but Qt's default
 // constructed QString is null. Normalize empty user-facing text to "".
@@ -131,6 +131,7 @@ ClipDraft draftFromQuery(const QSqlQuery &query)
     draft.durationMs = query.value(9).toLongLong();
     draft.createdAtMs = query.value(10).toLongLong();
     draft.downloadedPath = query.value(11).toString();
+    draft.exportedPath = query.value(12).toString();
     return draft;
 }
 
@@ -382,7 +383,8 @@ bool MediaRepository::ensureSchema(QString *error)
             "source_end_ms INTEGER NOT NULL DEFAULT 0,"
             "duration_ms INTEGER NOT NULL DEFAULT 0,"
             "created_at_ms INTEGER NOT NULL,"
-            "downloaded_path TEXT NOT NULL DEFAULT ''"
+            "downloaded_path TEXT NOT NULL DEFAULT '',"
+            "exported_path TEXT NOT NULL DEFAULT ''"
             ")"),
         QStringLiteral(
             "CREATE INDEX IF NOT EXISTS idx_clip_drafts_source "
@@ -462,8 +464,34 @@ bool MediaRepository::ensureSchema(QString *error)
                    nullptr);
     }
 
+    // v6 → v7：记录最近一次导出成片的本地路径，重启后仍可显示首帧并预览。
+    bool hasExportedPathColumn = false;
+    QSqlQuery exportedColumnQuery(m_db);
+    if (exportedColumnQuery.exec(QStringLiteral("PRAGMA table_info(clip_drafts)"))) {
+        while (exportedColumnQuery.next()) {
+            if (exportedColumnQuery.value(1).toString()
+                == QLatin1String("exported_path")) {
+                hasExportedPathColumn = true;
+                break;
+            }
+        }
+    }
+    if (!hasExportedPathColumn) {
+        QString alterError;
+        if (!execSchema(m_db,
+                        QStringLiteral("ALTER TABLE clip_drafts ADD COLUMN "
+                                       "exported_path TEXT NOT NULL DEFAULT ''"),
+                        &alterError)) {
+            m_db.rollback();
+            if (error) {
+                *error = QStringLiteral("升级草稿表失败：%1").arg(alterError);
+            }
+            return false;
+        }
+    }
+
     QString versionError;
-    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 6"), &versionError)) {
+    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 7"), &versionError)) {
         m_db.rollback();
         if (error) {
             *error = QStringLiteral("写入数据库版本失败：%1").arg(versionError);
@@ -1115,8 +1143,9 @@ qint64 MediaRepository::addClipDraft(const ClipDraft &draft, QString *error)
     query.prepare(QStringLiteral(
         "INSERT INTO clip_drafts"
         " (source_id, draft_id, draft_url, title, description, tags_json,"
-        "  source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+        "  source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path,"
+        "  exported_path)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
     query.addBindValue(draft.sourceId);
     query.addBindValue(textOrEmpty(draft.draftId));
     query.addBindValue(textOrEmpty(draft.draftUrl));
@@ -1129,6 +1158,7 @@ qint64 MediaRepository::addClipDraft(const ClipDraft &draft, QString *error)
     query.addBindValue(draft.createdAtMs > 0 ? draft.createdAtMs
                                              : QDateTime::currentMSecsSinceEpoch());
     query.addBindValue(textOrEmpty(draft.downloadedPath));
+    query.addBindValue(textOrEmpty(draft.exportedPath));
     if (!query.exec()) {
         if (error) {
             *error = QStringLiteral("保存草稿记录失败：%1").arg(query.lastError().text());
@@ -1152,7 +1182,8 @@ QVector<ClipDraft> MediaRepository::clipDrafts(qint64 sourceId, QString *error) 
     query.setForwardOnly(true);
     QString sql = QStringLiteral(
         "SELECT id, source_id, draft_id, draft_url, title, description, tags_json,"
-        " source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path"
+        " source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path,"
+        " exported_path"
         " FROM clip_drafts");
     if (sourceId >= 0) {
         sql += QStringLiteral(" WHERE source_id = ?");
@@ -1187,7 +1218,8 @@ ClipDraft MediaRepository::clipDraft(qint64 id, QString *error) const
     QSqlQuery query(m_db);
     query.prepare(QStringLiteral(
         "SELECT id, source_id, draft_id, draft_url, title, description, tags_json,"
-        " source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path"
+        " source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path,"
+        " exported_path"
         " FROM clip_drafts WHERE id = ?"));
     query.addBindValue(id);
     if (!query.exec()) {
@@ -1223,6 +1255,31 @@ bool MediaRepository::markDraftDownloaded(qint64 draftId, const QString &localPa
     if (!query.exec()) {
         if (error) {
             *error = QStringLiteral("更新草稿下载路径失败：%1")
+                         .arg(query.lastError().text());
+        }
+        return false;
+    }
+    return query.numRowsAffected() > 0;
+}
+
+bool MediaRepository::markDraftExported(qint64 draftId, const QString &videoPath,
+                                        QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "UPDATE clip_drafts SET exported_path = ? WHERE id = ?"));
+    query.addBindValue(textOrEmpty(videoPath));
+    query.addBindValue(draftId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("更新成片导出路径失败：%1")
                          .arg(query.lastError().text());
         }
         return false;
