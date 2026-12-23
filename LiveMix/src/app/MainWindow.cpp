@@ -45,6 +45,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDragLeaveEvent>
@@ -118,6 +119,13 @@ bool isSupportedVideoFile(const QString &path)
     const QFileInfo info(path);
     return info.isFile() && info.isReadable()
         && videoExtensions().contains(info.suffix().toLower());
+}
+
+bool isInsideOtherAppContainer(const QString &path)
+{
+    const QString home = QDir::homePath();
+    return path.startsWith(home + QStringLiteral("/Library/Containers/"))
+        || path.startsWith(home + QStringLiteral("/Library/Group Containers/"));
 }
 
 QString videoFormatHint()
@@ -1133,13 +1141,11 @@ void MainWindow::wireSignals()
                         showToast(QStringLiteral("素材文件不存在，无法预览"));
                         return;
                     }
-                    ModalCard *card = nullptr;
                     if (video) {
-                        card = new VideoPreviewCard(title, filePath);
-                    } else {
-                        card = new ImagePreviewCard(title, filePath);
+                        openVideoPreviewPath(title, filePath);
+                        return;
                     }
-                    m_modalOverlay->showModal(card);
+                    m_modalOverlay->showModal(new ImagePreviewCard(title, filePath));
                 });
         connect(m_oral, &OralPage::taskStatusChanged, this,
                 [this](const QString &text, bool running) {
@@ -1167,13 +1173,11 @@ void MainWindow::wireSignals()
                         showToast(QStringLiteral("素材文件不存在，无法预览"));
                         return;
                     }
-                    ModalCard *card = nullptr;
                     if (video) {
-                        card = new VideoPreviewCard(title, filePath);
-                    } else {
-                        card = new ImagePreviewCard(title, filePath);
+                        openVideoPreviewPath(title, filePath);
+                        return;
                     }
-                    m_modalOverlay->showModal(card);
+                    m_modalOverlay->showModal(new ImagePreviewCard(title, filePath));
                 });
         connect(m_digital, &DigitalPage::taskStatusChanged, this,
                 [this](const QString &text, bool running) {
@@ -3038,8 +3042,160 @@ void MainWindow::openVideoPreview(qint64 sourceId)
         showToast(QStringLiteral("视频文件不存在，无法播放。"));
         return;
     }
-    auto *card = new VideoPreviewCard(source.title, source.localPath);
+    openVideoPreviewPath(source.title, source.localPath);
+}
+
+void MainWindow::openVideoPreviewPath(const QString &title, const QString &filePath)
+{
+    if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+        showToast(QStringLiteral("视频文件不存在，无法播放。"));
+        return;
+    }
+    // 在界面线程、响应用户操作时先做只读探测：macOS 对受保护位置（如其他应用
+    // 容器目录）的首次访问会在 open() 内弹出系统授权确认，用户允许后直接继续播放；
+    // 拒绝时返回 EPERM，改为展示应用内引导弹窗。
+    const MediaUtils::ReadAccess access = MediaUtils::probeReadAccess(filePath);
+    if (access == MediaUtils::ReadAccess::PermissionDenied) {
+        showMediaAccessDialog(title, filePath);
+        return;
+    }
+    if (access == MediaUtils::ReadAccess::NotFound) {
+        showToast(QStringLiteral("视频文件不存在，无法播放。"));
+        return;
+    }
+    if (!m_modalOverlay) {
+        return;
+    }
+    auto *card = new VideoPreviewCard(title, filePath);
     m_modalOverlay->showModal(card);
+}
+
+void MainWindow::showMediaAccessDialog(const QString &title, const QString &filePath)
+{
+    auto *card = new ModalCard(QStringLiteral("需要文件访问权限"), 580);
+    auto *heading = Ui::label(QStringLiteral("无法读取「%1」").arg(title), 13, 600,
+                              Theme::Text1, card);
+    heading->setWordWrap(true);
+    card->contentLayout()->addWidget(heading);
+
+    const QString reason =
+        isInsideOtherAppContainer(filePath)
+            ? QStringLiteral("该素材位于其他应用的受保护目录（例如企业微信缓存），"
+                             "macOS 未允许 LiveMix 读取。")
+            : QStringLiteral("macOS 未允许 LiveMix 读取该视频所在的位置"
+                             "（可能是受保护的文件夹）。");
+    auto *body = Ui::label(
+        reason
+#ifdef Q_OS_MACOS
+            + QStringLiteral(
+                "\n\n· 重新选择文件授权：在文件选择框中选中该文件并点击「打开」，"
+                "系统会为本应用重新授权；\n"
+                "· 打开系统设置：在「隐私与安全性 → 完全磁盘访问权限」中允许 "
+                "LiveMix Studio，完成后点击「重试」。"),
+#else
+            + QStringLiteral(
+                "\n\n请确认当前用户有读取权限，或点击「重新选择文件授权…」"
+                "重新选择可以访问的视频文件。"),
+#endif
+        12, 400, Theme::Text2, card);
+    body->setWordWrap(true);
+    card->contentLayout()->addWidget(body);
+
+    auto *pathLabel = Ui::label(QDir::toNativeSeparators(filePath), 11, 400,
+                                Theme::Text3, card);
+    pathLabel->setWordWrap(true);
+    pathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    card->contentLayout()->addWidget(pathLabel);
+
+    auto *cancel = new Button(QStringLiteral("取消"), Button::Default, card);
+    auto *openSettings = new Button(QStringLiteral("打开系统设置"), Button::Default, card);
+    auto *retry = new Button(QStringLiteral("重试"), Button::Default, card);
+    auto *reselect = new Button(QStringLiteral("重新选择文件授权…"), Button::Primary, card);
+
+    connect(cancel, &QAbstractButton::clicked, this,
+            [this] { m_modalOverlay->closeModal(); });
+    connect(openSettings, &QAbstractButton::clicked, this, [this] {
+        if (!openFullDiskAccessSettings()) {
+            showToast(QStringLiteral(
+                "无法打开系统设置，请手动前往「系统设置 → 隐私与安全性 → "
+                "完全磁盘访问权限」。"));
+        } else {
+            showToast(QStringLiteral(
+                "请在「完全磁盘访问权限」中允许 LiveMix Studio，完成后点击「重试」。"));
+        }
+    });
+    connect(retry, &QAbstractButton::clicked, this, [this, title, filePath] {
+        const MediaUtils::ReadAccess access = MediaUtils::probeReadAccess(filePath);
+        if (access == MediaUtils::ReadAccess::PermissionDenied) {
+            showToast(QStringLiteral(
+                "仍无访问权限：请确认已允许 LiveMix Studio（开启后如仍失败可重启应用）。"));
+            return;
+        }
+        if (access == MediaUtils::ReadAccess::NotFound) {
+            showToast(QStringLiteral("视频文件不存在，无法播放。"));
+            return;
+        }
+        m_modalOverlay->closeModal();
+        refreshMaterialLibrary();
+        openVideoPreviewPath(title, filePath);
+    });
+    connect(reselect, &QAbstractButton::clicked, this, [this, title, filePath] {
+        const QFileInfo info(filePath);
+        // 必须使用系统原生文件选择框：用户在其中确认选择后，macOS 才会为本应用
+        // 重新授予该文件的访问权限（重建 com.apple.macl）。
+        QFileDialog dialog(this, QStringLiteral("选择视频文件以授权"),
+                           info.absolutePath(), videoFileFilter());
+        dialog.setFileMode(QFileDialog::ExistingFile);
+        dialog.setAcceptMode(QFileDialog::AcceptOpen);
+        dialog.selectFile(info.fileName());
+        if (dialog.exec() != QDialog::Accepted) {
+            return;
+        }
+        const QStringList selected = dialog.selectedFiles();
+        if (selected.isEmpty()) {
+            return;
+        }
+        const QString chosen = selected.first();
+        const MediaUtils::ReadAccess access = MediaUtils::probeReadAccess(chosen);
+        if (access == MediaUtils::ReadAccess::PermissionDenied) {
+            showToast(QStringLiteral("仍无法读取所选文件，请尝试开启完全磁盘访问权限。"));
+            return;
+        }
+        if (access == MediaUtils::ReadAccess::NotFound) {
+            showToast(QStringLiteral("所选文件不存在，无法播放。"));
+            return;
+        }
+        m_modalOverlay->closeModal();
+        refreshMaterialLibrary();
+        openVideoPreviewPath(title, chosen);
+    });
+
+    card->addFooterButton(cancel);
+    card->addFooterButton(openSettings);
+    card->addFooterButton(retry);
+    card->addFooterButton(reselect);
+#ifndef Q_OS_MACOS
+    openSettings->hide();
+#endif
+    if (m_modalOverlay) {
+        m_modalOverlay->showModal(card);
+    }
+}
+
+bool MainWindow::openFullDiskAccessSettings()
+{
+#ifdef Q_OS_MACOS
+    // Ventura 之后部分版本使用新的系统设置扩展标识，优先尝试新地址。
+    if (QDesktopServices::openUrl(QUrl(QStringLiteral(
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+            "?Privacy_AllFiles")))) {
+        return true;
+    }
+    return QDesktopServices::openUrl(QUrl(QStringLiteral(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")));
+#else
+    return false;
+#endif
 }
 
 void MainWindow::openStartPipeline(qint64 sourceId)

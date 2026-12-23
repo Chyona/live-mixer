@@ -229,6 +229,13 @@ void attachRemuxStderr(QProcess *process, const char *context)
                      });
 }
 
+QString permissionDeniedStatusText()
+{
+    return QStringLiteral(
+        "无法读取视频：系统未允许 LiveMix 访问该文件所在位置。\n"
+        "请重新选择文件授权，或在系统设置中开启「完全磁盘访问权限」后重试。");
+}
+
 } // namespace
 
 VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath,
@@ -469,7 +476,10 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
                     m_playButton->setGlyph(Icons::Glyph::Play);
                     break;
                 case QMediaPlayer::InvalidMedia:
-                    setStatus(QStringLiteral("无法播放该视频：格式或编码不受支持。"), true);
+                    if (!m_permissionError) {
+                        setStatus(QStringLiteral("无法播放该视频：格式或编码不受支持。"),
+                                  true);
+                    }
                     break;
                 default:
                     break;
@@ -478,6 +488,11 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
     connect(player, &QMediaPlayer::errorOccurred, this,
             [this, player](QMediaPlayer::Error, const QString &message) {
                 if (m_player != player) {
+                    return;
+                }
+                if (m_permissionError || MediaUtils::isPermissionErrorMessage(message)) {
+                    m_permissionError = true;
+                    setStatus(permissionDeniedStatusText(), true);
                     return;
                 }
                 setStatus(QStringLiteral("播放失败：%1")
@@ -555,6 +570,12 @@ VideoPreviewCard::~VideoPreviewCard()
 
 void VideoPreviewCard::startPlayback(const QString &filePath)
 {
+    m_permissionError = false;
+    if (MediaUtils::probeReadAccess(filePath) == MediaUtils::ReadAccess::PermissionDenied) {
+        m_permissionError = true;
+        setStatus(permissionDeniedStatusText(), true);
+        return;
+    }
     m_playIntent = true;
     m_player->setSource(QUrl::fromLocalFile(filePath));
     QTimer::singleShot(0, this, [this] {
