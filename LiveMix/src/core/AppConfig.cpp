@@ -1,7 +1,9 @@
 #include "AppConfig.h"
+#include "../services/TelemetryService.h"
 
 #include "DraftDirectory.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -396,7 +398,14 @@ bool ConfigStore::load(QString *error)
     m_config = normalized(loaded);
     if (detectDraftDirectoryIfPossible(&m_config)) {
         // 自动识别结果立即落盘；探测失败则保持为空，导出时再引导配置。
-        save(nullptr);
+        QString saveError;
+        if (!save(&saveError)) {
+            qWarning() << "Failed to persist auto-detected draft directory:" << saveError;
+            Telemetry::reportRuntimeError(
+                QStringLiteral("persistence"), QStringLiteral("保存草稿目录配置失败"),
+                QStringLiteral("path=%1; error=%2").arg(m_filePath, saveError),
+                QString(), QStringLiteral("save_config"));
+        }
     }
     return true;
 }
@@ -451,6 +460,13 @@ QString ConfigStore::ensureDraftDirectory()
     if (!detectDraftDirectoryIfPossible(&m_config)) {
         return QString();
     }
-    save(nullptr);
+    QString saveError;
+    if (!save(&saveError)) {
+        qWarning() << "Failed to persist detected draft directory:" << saveError;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存草稿目录配置失败"),
+            QStringLiteral("path=%1; error=%2").arg(m_filePath, saveError),
+            QString(), QStringLiteral("save_config"));
+    }
     return m_config.storage.draftDir;
 }

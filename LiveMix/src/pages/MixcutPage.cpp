@@ -754,7 +754,16 @@ MixcutPage::MixcutPage(ConfigStore *config, QWidget *parent)
                 }
             });
     connect(m_samplePlayer, &QMediaPlayer::errorOccurred, this,
-            [this](QMediaPlayer::Error, const QString &) { stopVoiceSample(); });
+            [this](QMediaPlayer::Error error, const QString &errorText) {
+                Telemetry::reportRuntimeError(
+                    QStringLiteral("playback"), QStringLiteral("音色示例播放失败"),
+                    QStringLiteral("voiceId=%1; errorCode=%2; error=%3")
+                        .arg(m_sampleVoiceId)
+                        .arg(static_cast<int>(error))
+                        .arg(errorText),
+                    m_sampleVoiceId, QStringLiteral("sample"));
+                stopVoiceSample();
+            });
     connect(this, &MixcutPage::voiceSampleChanged, this,
             &MixcutPage::refreshVoiceSection);
 
@@ -2589,6 +2598,10 @@ void MixcutPage::toggleVoiceSample(const QString &voiceId)
     m_sampleVoiceId = voiceId;
     const QString localPath = sampleAudioLocalPath(voiceId);
     if (localPath.isEmpty()) {
+        Telemetry::reportDegraded(
+            QStringLiteral("playback"), QStringLiteral("混剪示例音加载失败"),
+            QStringLiteral("voiceId=%1").arg(voiceId), voiceId,
+            QStringLiteral("sample"));
         emit toastRequested(QStringLiteral("示例音加载失败，请重试"));
         return;
     }
@@ -4085,6 +4098,29 @@ void MixcutPage::onPipelineRunUpdated(const StudioData::MixcutRun &run)
         true);
 }
 
+namespace {
+
+QString mixcutStageKey(StudioData::MixcutStage stage)
+{
+    switch (stage) {
+    case StudioData::MixcutStage::Parse:
+        return QStringLiteral("Parse");
+    case StudioData::MixcutStage::Voice:
+        return QStringLiteral("Voice");
+    case StudioData::MixcutStage::Match:
+        return QStringLiteral("Match");
+    case StudioData::MixcutStage::Design:
+        return QStringLiteral("Design");
+    case StudioData::MixcutStage::Timeline:
+        return QStringLiteral("Timeline");
+    case StudioData::MixcutStage::Render:
+        return QStringLiteral("Render");
+    }
+    return QStringLiteral("Unknown");
+}
+
+} // namespace
+
 void MixcutPage::onPipelineFinished(bool success, const QString &message,
                                     const StudioData::MixcutResult &result)
 {
@@ -4108,9 +4144,42 @@ void MixcutPage::onPipelineFinished(bool success, const QString &message,
     if (!success) {
         m_run.done = true;
         updateProcessing();
-        Telemetry::reportTaskFailure(QStringLiteral("mixcut"), message);
-        QMessageBox::warning(this, QStringLiteral("智能混剪生成失败"), message);
-        emit toastRequested(QStringLiteral("智能混剪生成失败：%1").arg(message));
+        const QString failureMessage = message.trimmed().isEmpty()
+            ? QStringLiteral("智能混剪生成失败（未返回错误原因）")
+            : message;
+        const QString stageKey = mixcutStageKey(m_run.stage);
+        QString stageLabel;
+        QString stageDetail;
+        double stageProgress = 0.0;
+        for (const StudioData::MixcutStageState &stage : m_run.stages) {
+            if (stage.key == m_run.stage) {
+                stageLabel = stage.label;
+                stageDetail = stage.detail;
+                stageProgress = stage.progress;
+                break;
+            }
+        }
+        const QString detail = QStringLiteral(
+            "runId=%1; stage=%2; stageLabel=%3; stageProgress=%4; overallProgress=%5; "
+            "elapsedMs=%6; durationMs=%7; clipCount=%8; matchedShots=%9; "
+            "subtitleCount=%10; sfxCount=%11; stageDetail=%12")
+            .arg(m_runId)
+            .arg(stageKey)
+            .arg(stageLabel)
+            .arg(stageProgress, 0, 'f', 1)
+            .arg(m_run.progress, 0, 'f', 1)
+            .arg(m_run.elapsedMs)
+            .arg(m_run.durationMs)
+            .arg(m_run.clipCount)
+            .arg(m_run.matchedShots)
+            .arg(m_run.subtitleCount)
+            .arg(m_run.sfxCount)
+            .arg(stageDetail);
+        Telemetry::reportTaskFailure(
+            QStringLiteral("mixcut"), failureMessage, QString::number(m_runId),
+            stageKey, detail, failureMessage.contains(QStringLiteral("已取消")));
+        QMessageBox::warning(this, QStringLiteral("智能混剪生成失败"), failureMessage);
+        emit toastRequested(QStringLiteral("智能混剪生成失败：%1").arg(failureMessage));
         showStudio();
         return;
     }
@@ -4199,8 +4268,14 @@ void MixcutPage::saveHistory()
     while (m_persistedHistory.size() > 30) {
         m_persistedHistory.removeLast();
     }
-    QString dir = QFileInfo(mixcutHistoryFilePath()).absolutePath();
+    const QString path = mixcutHistoryFilePath();
+    const QString dir = QFileInfo(path).absolutePath();
     if (!QDir().mkpath(dir)) {
+        qWarning() << "Failed to create mixcut history directory:" << dir;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("创建混剪历史目录失败"),
+            QStringLiteral("path=%1").arg(dir), QString(),
+            QStringLiteral("save_history"));
         return;
     }
     QJsonArray results;
@@ -4210,12 +4285,25 @@ void MixcutPage::saveHistory()
     QJsonObject root;
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("results"), results);
-    QSaveFile file(mixcutHistoryFilePath());
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "Failed to open mixcut history file:" << path
+                   << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存混剪历史失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_history"));
         return;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    file.commit();
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(data) != data.size() || !file.commit()) {
+        qWarning() << "Failed to commit mixcut history file:" << path
+                   << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存混剪历史失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_history"));
+    }
 }
 
 QString MixcutPage::draftRootDir() const
@@ -4322,6 +4410,12 @@ void MixcutPage::onDraftFinished(bool success, const QString &localPath,
             m_resultDraftHint->setText(
                 QStringLiteral("导出可二次编辑的剪映草稿到剪映草稿目录"));
         }
+        Telemetry::reportRuntimeError(
+            QStringLiteral("draft_download"), QStringLiteral("智能混剪草稿导出失败"),
+            QStringLiteral("draftId=%1; title=%2; error=%3")
+                .arg(m_result.draftId, m_result.title, error),
+            m_result.id, QStringLiteral("draft_export"),
+            error.contains(QStringLiteral("已取消")));
         emit toastRequested(QStringLiteral("剪映草稿导出失败：%1").arg(error));
         return;
     }
@@ -4660,8 +4754,15 @@ void MixcutPage::rebuildResult()
         m_resultPlayer->setVideoOutput(m_resultVideoItem);
         m_resultPlayer->setSource(QUrl::fromLocalFile(m_resultFilePath));
         connect(m_resultPlayer, &QMediaPlayer::errorOccurred, this,
-                [this](QMediaPlayer::Error, const QString &errorText) {
+                [this](QMediaPlayer::Error error, const QString &errorText) {
                     finishPlayback();
+                    Telemetry::reportRuntimeError(
+                        QStringLiteral("playback"), QStringLiteral("成片播放失败"),
+                        QStringLiteral("path=%1; errorCode=%2; error=%3")
+                            .arg(m_resultFilePath)
+                            .arg(static_cast<int>(error))
+                            .arg(errorText),
+                        m_result.id, QStringLiteral("result_playback"));
                     if (!errorText.isEmpty()) {
                         emit toastRequested(
                             QStringLiteral("成片播放失败：%1").arg(errorText));

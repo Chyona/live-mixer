@@ -93,6 +93,8 @@ qt_add_executable(LiveMixStudio
     src/core/Brand.h
     src/core/ClientIdentity.h
     src/core/ClientIdentity.cpp
+    src/core/CrashHandler.h
+    src/core/CrashHandler.cpp
     src/core/DraftDirectory.h
     src/core/DraftDirectory.cpp
     src/core/AutoStart.h

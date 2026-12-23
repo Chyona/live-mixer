@@ -5,6 +5,7 @@
 #include "../api/HttpClient.h"
 #include "../core/MediaUtils.h"
 #include "../data/MediaRepository.h"
+#include "TelemetryService.h"
 
 #include <QDebug>
 #include <QDir>
@@ -101,6 +102,11 @@ void DraftDownloader::download()
                 // 新目录里已有一份（例如之前重新下载过），以它为准。
                 if (!repository.markDraftDownloaded(draft.id, targetPath, &error)) {
                     qWarning() << "Failed to persist migrated draft path:" << error;
+                    Telemetry::reportRuntimeError(
+                        QStringLiteral("draft_download"),
+                        QStringLiteral("保存迁移后的草稿路径失败"),
+                        QStringLiteral("path=%1; error=%2").arg(targetPath, error),
+                        QString::number(draft.id), QStringLiteral("persist"));
                 }
                 // 旧版本下载的草稿没有提示文件，打开时顺手补齐。
                 CapCutMateClient::writeDraftReadmeFile(targetPath);
@@ -120,6 +126,11 @@ void DraftDownloader::download()
                 && QDir().rename(existingPath, targetPath)) {
                 if (!repository.markDraftDownloaded(draft.id, targetPath, &error)) {
                     qWarning() << "Failed to persist migrated draft path:" << error;
+                    Telemetry::reportRuntimeError(
+                        QStringLiteral("draft_download"),
+                        QStringLiteral("保存迁移后的草稿路径失败"),
+                        QStringLiteral("path=%1; error=%2").arg(targetPath, error),
+                        QString::number(draft.id), QStringLiteral("persist"));
                 }
                 CapCutMateClient::writeDraftReadmeFile(targetPath);
                 m_job.status = DraftDownloadStatus::Done;
@@ -169,6 +180,11 @@ void DraftDownloader::download()
     if (!repository.markDraftDownloaded(draft.id, localPath, &error)) {
         // 下载本身已成功，路径写库失败只影响下次是否复用，仍然返回成功。
         qWarning() << "Failed to persist draft download path:" << error;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("draft_download"),
+            QStringLiteral("保存草稿下载路径失败"),
+            QStringLiteral("path=%1; error=%2").arg(localPath, error),
+            QString::number(draft.id), QStringLiteral("persist"));
     }
 
     m_job.status = DraftDownloadStatus::Done;
@@ -378,6 +394,21 @@ void DraftDownloader::report(bool force)
 
 void DraftDownloader::fail(const QString &message)
 {
+    const QString detail = QStringLiteral(
+        "draftRowId=%1; draftRoot=%2; title=%3; draftName=%4; stage=%5; "
+        "progress=%6; error=%7")
+        .arg(m_draftRowId)
+        .arg(m_draftRoot)
+        .arg(m_job.title)
+        .arg(m_job.draftName)
+        .arg(static_cast<int>(m_job.stage))
+        .arg(m_job.progress, 0, 'f', 1)
+        .arg(message);
+    qWarning().noquote() << "[draft_download] failed:" << detail;
+    Telemetry::reportRuntimeError(
+        QStringLiteral("draft_download"), message, detail,
+        QString::number(m_draftRowId), QStringLiteral("download"),
+        message.contains(QStringLiteral("已取消")));
     m_job.status = DraftDownloadStatus::Error;
     m_job.error = message;
     m_job.speed = 0.0;

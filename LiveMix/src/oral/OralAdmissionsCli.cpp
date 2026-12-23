@@ -5,6 +5,7 @@
 
 #include "../api/HttpClient.h"
 #include "../core/AppConfig.h"
+#include "../services/TelemetryService.h"
 #include "OralPipelineService.h"
 
 #include <QCoreApplication>
@@ -25,17 +26,33 @@ int runAdmissionsCli(const QString &videoPath, const QString &outputDir,
     QTextStream out(stdout);
     QTextStream err(stderr);
 
+    ConfigStore store;
+    QString loadError;
+    const bool configLoaded = store.load(&loadError);
+    const AppConfig config = store.config();
+    Telemetry::updateConfig(config);
+    if (!configLoaded) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("startup"), QStringLiteral("CLI 配置读取失败"),
+            QStringLiteral("error=%1; path=%2").arg(loadError, store.filePath()),
+            QString(), QStringLiteral("config_load"));
+    }
     if (!QFileInfo::exists(videoPath)) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("import"), QStringLiteral("口播视频不存在"),
+            QStringLiteral("path=%1").arg(videoPath), QString(),
+            QStringLiteral("cli_preflight"));
         err << "口播视频不存在：" << videoPath << "\n";
         return 1;
     }
-    ConfigStore store;
-    QString loadError;
-    if (!store.load(&loadError)) {
+    if (!configLoaded) {
         err << "读取配置失败：" << loadError << "\n";
     }
-    const AppConfig config = store.config();
     if (config.service.apiKey.trimmed().isEmpty()) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("settings"), QStringLiteral("未配置 API 密钥，无法开始 CLI 成片"),
+            QStringLiteral("templateId=%1").arg(templateId), QString(),
+            QStringLiteral("cli_preflight"));
         err << "未配置 API 密钥，请先在 LiveMix 设置中填写。\n";
         return 1;
     }
@@ -75,6 +92,7 @@ int runAdmissionsCli(const QString &videoPath, const QString &outputDir,
     bool success = false;
     QString message;
     StudioData::OralResult result;
+    StudioData::OralRun lastRun;
     PipelineService service(request);
     QObject::connect(&service, &PipelineService::finished,
                      [&success, &message, &result](bool ok, const QString &text,
@@ -84,7 +102,8 @@ int runAdmissionsCli(const QString &videoPath, const QString &outputDir,
                          result = r;
                      });
     QObject::connect(&service, &PipelineService::runUpdated,
-                     [&err](const StudioData::OralRun &run) {
+                     [&err, &lastRun](const StudioData::OralRun &run) {
+                         lastRun = run;
                          const QString detail = run.stages.isEmpty()
                                                     ? QString()
                                                     : run.stages.last().detail;
@@ -95,6 +114,36 @@ int runAdmissionsCli(const QString &videoPath, const QString &outputDir,
                          }
                      });
     service.run();
+    if (!success) {
+        QString stageKey = QStringLiteral("Unknown");
+        switch (lastRun.stage) {
+        case StudioData::OralStage::Analyze:
+            stageKey = QStringLiteral("Analyze");
+            break;
+        case StudioData::OralStage::Match:
+            stageKey = QStringLiteral("Match");
+            break;
+        case StudioData::OralStage::Compose:
+            stageKey = QStringLiteral("Compose");
+            break;
+        case StudioData::OralStage::Render:
+            stageKey = QStringLiteral("Render");
+            break;
+        }
+        const QString detail = QStringLiteral(
+            "runId=%1; stage=%2; progress=%3; elapsedMs=%4; templateId=%5; "
+            "source=%6; draftOnly=%7; cli=true")
+            .arg(request.runId)
+            .arg(stageKey)
+            .arg(lastRun.progress, 0, 'f', 1)
+            .arg(lastRun.elapsedMs)
+            .arg(request.project.templateId)
+            .arg(QFileInfo(videoPath).fileName())
+            .arg(draftOnly ? QStringLiteral("true") : QStringLiteral("false"));
+        Telemetry::reportTaskFailure(
+            QStringLiteral("oral"), message, QString::number(request.runId), stageKey,
+            detail, message.contains(QStringLiteral("已取消")));
+    }
 
     QJsonObject summary;
     summary.insert(QStringLiteral("ok"), success);

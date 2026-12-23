@@ -72,7 +72,7 @@ private:
     void setStage(StudioData::MixcutStage stage, StudioData::StageStatus status,
                   double progress, const QString &detail);
     void addLog(StudioData::MixcutStage stage, const QString &text,
-                StudioData::Tone tone);
+                StudioData::Tone tone, bool degradedReport = true);
     void emitRun();
     bool isCancelled() const { return m_cancelled.load(); }
     int stageIndex(StudioData::MixcutStage stage) const;

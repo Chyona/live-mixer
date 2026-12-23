@@ -562,6 +562,12 @@ public:
             if (FfmpegUtils::extractThumbnail(path, positionMs, thumbnailPath,
                                               &thumbnailError)) {
                 thumbnail.load(thumbnailPath);
+            } else if (!thumbnailError.isEmpty()) {
+                Telemetry::reportDegraded(
+                    QStringLiteral("preview"), QStringLiteral("生成视频预览失败"),
+                    QStringLiteral("path=%1; positionMs=%2; error=%3")
+                        .arg(path).arg(positionMs).arg(thumbnailError),
+                    QString(), QStringLiteral("thumbnail"));
             }
         }
 
@@ -574,6 +580,10 @@ public:
         }
 
         if (!probe.ok) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("preview"), QStringLiteral("无法读取视频信息"),
+                QStringLiteral("path=%1; error=%2").arg(path, probe.error), QString(),
+                QStringLiteral("probe"));
             m_meta->setText(QStringLiteral("无法读取视频信息：%1").arg(probe.error));
             return;
         }
@@ -613,17 +623,33 @@ MainWindow::MainWindow(QWidget *parent)
     m_configStore = std::make_unique<ConfigStore>();
     QString configError;
     const bool configLoaded = m_configStore->load(&configError);
+    // 尽早上报服务：配置读取/数据库打开等启动期错误也进入错误上报队列。
+    Telemetry::start(m_configStore.get());
+    if (!configLoaded) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("startup"), QStringLiteral("配置读取失败，已使用默认配置"),
+            QStringLiteral("configError=%1; path=%2")
+                .arg(configError, m_configStore->filePath()),
+            QString(), QStringLiteral("config_load"));
+    }
 
     m_repository = std::make_unique<MediaRepository>();
     QString databaseError;
     const bool databaseOpened = m_repository->open(&databaseError);
     if (!databaseOpened) {
         m_databaseError = databaseError;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("startup"), QStringLiteral("本地数据库不可用"),
+            QStringLiteral("databaseError=%1").arg(databaseError), QString(),
+            QStringLiteral("database_open"));
     }
     if (databaseOpened) {
         QString recoveryError;
         if (!m_repository->recoverInterrupted(&recoveryError)) {
             qWarning() << "Failed to recover interrupted recordings:" << recoveryError;
+            Telemetry::reportRuntimeError(
+                QStringLiteral("startup"), QStringLiteral("恢复中断录制记录失败"),
+                recoveryError, QString(), QStringLiteral("recover_recordings"));
         }
     }
     m_recording = std::make_unique<RecordingService>(m_configStore.get(),
@@ -659,6 +685,9 @@ MainWindow::MainWindow(QWidget *parent)
         QString taskRecoveryError;
         if (!m_repository->recoverInterruptedClipTasks(&taskRecoveryError)) {
             qWarning() << "Failed to recover interrupted clip tasks:" << taskRecoveryError;
+            Telemetry::reportRuntimeError(
+                QStringLiteral("startup"), QStringLiteral("恢复中断切片任务失败"),
+                taskRecoveryError, QString(), QStringLiteral("recover_clip_tasks"));
         }
         refreshMaterialLibrary();
         refreshResults();
@@ -821,11 +850,15 @@ void MainWindow::applySettings()
         return;
     }
     const AppConfig config = m_configStore->config();
+    Telemetry::updateConfig(config);
 
     if (AutoStart::isSupported()) {
         QString error;
         if (!AutoStart::setEnabled(config.general.launchAtLogin, &error)) {
             showToast(QStringLiteral("开机启动设置失败：%1").arg(error));
+            Telemetry::reportRuntimeError(
+                QStringLiteral("settings"), QStringLiteral("开机启动设置失败"), error,
+                QString(), QStringLiteral("autostart"));
         }
     }
 
@@ -1490,6 +1523,9 @@ void MainWindow::wireSignals()
         }
         QString error;
         if (!m_repository->removePrompt(entry.id, &error)) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("persistence"), QStringLiteral("删除提示词失败"), error,
+                QString::number(entry.id), QStringLiteral("delete_prompt"));
             showToast(QStringLiteral("删除提示词失败：%1").arg(error));
             return;
         }
@@ -1541,6 +1577,11 @@ void MainWindow::buildOverlays()
                                       &error)
                 >= 0;
         if (!saved) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("persistence"), QStringLiteral("保存提示词失败"), error,
+                editing ? QString::number(m_editingPromptId) : QString(),
+                editing ? QStringLiteral("update_prompt")
+                        : QStringLiteral("add_prompt"));
             showToast(QStringLiteral("保存提示词失败：%1").arg(error));
             return;
         }
@@ -1804,6 +1845,14 @@ bool MainWindow::startOnlineRecording(const QString &uri, const QString &title)
     }
     const RecordingService::StartResult result = m_recording->startOnlineRecording(uri, title);
     if (!result.ok) {
+        const QUrl parsed(uri);
+        const QString safeUri = parsed.isValid()
+            ? parsed.adjusted(QUrl::RemoveQuery | QUrl::RemoveUserInfo).toString()
+            : uri.left(200);
+        Telemetry::reportRuntimeError(
+            QStringLiteral("recording"), result.error,
+            QStringLiteral("uri=%1; title=%2").arg(safeUri, title), QString(),
+            QStringLiteral("start"));
         showToast(QStringLiteral("无法开始录制：%1").arg(result.error));
         return false;
     }
@@ -1824,14 +1873,27 @@ bool MainWindow::startOnlineRecording(const QString &uri, const QString &title)
 bool MainWindow::importLocalVideo(const QString &filePath, const QString &note)
 {
     if (!isSupportedVideoFile(filePath)) {
-        showToast(QStringLiteral("仅支持视频文件：%1").arg(videoFormatHint()));
+        const QString message = QStringLiteral("仅支持视频文件：%1").arg(videoFormatHint());
+        Telemetry::reportRuntimeError(
+            QStringLiteral("import"), QStringLiteral("导入本地视频失败：格式不支持"),
+            QStringLiteral("path=%1; %2").arg(filePath, message), QString(),
+            QStringLiteral("import_local"));
+        showToast(message);
         return false;
     }
     if (QFileInfo(filePath).size() > kMaxLocalVideoBytes) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("import"), QStringLiteral("导入本地视频失败：文件过大"),
+            QStringLiteral("path=%1; size=%2").arg(filePath).arg(QFileInfo(filePath).size()),
+            QString(), QStringLiteral("import_local"));
         showToast(QStringLiteral("单个本地视频不能超过 10 GB。"));
         return false;
     }
     if (!m_repository || !m_repository->isOpen()) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("import"), QStringLiteral("本地数据库不可用，无法导入视频"),
+            QStringLiteral("path=%1").arg(filePath), QString(),
+            QStringLiteral("import_local"));
         showToast(QStringLiteral("本地数据库不可用，无法导入视频。"));
         return false;
     }
@@ -1841,6 +1903,10 @@ bool MainWindow::importLocalVideo(const QString &filePath, const QString &note)
     QApplication::restoreOverrideCursor();
 
     if (!probe.ok) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("import"), QStringLiteral("导入本地视频失败：无法读取视频信息"),
+            QStringLiteral("path=%1; error=%2").arg(filePath, probe.error), QString(),
+            QStringLiteral("probe"));
         showToast(QStringLiteral("导入失败：%1").arg(probe.error));
         return false;
     }
@@ -1850,6 +1916,10 @@ bool MainWindow::importLocalVideo(const QString &filePath, const QString &note)
     const qint64 sourceId =
         m_repository->importLocalSource(title, filePath, note, probe, &error);
     if (sourceId < 0) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("import"), QStringLiteral("导入本地视频失败：写入素材库失败"),
+            QStringLiteral("path=%1; error=%2").arg(filePath, error), QString(),
+            QStringLiteral("import_local"));
         showToast(QStringLiteral("导入失败：%1").arg(error));
         return false;
     }
@@ -1866,6 +1936,9 @@ void MainWindow::refreshMaterialLibrary(bool preserveScroll)
     QString error;
     const QVector<MediaSource> sources = m_repository->sources(&error);
     if (!error.isEmpty()) {
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取素材库失败"), error,
+                                      QString(), QStringLiteral("refresh_materials"));
         showToast(error);
     }
     m_material->setSources(sources, preserveScroll);
@@ -1897,6 +1970,10 @@ void MainWindow::refreshResults()
         m_repository->clipDrafts(m_resultsSourceId, &error);
     if (!error.isEmpty()) {
         qWarning() << "Failed to load clip drafts:" << error;
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取成片草稿失败"), error,
+                                      QString::number(m_resultsSourceId),
+                                      QStringLiteral("refresh_drafts"));
     }
     m_results->setDrafts(drafts);
     scheduleDashboardRefresh();
@@ -1911,6 +1988,9 @@ void MainWindow::refreshTasks()
     const QVector<ClipTask> tasks = m_repository->clipTasks(&error);
     if (!error.isEmpty()) {
         qWarning() << "Failed to load clip tasks:" << error;
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取任务列表失败"), error,
+                                      QString(), QStringLiteral("refresh_tasks"));
     }
     m_tasks->setTasks(tasks);
 
@@ -1963,16 +2043,25 @@ void MainWindow::refreshDashboard()
     const QVector<MediaSource> sources = m_repository->sources(&error);
     if (!error.isEmpty()) {
         qWarning() << "Failed to load dashboard sources:" << error;
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取首页素材失败"), error,
+                                      QString(), QStringLiteral("refresh_dashboard"));
     }
     error.clear();
     const QVector<ClipDraft> drafts = m_repository->clipDrafts(-1, &error);
     if (!error.isEmpty()) {
         qWarning() << "Failed to load dashboard drafts:" << error;
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取首页草稿失败"), error,
+                                      QString(), QStringLiteral("refresh_dashboard"));
     }
     error.clear();
     const QVector<ClipTask> tasks = m_repository->clipTasks(&error);
     if (!error.isEmpty()) {
         qWarning() << "Failed to load dashboard tasks:" << error;
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取首页任务失败"), error,
+                                      QString(), QStringLiteral("refresh_dashboard"));
     }
     if (m_shell) {
         m_shell->statusBar()->setDraftCount(drafts.size());
@@ -1989,6 +2078,10 @@ void MainWindow::openTask(qint64 taskId)
     QString error;
     const ClipTask task = m_repository->clipTask(taskId, &error);
     if (task.id < 0) {
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取任务失败"), error,
+                                      QString::number(taskId),
+                                      QStringLiteral("open_task"));
         showToast(error);
         return;
     }
@@ -2049,6 +2142,10 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
     QString taskError;
     const MediaSource source = m_repository->source(sourceId, &taskError);
     if (source.id < 0) {
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取源视频失败"), taskError,
+                                      QString::number(sourceId),
+                                      QStringLiteral("start_clip_pipeline"));
         showToast(taskError);
         return;
     }
@@ -2067,11 +2164,17 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
     const qint64 taskId =
         m_repository->createClipTask(sourceId, source.title, &taskError);
     if (taskId < 0) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("创建一键成片任务记录失败"),
+            taskError, QString::number(sourceId), QStringLiteral("create_clip_task"));
         showToast(QStringLiteral("无法创建任务记录：%1").arg(taskError));
         return;
     }
     m_clipTaskId = taskId;
     m_clipTaskActive = true;
+    m_clipStep = -1;
+    m_clipStepText.clear();
+    m_clipPercent = -1;
     refreshTasks();
 
     LiveClipRequest request;
@@ -2110,8 +2213,19 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
     connect(thread, &QThread::started, service, &LiveClipService::run);
     connect(service, &LiveClipService::progress, this,
             [this](int step, const QString &message, int percent) {
+                m_clipStep = step;
+                m_clipStepText = message;
+                m_clipPercent = percent;
                 if (m_clipTaskActive && m_repository) {
-                    m_repository->updateClipTask(m_clipTaskId, step, percent, message);
+                    QString updateError;
+                    if (!m_repository->updateClipTask(m_clipTaskId, step, percent,
+                                                      message, &updateError)) {
+                        Telemetry::reportRuntimeError(
+                            QStringLiteral("persistence"),
+                            QStringLiteral("更新一键成片任务进度失败"), updateError,
+                            QString::number(m_clipTaskId),
+                            QStringLiteral("update_clip_task"));
+                    }
                     refreshTasks();
                 }
             });
@@ -2131,7 +2245,14 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
     connect(service, &LiveClipService::draftCreated, this, [this](qint64 draftRowId) {
         Q_UNUSED(draftRowId);
         if (m_clipTaskActive && m_repository) {
-            m_repository->incrementClipTaskDrafts(m_clipTaskId);
+            QString incrementError;
+            if (!m_repository->incrementClipTaskDrafts(m_clipTaskId, &incrementError)) {
+                Telemetry::reportRuntimeError(
+                    QStringLiteral("persistence"),
+                    QStringLiteral("更新一键成片草稿数量失败"), incrementError,
+                    QString::number(m_clipTaskId),
+                    QStringLiteral("update_clip_task"));
+            }
             refreshTasks();
         }
     });
@@ -2144,15 +2265,41 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
                 if (m_pipeline) {
                     m_pipeline->handleEvent(event);
                 }
+                if (!success) {
+                    const QString failureMessage = message.trimmed().isEmpty()
+                        ? QStringLiteral("一键成片失败（未返回错误原因）")
+                        : message;
+                    const QString stepName = m_clipStep >= 0
+                        ? QStringLiteral("step_%1").arg(m_clipStep)
+                        : QStringLiteral("unknown");
+                    const QString detail = QStringLiteral(
+                        "taskId=%1; sourceId=%2; promptLabel=%3; targetClipCount=%4; "
+                        "step=%5; stepText=%6; percent=%7")
+                        .arg(m_clipTaskId)
+                        .arg(m_lastSourceId)
+                        .arg(m_lastPromptLabel)
+                        .arg(m_lastClipTarget)
+                        .arg(m_clipStep)
+                        .arg(m_clipStepText)
+                        .arg(m_clipPercent);
+                    Telemetry::reportTaskFailure(
+                        QStringLiteral("liveclip"), failureMessage,
+                        m_clipTaskId >= 0 ? QString::number(m_clipTaskId) : QString(),
+                        stepName, detail,
+                        failureMessage.contains(QStringLiteral("已取消")));
+                }
                 if (m_clipTaskActive && m_repository) {
-                    if (!success) {
-                        Telemetry::reportTaskFailure(QStringLiteral("liveclip"), message,
-                                                     QString::number(m_clipTaskId));
+                    QString finishError;
+                    if (!m_repository->finishClipTask(
+                            m_clipTaskId,
+                            success ? ClipTaskStatus::Completed : ClipTaskStatus::Failed,
+                            message, &finishError)) {
+                        Telemetry::reportRuntimeError(
+                            QStringLiteral("persistence"),
+                            QStringLiteral("结束一键成片任务记录失败"), finishError,
+                            QString::number(m_clipTaskId),
+                            QStringLiteral("finish_clip_task"));
                     }
-                    m_repository->finishClipTask(
-                        m_clipTaskId,
-                        success ? ClipTaskStatus::Completed : ClipTaskStatus::Failed,
-                        message);
                     m_clipTaskActive = false;
                     m_clipTaskId = -1;
                     refreshTasks();
@@ -3013,6 +3160,10 @@ void MainWindow::deleteSource(qint64 sourceId)
     }
     QString error;
     if (!m_repository->removeSource(sourceId, &error)) {
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("删除源视频失败"), error,
+                                      QString::number(sourceId),
+                                      QStringLiteral("delete_source"));
         showToast(QStringLiteral("删除失败：%1").arg(error));
         return;
     }
@@ -3039,6 +3190,11 @@ void MainWindow::openVideoPreview(qint64 sourceId)
         return;
     }
     if (source.localPath.isEmpty() || !QFileInfo::exists(source.localPath)) {
+        Telemetry::reportDegraded(QStringLiteral("playback"),
+                                  QStringLiteral("视频文件不存在，无法播放"),
+                                  QStringLiteral("path=%1").arg(source.localPath),
+                                  QString::number(sourceId),
+                                  QStringLiteral("preview"));
         showToast(QStringLiteral("视频文件不存在，无法播放。"));
         return;
     }
@@ -3048,6 +3204,10 @@ void MainWindow::openVideoPreview(qint64 sourceId)
 void MainWindow::openVideoPreviewPath(const QString &title, const QString &filePath)
 {
     if (filePath.isEmpty() || !QFileInfo::exists(filePath)) {
+        Telemetry::reportDegraded(QStringLiteral("playback"),
+                                  QStringLiteral("视频文件不存在，无法播放"),
+                                  QStringLiteral("path=%1; title=%2").arg(filePath, title),
+                                  QString(), QStringLiteral("preview"));
         showToast(QStringLiteral("视频文件不存在，无法播放。"));
         return;
     }
@@ -3478,6 +3638,9 @@ void MainWindow::refreshPrompts()
     m_prompts = PromptCatalog::all(m_repository.get(), &error);
     if (!error.isEmpty()) {
         qWarning() << "Failed to load prompts:" << error;
+        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
+                                      QStringLiteral("读取提示词失败"), error,
+                                      QString(), QStringLiteral("refresh_prompts"));
     }
     if (m_prompt) {
         m_prompt->setPrompts(m_prompts);

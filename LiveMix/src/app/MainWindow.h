@@ -178,6 +178,9 @@ private:
     qint64 m_resultsSourceId = -1;
     qint64 m_clipTaskId = -1;
     bool m_clipTaskActive = false;
+    int m_clipStep = -1;
+    QString m_clipStepText;
+    int m_clipPercent = -1;
     // 最近一次一键成片的源视频与提示词，用于过程页的「再跑一次」。
     QString m_lastPromptText;
     QString m_lastPromptLabel;

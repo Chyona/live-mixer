@@ -36,19 +36,17 @@ QUrl speechUrl(const QString &baseUrl)
 QString errorMessage(const HttpResponse &response)
 {
     const QJsonObject error = response.json.value(QStringLiteral("error")).toObject();
-    const QString message = error.value(QStringLiteral("message")).toString().trimmed();
-    if (!message.isEmpty()) {
-        return message;
+    QString message = error.value(QStringLiteral("message")).toString().trimmed();
+    if (message.isEmpty()) {
+        message = response.json.value(QStringLiteral("message")).toString().trimmed();
     }
-    const QString topLevel =
-        response.json.value(QStringLiteral("message")).toString().trimmed();
-    if (!topLevel.isEmpty()) {
-        return topLevel;
+    if (message.isEmpty()) {
+        message = response.error;
     }
-    if (!response.error.isEmpty()) {
-        return response.error;
+    if (message.isEmpty()) {
+        message = QStringLiteral("HTTP %1").arg(response.httpStatus);
     }
-    return QStringLiteral("HTTP %1").arg(response.httpStatus);
+    return httpErrorMessage(response, message);
 }
 
 // 二元音色与模型必须配套：seed-tts-2.0 只能配豆包 *_uranus_bigtts。

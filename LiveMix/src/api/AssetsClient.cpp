@@ -127,43 +127,36 @@ QString readResourceId(const QJsonObject &item)
 // 校验素材服务统一响应：网络 / HTTP / 业务 code，成功后取出 data 对象。
 bool checkResponse(const HttpResponse &response, QJsonObject *data, QString *error)
 {
-    if (!response.networkOk) {
+    const auto fail = [&](const QString &message) {
         if (error) {
-            *error = response.error.isEmpty() ? QStringLiteral("网络请求失败。")
-                                              : response.error;
+            *error = httpErrorMessage(response, message);
         }
         return false;
+    };
+    if (!response.networkOk) {
+        return fail(response.error.isEmpty() ? QStringLiteral("网络请求失败。")
+                                             : response.error);
     }
     if (response.httpStatus != 200) {
-        if (error) {
-            if (response.httpStatus == 401) {
-                *error = QStringLiteral("素材服务鉴权失败（HTTP 401），请检查凭证。");
-            } else if (response.httpStatus == 403) {
-                *error = QStringLiteral(
-                    "素材服务拒绝访问（HTTP 403），请确认凭证已开通对应资源权限。");
-            } else {
-                *error = QStringLiteral("素材服务返回 HTTP %1。")
-                             .arg(response.httpStatus);
-            }
+        if (response.httpStatus == 401) {
+            return fail(QStringLiteral("素材服务鉴权失败（HTTP 401），请检查凭证。"));
         }
-        return false;
+        if (response.httpStatus == 403) {
+            return fail(QStringLiteral(
+                "素材服务拒绝访问（HTTP 403），请确认凭证已开通对应资源权限。"));
+        }
+        return fail(QStringLiteral("素材服务返回 HTTP %1。").arg(response.httpStatus));
     }
     if (response.json.isEmpty()) {
-        if (error) {
-            *error = QStringLiteral("素材服务返回了无法解析的响应。");
-        }
-        return false;
+        return fail(QStringLiteral("素材服务返回了无法解析的响应。"));
     }
     const int code = response.json.value(QStringLiteral("code")).toInt(-1);
     if (code != 0) {
-        if (error) {
-            const QString message =
-                response.json.value(QStringLiteral("message")).toString();
-            *error = message.isEmpty()
-                ? QStringLiteral("素材服务返回错误码 %1。").arg(code)
-                : message;
-        }
-        return false;
+        const QString message =
+            response.json.value(QStringLiteral("message")).toString();
+        return fail(message.isEmpty()
+                        ? QStringLiteral("素材服务返回错误码 %1。").arg(code)
+                        : message);
     }
     if (data) {
         *data = response.json.value(QStringLiteral("data")).toObject();

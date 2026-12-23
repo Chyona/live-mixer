@@ -1,5 +1,7 @@
 #include "DigitalPage.h"
 
+#include "../services/TelemetryService.h"
+
 #include "DigitalPageHelpers.h"
 
 #include "../core/AppConfig.h"
@@ -74,7 +76,14 @@ DigitalPage::DigitalPage(ConfigStore *config, QWidget *parent)
                 }
             });
     connect(m_samplePlayer, &QMediaPlayer::errorOccurred, this,
-            [this](QMediaPlayer::Error, const QString &) {
+            [this](QMediaPlayer::Error error, const QString &errorText) {
+                Telemetry::reportRuntimeError(
+                    QStringLiteral("playback"), QStringLiteral("音色示例播放失败"),
+                    QStringLiteral("voiceId=%1; errorCode=%2; error=%3")
+                        .arg(m_sampleVoiceId)
+                        .arg(static_cast<int>(error))
+                        .arg(errorText),
+                    m_sampleVoiceId, QStringLiteral("sample"));
                 stopVoiceSample();
             });
 
@@ -272,8 +281,14 @@ void DigitalPage::saveHistory()
     while (m_persistedHistory.size() > 30) {
         m_persistedHistory.removeLast();
     }
-    const QString dir = QFileInfo(historyFilePath()).absolutePath();
+    const QString path = historyFilePath();
+    const QString dir = QFileInfo(path).absolutePath();
     if (!QDir().mkpath(dir)) {
+        qWarning() << "Failed to create digital history directory:" << dir;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("创建数字人历史目录失败"),
+            QStringLiteral("path=%1").arg(dir),
+            QString(), QStringLiteral("save_history"));
         return;
     }
     QJsonArray results;
@@ -283,12 +298,23 @@ void DigitalPage::saveHistory()
     QJsonObject root;
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("results"), results);
-    QSaveFile file(historyFilePath());
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "Failed to open digital history file:" << path << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存数字人历史失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_history"));
         return;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    file.commit();
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(data) != data.size() || !file.commit()) {
+        qWarning() << "Failed to commit digital history file:" << path << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存数字人历史失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_history"));
+    }
 }
 
 QString DigitalPage::draftRootDir() const
@@ -362,8 +388,14 @@ void DigitalPage::loadMyAvatars()
 
 void DigitalPage::saveMyAvatars()
 {
-    const QString dir = QFileInfo(avatarsFilePath()).absolutePath();
+    const QString path = avatarsFilePath();
+    const QString dir = QFileInfo(path).absolutePath();
     if (!QDir().mkpath(dir)) {
+        qWarning() << "Failed to create digital avatar directory:" << dir;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("创建数字人形象目录失败"),
+            QStringLiteral("path=%1").arg(dir), QString(),
+            QStringLiteral("save_avatars"));
         return;
     }
     QJsonArray array;
@@ -385,12 +417,23 @@ void DigitalPage::saveMyAvatars()
     QJsonObject root;
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("avatars"), array);
-    QSaveFile file(avatarsFilePath());
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "Failed to open digital avatars file:" << path << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存数字人形象失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_avatars"));
         return;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    file.commit();
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(data) != data.size() || !file.commit()) {
+        qWarning() << "Failed to commit digital avatars file:" << path << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存数字人形象失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_avatars"));
+    }
 }
 
 void DigitalPage::loadClonedVoices()
@@ -442,8 +485,14 @@ void DigitalPage::loadClonedVoices()
 
 void DigitalPage::saveClonedVoices()
 {
-    const QString dir = QFileInfo(voicesFilePath()).absolutePath();
+    const QString path = voicesFilePath();
+    const QString dir = QFileInfo(path).absolutePath();
     if (!QDir().mkpath(dir)) {
+        qWarning() << "Failed to create digital voices directory:" << dir;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("创建克隆音色目录失败"),
+            QStringLiteral("path=%1").arg(dir), QString(),
+            QStringLiteral("save_voices"));
         return;
     }
     QJsonArray array;
@@ -454,12 +503,23 @@ void DigitalPage::saveClonedVoices()
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("selectedVoiceId"), m_project.voiceId);
     root.insert(QStringLiteral("voices"), array);
-    QSaveFile file(voicesFilePath());
+    QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "Failed to open cloned voices file:" << path << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存克隆音色失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_voices"));
         return;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    file.commit();
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(data) != data.size() || !file.commit()) {
+        qWarning() << "Failed to commit cloned voices file:" << path << file.errorString();
+        Telemetry::reportRuntimeError(
+            QStringLiteral("persistence"), QStringLiteral("保存克隆音色失败"),
+            QStringLiteral("path=%1; error=%2").arg(path, file.errorString()),
+            QString(), QStringLiteral("save_voices"));
+    }
 }
 
 void DigitalPage::copyText(const QString &text, const QString &label)

@@ -5,6 +5,7 @@
 #include "../core/MediaUtils.h"
 #include "../media/FfmpegLocator.h"
 #include "../media/FfmpegUtils.h"
+#include "../services/TelemetryService.h"
 #include "Controls.h"
 #include "Icons.h"
 
@@ -241,6 +242,7 @@ QString permissionDeniedStatusText()
 VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath,
                                    QWidget *parent)
     : ModalCard(title, 820, parent)
+    , m_filePath(filePath)
 {
     // 视频窗口会创建原生渲染表面，父级阴影特效可能影响其绘制，这里不添加阴影。
     setShadowEnabled(false);
@@ -486,7 +488,7 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
                 }
             });
     connect(player, &QMediaPlayer::errorOccurred, this,
-            [this, player](QMediaPlayer::Error, const QString &message) {
+            [this, player](QMediaPlayer::Error error, const QString &message) {
                 if (m_player != player) {
                     return;
                 }
@@ -495,6 +497,13 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
                     setStatus(permissionDeniedStatusText(), true);
                     return;
                 }
+                Telemetry::reportRuntimeError(
+                    QStringLiteral("playback"), QStringLiteral("视频预览播放失败"),
+                    QStringLiteral("path=%1; errorCode=%2; error=%3")
+                        .arg(m_filePath)
+                        .arg(static_cast<int>(error))
+                        .arg(message),
+                    QString(), QStringLiteral("preview_playback"));
                 setStatus(QStringLiteral("播放失败：%1")
                               .arg(message.isEmpty() ? QStringLiteral("未知错误")
                                                      : message),
@@ -610,6 +619,11 @@ void VideoPreviewCard::prepareHlsPreview(const QString &playlistPath)
     const QString ffmpeg = FfmpegLocator::ffmpegPath();
     if (ffmpeg.isEmpty()
         || !QDir().mkpath(QFileInfo(m_hlsFullCachePath).absolutePath())) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("playback"), QStringLiteral("无法准备完整预览"),
+            QStringLiteral("path=%1; cache=%2; ffmpeg=%3")
+                .arg(m_hlsPlaylistPath, m_hlsFullCachePath, ffmpeg),
+            QString(), QStringLiteral("preview_prepare"));
         setStatus(QStringLiteral("无法准备完整预览：未找到 ffmpeg。"), true);
         return;
     }
@@ -635,6 +649,11 @@ void VideoPreviewCard::startHeadPreview(const QString &playlistPath)
     const QString ffmpeg = FfmpegLocator::ffmpegPath();
     if (ffmpeg.isEmpty()
         || !QDir().mkpath(QFileInfo(cachePath).absolutePath())) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("playback"), QStringLiteral("无法准备开头预览"),
+            QStringLiteral("path=%1; cache=%2; ffmpeg=%3")
+                .arg(m_hlsPlaylistPath, cachePath, ffmpeg),
+            QString(), QStringLiteral("preview_prepare"));
         setStatus(QStringLiteral("无法准备预览：未找到 ffmpeg。"), true);
         return;
     }
@@ -675,6 +694,14 @@ void VideoPreviewCard::startHeadPreview(const QString &playlistPath)
                 m_prepare = nullptr;
                 if (exitCode != 0 || QFileInfo(tempPath).size() <= 0) {
                     QFile::remove(tempPath);
+                    Telemetry::reportDegraded(
+                        QStringLiteral("playback"),
+                        QStringLiteral("开头预览转封装失败"),
+                        QStringLiteral("path=%1; exitCode=%2; tail=%3")
+                            .arg(m_hlsPlaylistPath)
+                            .arg(exitCode)
+                            .arg(QString::fromUtf8(m_prepareOutput.right(600))),
+                        QString(), QStringLiteral("preview_remux"));
                     setStatus(QStringLiteral(
                                   "无法生成预览，请尝试一键成片或使用外部播放器。"),
                               true);
@@ -684,6 +711,12 @@ void VideoPreviewCard::startHeadPreview(const QString &playlistPath)
                 QFile::remove(cachePath);
                 if (!QFile::rename(tempPath, cachePath)) {
                     QFile::remove(tempPath);
+                    Telemetry::reportDegraded(
+                        QStringLiteral("playback"),
+                        QStringLiteral("保存开头预览缓存失败"),
+                        QStringLiteral("path=%1; temp=%2; cache=%3")
+                            .arg(m_hlsPlaylistPath, tempPath, cachePath),
+                        QString(), QStringLiteral("preview_cache"));
                     setStatus(QStringLiteral("无法保存预览缓存。"), true);
                     return;
                 }
@@ -780,6 +813,14 @@ void VideoPreviewCard::startFullPreview()
                 m_fullPrepare = nullptr;
                 if (exitCode != 0 || QFileInfo(tempPath).size() <= 0) {
                     QFile::remove(tempPath);
+                    Telemetry::reportDegraded(
+                        QStringLiteral("playback"),
+                        QStringLiteral("完整预览转封装失败"),
+                        QStringLiteral("path=%1; exitCode=%2; tail=%3")
+                            .arg(m_hlsPlaylistPath)
+                            .arg(exitCode)
+                            .arg(QString::fromUtf8(m_fullOutput.right(600))),
+                        QString(), QStringLiteral("preview_remux"));
                     if (m_headPreviewActive) {
                         setStatus(
                             QStringLiteral("完整预览准备失败，当前可播放开头部分。"),
@@ -795,6 +836,12 @@ void VideoPreviewCard::startFullPreview()
                 QFile::remove(m_hlsFullCachePath);
                 if (!QFile::rename(tempPath, m_hlsFullCachePath)) {
                     QFile::remove(tempPath);
+                    Telemetry::reportDegraded(
+                        QStringLiteral("playback"),
+                        QStringLiteral("保存完整预览缓存失败"),
+                        QStringLiteral("path=%1; temp=%2; cache=%3")
+                            .arg(m_hlsPlaylistPath, tempPath, m_hlsFullCachePath),
+                        QString(), QStringLiteral("preview_cache"));
                     if (m_headPreviewActive) {
                         setStatus(
                             QStringLiteral("完整预览缓存保存失败，当前可播放开头部分。"),
@@ -874,10 +921,17 @@ void VideoPreviewCard::preloadFullPreview()
                 }
             });
     connect(preload, &QMediaPlayer::errorOccurred, this,
-            [this, preload](QMediaPlayer::Error, const QString &) {
+            [this, preload](QMediaPlayer::Error error, const QString &message) {
                 if (m_player == preload) {
                     return;
                 }
+                Telemetry::reportDegraded(
+                    QStringLiteral("playback"), QStringLiteral("完整预览预加载失败"),
+                    QStringLiteral("path=%1; cache=%2; errorCode=%3; error=%4")
+                        .arg(m_filePath, m_hlsFullCachePath)
+                        .arg(static_cast<int>(error))
+                        .arg(message),
+                    QString(), QStringLiteral("preview_preload"));
                 discardPreloadPlayer();
                 if (m_headPreviewActive) {
                     setStatus(

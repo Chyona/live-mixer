@@ -7,6 +7,7 @@
 #include "../media/FfmpegUtils.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
+#include "../services/TelemetryService.h"
 #include "../ui/StudioWidgets.h"
 
 #include <QDir>
@@ -140,6 +141,11 @@ private:
     {
         const QString ffmpeg = FfmpegLocator::ffmpegPath();
         if (ffmpeg.isEmpty() || !QDir().mkpath(QFileInfo(m_cachePath).absolutePath())) {
+            Telemetry::reportDegraded(
+                QStringLiteral("preview"), QStringLiteral("无法生成素材封面：环境准备失败"),
+                QStringLiteral("video=%1; cache=%2; ffmpeg=%3")
+                    .arg(m_videoPath, m_cachePath, ffmpeg),
+                QString(), QStringLiteral("poster"));
             return;
         }
 
@@ -165,6 +171,17 @@ private:
                         const QString errorText = QString::fromLocal8Bit(m_errorOutput);
                         if (MediaUtils::isPermissionErrorMessage(errorText)) {
                             m_onError(true);
+                        } else {
+                            qWarning() << "[preview] poster ffmpeg failed:" << m_videoPath
+                                       << exitCode << errorText;
+                            Telemetry::reportDegraded(
+                                QStringLiteral("preview"),
+                                QStringLiteral("素材封面生成失败"),
+                                QStringLiteral("video=%1; cache=%2; exitCode=%3; stderr=%4")
+                                    .arg(m_videoPath, m_cachePath)
+                                    .arg(exitCode)
+                                    .arg(errorText.right(600)),
+                                QString(), QStringLiteral("poster"));
                         }
                     }
                     process->deleteLater();

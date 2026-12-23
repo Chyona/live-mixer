@@ -7,6 +7,9 @@
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QUuid>
+#include <QDebug>
+#include <QMutex>
+#include <QMutexLocker>
 
 namespace {
 
@@ -41,7 +44,9 @@ namespace ClientIdentity {
 
 QString fingerprint()
 {
+    static QMutex mutex;
     static QString cached;
+    QMutexLocker locker(&mutex);
     if (!cached.isEmpty()) {
         return cached;
     }
@@ -64,11 +69,15 @@ QString fingerprint()
     if (save.open(QIODevice::WriteOnly)) {
         save.write(generated.toUtf8());
         save.write("\n");
-        if (save.commit()) {
+        if (!save.commit()) {
+            qWarning() << "Unable to persist device fingerprint:" << save.errorString();
+        } else {
 #ifndef Q_OS_WIN
             QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
 #endif
         }
+    } else {
+        qWarning() << "Unable to open device fingerprint file:" << save.errorString();
     }
     cached = generated;
     return cached;

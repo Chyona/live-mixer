@@ -54,19 +54,17 @@ QUrl taskPollUrl(const QString &gatewayBaseUrl, const QString &taskId)
 QString errorMessage(const HttpResponse &response)
 {
     const QJsonObject error = response.json.value(QStringLiteral("error")).toObject();
-    const QString message = error.value(QStringLiteral("message")).toString().trimmed();
-    if (!message.isEmpty()) {
-        return message;
+    QString message = error.value(QStringLiteral("message")).toString().trimmed();
+    if (message.isEmpty()) {
+        message = response.json.value(QStringLiteral("message")).toString().trimmed();
     }
-    const QString topLevel =
-        response.json.value(QStringLiteral("message")).toString().trimmed();
-    if (!topLevel.isEmpty()) {
-        return topLevel;
+    if (message.isEmpty()) {
+        message = response.error;
     }
-    if (!response.error.isEmpty()) {
-        return response.error;
+    if (message.isEmpty()) {
+        message = QStringLiteral("HTTP %1").arg(response.httpStatus);
     }
-    return QStringLiteral("HTTP %1").arg(response.httpStatus);
+    return httpErrorMessage(response, message);
 }
 
 bool sleepInterruptible(int milliseconds, const std::function<bool()> &shouldAbort)
@@ -291,13 +289,14 @@ bool AsrClient::transcribeAsync(const QString &audioUrl,
             if (taskTerminalFailure) {
                 *taskTerminalFailure = true;
             }
-            QString message = errorMessage(polled);
-            if (message.isEmpty() || message.startsWith(QStringLiteral("HTTP "))) {
-                message = QStringLiteral("识别任务失败。");
-            }
+            const QString message = errorMessage(polled);
             qWarning() << "ASR async task failed:" << taskId << status << message;
             if (error) {
-                *error = QStringLiteral("ASR 识别失败：%1").arg(message);
+                *error = QStringLiteral("ASR 识别失败（taskId=%1, status=%2）：%3")
+                             .arg(taskId)
+                             .arg(status)
+                             .arg(message.isEmpty() ? QStringLiteral("识别任务失败。")
+                                                    : message);
             }
             return false;
         }

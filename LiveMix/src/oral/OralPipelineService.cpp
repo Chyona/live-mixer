@@ -11,6 +11,7 @@
 #include "../media/AudioDenoiser.h"
 #include "../media/FfmpegLocator.h"
 #include "../media/FfmpegUtils.h"
+#include "../services/TelemetryService.h"
 #include "OralAdmissionsTemplate.h"
 #include "OralAsrClient.h"
 #include "OralAudioAssetsClient.h"
@@ -509,8 +510,27 @@ void PipelineService::setStage(StudioData::OralStage stage,
     emitRun();
 }
 
+namespace {
+
+QString oralStageName(StudioData::OralStage stage)
+{
+    switch (stage) {
+    case StudioData::OralStage::Analyze:
+        return QStringLiteral("Analyze");
+    case StudioData::OralStage::Match:
+        return QStringLiteral("Match");
+    case StudioData::OralStage::Compose:
+        return QStringLiteral("Compose");
+    case StudioData::OralStage::Render:
+        return QStringLiteral("Render");
+    }
+    return QStringLiteral("Unknown");
+}
+
+} // namespace
+
 void PipelineService::addLog(StudioData::OralStage stage, const QString &text,
-                             StudioData::Tone tone)
+                             StudioData::Tone tone, bool degradedReport)
 {
     StudioData::OralLogEntry entry;
     entry.id = QStringLiteral("%1-%2").arg(m_run.runId).arg(m_run.logs.size());
@@ -523,6 +543,18 @@ void PipelineService::addLog(StudioData::OralStage stage, const QString &text,
     // 关闭窗口后无法排查封面、上传、渲染等后台失败。
     if (tone == StudioData::Tone::Muted) {
         qWarning().noquote() << "[oral]" << text;
+        if (degradedReport) {
+            const QString detail = QStringLiteral(
+                "runId=%1; stage=%2; progress=%3; elapsedMs=%4; log=%5")
+                .arg(m_request.runId)
+                .arg(oralStageName(stage))
+                .arg(m_run.progress, 0, 'f', 1)
+                .arg(m_run.elapsedMs)
+                .arg(text);
+            Telemetry::reportDegraded(QStringLiteral("oral"), text, detail,
+                                      QString::number(m_request.runId),
+                                      oralStageName(stage));
+        }
     } else {
         qInfo().noquote() << "[oral]" << text;
     }
@@ -574,6 +606,15 @@ void PipelineService::run()
     bool fromCache = false;
     QString error;
 
+    const auto failRun = [this](StudioData::OralStage stage, const QString &message) {
+        QString finalMessage = message;
+        if (isCancelled()) {
+            finalMessage = QStringLiteral("已取消生成");
+        }
+        addLog(stage, finalMessage, StudioData::Tone::Muted, false);
+        emit finished(false, finalMessage, StudioData::OralResult());
+    };
+
     if (isCancelled()) {
         emit finished(false, QStringLiteral("已取消生成"), StudioData::OralResult());
         return;
@@ -610,8 +651,7 @@ void PipelineService::run()
     if (!trimFillerWords(originalSourcePath, &asr, &llm, &capcut,
                          &mediaSourcePath, &trimStats, &sourceSpeech,
                          &error)) {
-        addLog(StudioData::OralStage::Analyze, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::OralResult());
+        failRun(StudioData::OralStage::Analyze, error);
         return;
     }
     if (isCancelled()) {
@@ -644,8 +684,7 @@ void PipelineService::run()
     if (!ensureAnalysis(&plan, &fromCache, &asr, &llm, &capcut,
                         mediaSourcePath, sourceSpeech,
                         trimStats.removedMs <= 0, &error)) {
-        addLog(StudioData::OralStage::Analyze, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::OralResult());
+        failRun(StudioData::OralStage::Analyze, error);
         return;
     }
     if (isCancelled()) {
@@ -663,8 +702,7 @@ void PipelineService::run()
            StudioData::Tone::Ai);
     if (!admissionsTemplate
         && !buildAudioPlan(plan, &plan.audio, &assets, &llm, &error)) {
-        addLog(StudioData::OralStage::Compose, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::OralResult());
+        failRun(StudioData::OralStage::Compose, error);
         return;
     }
     setStage(StudioData::OralStage::Compose, StudioData::StageStatus::Running, 15,
@@ -674,8 +712,8 @@ void PipelineService::run()
 
     if (!QDir().mkpath(m_request.cacheDir)
         || !QDir().mkpath(QDir(m_request.cacheDir).filePath(QStringLiteral("plans")))) {
-        const QString message = QStringLiteral("无法创建智能口播缓存目录。");
-        emit finished(false, message, StudioData::OralResult());
+        failRun(StudioData::OralStage::Compose,
+                QStringLiteral("无法创建智能口播缓存目录：%1").arg(m_request.cacheDir));
         return;
     }
     m_editPlanPath = QDir(m_request.cacheDir)
@@ -702,15 +740,14 @@ void PipelineService::run()
     };
     QString planError;
     if (!savePlan(&planError)) {
-        emit finished(false, planError, StudioData::OralResult());
+        failRun(StudioData::OralStage::Compose, planError);
         return;
     }
 
     // 合成阶段：创建草稿、上传素材、写入轨道。
     CapCutDraft draft;
     if (!composeDraft(&plan, &capcut, &http, m_workDir, &draft, &error)) {
-        addLog(StudioData::OralStage::Compose, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::OralResult());
+        failRun(StudioData::OralStage::Compose, error);
         return;
     }
     m_draftId = draft.id;
@@ -765,8 +802,7 @@ void PipelineService::run()
         QDir(m_request.outputDir).filePath(fileName + QStringLiteral(".mp4"));
     QString draftPath;
     if (!renderAndDownload(plan, &capcut, draft, outputPath, &draftPath, &error)) {
-        addLog(StudioData::OralStage::Render, error, StudioData::Tone::Muted);
-        emit finished(false, error, StudioData::OralResult());
+        failRun(StudioData::OralStage::Render, error);
         return;
     }
 
@@ -986,7 +1022,7 @@ bool PipelineService::analyzeMaterialsLocal(
     if (profiles->isEmpty()) {
         addLog(StudioData::OralStage::Match,
                QStringLiteral("没有可用的相关素材，继续只用口播画面成片"),
-               StudioData::Tone::Muted);
+               StudioData::Tone::Muted, false);
     }
     return true;
 }
@@ -2852,7 +2888,7 @@ bool PipelineService::composeAdmissionsDraft(EditPlan *plan,
             addLog(StudioData::OralStage::Compose,
                    QStringLiteral("获取模板音频「%1」失败：%2")
                        .arg(segment.name, error ? *error : QString()),
-                   StudioData::Tone::Muted);
+                   StudioData::Tone::Muted, false);
             return false;
         }
         QString suffix = QFileInfo(QUrl(signedUrl).path()).suffix().toLower();
@@ -3008,8 +3044,8 @@ bool PipelineService::addBrollTracks(EditPlan *plan, CapCutClient *capcut,
                                         plan->canvas.height, preparedPath,
                                         error)) {
                     addLog(StudioData::OralStage::Compose,
-                           QStringLiteral("图片「%1」预处理失败，已跳过")
-                               .arg(material.name),
+                           QStringLiteral("图片「%1」预处理失败，已跳过：%2")
+                               .arg(material.name, error ? *error : QString()),
                            StudioData::Tone::Muted);
                     continue;
                 }
@@ -3023,8 +3059,8 @@ bool PipelineService::addBrollTracks(EditPlan *plan, CapCutClient *capcut,
                                         plan->canvas.height, plan->canvas.fps,
                                         preparedPath, error)) {
                     addLog(StudioData::OralStage::Compose,
-                           QStringLiteral("视频「%1」预处理失败，已跳过")
-                               .arg(material.name),
+                           QStringLiteral("视频「%1」预处理失败，已跳过：%2")
+                               .arg(material.name, error ? *error : QString()),
                            StudioData::Tone::Muted);
                     continue;
                 }
@@ -3032,8 +3068,8 @@ bool PipelineService::addBrollTracks(EditPlan *plan, CapCutClient *capcut,
             if (!capcut->uploadFile(preparedPath, m_request.apiKey, &uploadedUrl,
                                     error)) {
                 addLog(StudioData::OralStage::Compose,
-                       QStringLiteral("B-Roll「%1」上传失败，已跳过")
-                           .arg(material.name),
+                       QStringLiteral("B-Roll「%1」上传失败，已跳过：%2")
+                           .arg(material.name, error ? *error : QString()),
                        StudioData::Tone::Muted);
                 continue;
             }
@@ -3611,6 +3647,7 @@ bool PipelineService::renderAndDownload(const EditPlan &plan,
     renderClock.start();
     int lastReported = -1;
     bool completed = false;
+    QString lastStatusError;
     while (renderClock.elapsed() < kRenderTimeoutMs) {
         if (isCancelled()) {
             if (error) {
@@ -3621,6 +3658,7 @@ bool PipelineService::renderAndDownload(const EditPlan &plan,
         CapCutVideoStatus status;
         QString statusError;
         if (!capcut->genVideoStatus(draft, &status, &statusError)) {
+            lastStatusError = statusError;
             addLog(StudioData::OralStage::Render,
                    QStringLiteral("查询渲染状态失败：%1").arg(statusError),
                    StudioData::Tone::Muted);
@@ -3659,6 +3697,10 @@ bool PipelineService::renderAndDownload(const EditPlan &plan,
     if (!completed) {
         if (error) {
             *error = QStringLiteral("云渲染超时（超过 30 分钟），请稍后在剪映草稿中查看。");
+            if (!lastStatusError.isEmpty()) {
+                *error += QStringLiteral("（最近状态查询错误：%1）")
+                              .arg(lastStatusError);
+            }
         }
         return false;
     }

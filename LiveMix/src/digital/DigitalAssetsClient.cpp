@@ -125,21 +125,24 @@ bool AssetsClient::resourceUrl(const QString &resourceId, QString *url,
         m_http->getWithHeaders(requestUrl, signedHeaders(requestUrl), 15000);
     if (!response.networkOk) {
         if (error) {
-            *error = response.error.isEmpty() ? QStringLiteral("网络请求失败。")
-                                              : response.error;
+            *error = httpErrorMessage(
+                response, response.error.isEmpty() ? QStringLiteral("网络请求失败。")
+                                                   : response.error);
         }
         return false;
     }
     if (response.httpStatus != 200 || response.json.isEmpty()) {
         if (error) {
-            *error = QStringLiteral("素材服务返回 HTTP %1。")
-                         .arg(response.httpStatus);
+            *error = httpErrorMessage(
+                response, QStringLiteral("素材服务返回 HTTP %1。")
+                              .arg(response.httpStatus));
         }
         return false;
     }
     if (response.json.value(QStringLiteral("code")).toInt(-1) != 0) {
         if (error) {
-            *error = response.json.value(QStringLiteral("message")).toString();
+            *error = httpErrorMessage(
+                response, response.json.value(QStringLiteral("message")).toString());
         }
         return false;
     }
@@ -177,21 +180,24 @@ bool AssetsClient::randomBgm(BgmTrack *track, QString *error)
         m_http->getWithHeaders(url, signedHeaders(url), 15000);
     if (!response.networkOk) {
         if (error) {
-            *error = response.error.isEmpty() ? QStringLiteral("网络请求失败。")
-                                              : response.error;
+            *error = httpErrorMessage(
+                response, response.error.isEmpty() ? QStringLiteral("网络请求失败。")
+                                                   : response.error);
         }
         return false;
     }
     if (response.httpStatus != 200 || response.json.isEmpty()) {
         if (error) {
-            *error = QStringLiteral("素材服务返回 HTTP %1。")
-                         .arg(response.httpStatus);
+            *error = httpErrorMessage(
+                response, QStringLiteral("素材服务返回 HTTP %1。")
+                              .arg(response.httpStatus));
         }
         return false;
     }
     if (response.json.value(QStringLiteral("code")).toInt(-1) != 0) {
         if (error) {
-            *error = response.json.value(QStringLiteral("message")).toString();
+            *error = httpErrorMessage(
+                response, response.json.value(QStringLiteral("message")).toString());
         }
         return false;
     }

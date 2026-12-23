@@ -163,7 +163,13 @@ bool prepareVoiceSample(const QString &inputPath, const QString &outputPath,
     if (!runFfmpeg(args, 5 * 60 * 1000, error)) {
         return false;
     }
-    return QFileInfo::exists(outputPath) && QFileInfo(outputPath).size() > 0;
+    if (!QFileInfo::exists(outputPath) || QFileInfo(outputPath).size() <= 0) {
+        if (error) {
+            *error = QStringLiteral("人声样本转码未生成有效文件：%1").arg(outputPath);
+        }
+        return false;
+    }
+    return true;
 }
 
 bool concatAudio(const QStringList &parts, const QString &outputPath,
@@ -209,7 +215,13 @@ bool concatAudio(const QStringList &parts, const QString &outputPath,
     if (!runFfmpeg(args, 10 * 60 * 1000, error)) {
         return false;
     }
-    return QFileInfo::exists(outputPath) && QFileInfo(outputPath).size() > 0;
+    if (!QFileInfo::exists(outputPath) || QFileInfo(outputPath).size() <= 0) {
+        if (error) {
+            *error = QStringLiteral("配音拼接未生成有效文件：%1").arg(outputPath);
+        }
+        return false;
+    }
+    return true;
 }
 
 } // namespace MediaUtils

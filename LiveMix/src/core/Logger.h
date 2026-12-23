@@ -2,6 +2,8 @@
 
 #include <QString>
 
+#include <functional>
+
 namespace Logger {
 
 // Writes Qt log messages to yyyy-MM-dd.log, one file per day, keeping the
@@ -23,5 +25,11 @@ QString logDirectory();
 // Returns the most recent log lines (bounded by maxBytes) kept in memory.
 // Used for error reports without re-reading log files from disk.
 QString recentLog(int maxBytes = 64 * 1024);
+
+// Registers a callback invoked synchronously when a QtFatalMsg is logged,
+// before the process terminates. The callback must not call qWarning/qFatal
+// (to avoid recursion) and should persist failure information using plain
+// file APIs so crash reports survive the abort. Runs on the fatal thread.
+void setFatalHook(std::function<void(const QString &message)> hook);
 
 } // namespace Logger

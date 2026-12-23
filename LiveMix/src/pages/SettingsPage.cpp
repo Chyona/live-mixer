@@ -1322,6 +1322,9 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
     connect(saveButton, &QAbstractButton::clicked, this, [this, persist, keyInput] {
         QString error;
         if (!persist(&error)) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("settings"), QStringLiteral("保存设置失败"), error,
+                QString(), QStringLiteral("save"));
             emit toastRequested(QStringLiteral("保存设置失败：%1").arg(error));
             return;
         }
@@ -1347,6 +1350,10 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
 
                 QString error;
                 if (!persist(&error)) {
+                    Telemetry::reportRuntimeError(
+                        QStringLiteral("settings"),
+                        QStringLiteral("测试连接前保存设置失败"), error, QString(),
+                        QStringLiteral("test_connection"));
                     emit toastRequested(QStringLiteral("保存设置失败：%1").arg(error));
                     return;
                 }
@@ -1375,30 +1382,61 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
                     }
                 });
                 connect(reply, &QNetworkReply::finished, this,
-                        [this, reply, testButton] {
+                        [this, reply, testButton, apiUrl] {
                             testButton->setEnabled(true);
                             testButton->setText(QStringLiteral("测试连接并保存"));
                             const QNetworkReply::NetworkError networkError = reply->error();
                             const int status = reply->attribute(
                                 QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                            const QString safeUrl =
+                                apiUrl.adjusted(QUrl::RemoveQuery | QUrl::RemoveUserInfo)
+                                    .toString();
+                            const QString testDetail =
+                                QStringLiteral("url=%1; status=%2; networkError=%3; error=%4")
+                                    .arg(safeUrl)
+                                    .arg(status)
+                                    .arg(static_cast<int>(networkError))
+                                    .arg(reply->errorString());
                             if (networkError == QNetworkReply::OperationCanceledError) {
+                                Telemetry::reportRuntimeError(
+                                    QStringLiteral("settings"),
+                                    QStringLiteral("测试连接超时"), testDetail, QString(),
+                                    QStringLiteral("test_connection"));
                                 emit toastRequested(QStringLiteral(
                                     "连接超时，请检查 API 地址或网络"));
                             } else if (networkError != QNetworkReply::NoError
                                        && status == 0) {
+                                Telemetry::reportRuntimeError(
+                                    QStringLiteral("settings"),
+                                    QStringLiteral("测试连接失败"), testDetail, QString(),
+                                    QStringLiteral("test_connection"));
                                 emit toastRequested(QStringLiteral("连接失败：%1")
                                                         .arg(reply->errorString()));
                             } else if (status == 200) {
                                 emit toastRequested(QStringLiteral(
                                     "连接成功：网关可达，ASR / LLM 均可用"));
                             } else if (status == 401 || status == 403) {
+                                Telemetry::reportRuntimeError(
+                                    QStringLiteral("settings"),
+                                    QStringLiteral("测试连接失败：API 密钥无效"),
+                                    testDetail, QString(),
+                                    QStringLiteral("test_connection"));
                                 emit toastRequested(
                                     QStringLiteral("服务可达，但 API 密钥无效（HTTP %1）")
                                         .arg(status));
                             } else if (status > 0) {
+                                Telemetry::reportRuntimeError(
+                                    QStringLiteral("settings"),
+                                    QStringLiteral("测试连接失败：服务端返回异常状态"),
+                                    testDetail, QString(),
+                                    QStringLiteral("test_connection"));
                                 emit toastRequested(
                                     QStringLiteral("服务可达（HTTP %1）").arg(status));
                             } else {
+                                Telemetry::reportRuntimeError(
+                                    QStringLiteral("settings"),
+                                    QStringLiteral("测试连接失败"), testDetail, QString(),
+                                    QStringLiteral("test_connection"));
                                 emit toastRequested(QStringLiteral("连接失败：%1")
                                                         .arg(reply->errorString()));
                             }

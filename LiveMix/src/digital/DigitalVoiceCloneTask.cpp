@@ -7,6 +7,7 @@
 #include "../api/HttpClient.h"
 #include "../media/FfmpegUtils.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -36,6 +37,7 @@ void VoiceCloneTask::cancel()
 void VoiceCloneTask::run()
 {
     const auto fail = [this](const QString &message) {
+        qWarning() << "[digital] voice clone failed:" << message;
         emit finished(false, QString(), QString(), QString(), message);
     };
 
@@ -103,6 +105,7 @@ void VoiceCloneTask::run()
     emit progressChanged(22, QStringLiteral("音色训练中，通常需要 1–3 分钟…"));
     QElapsedTimer clock;
     clock.start();
+    QString lastQueryError;
     while (!isCancelled() && clock.elapsed() < kCloneTimeoutMs) {
         QThread::msleep(3000);
         if (isCancelled()) {
@@ -117,6 +120,8 @@ void VoiceCloneTask::run()
                 break;
             }
             // 状态查询偶发失败时继续等待，避免一次网络抖动丢弃已付费音色。
+            lastQueryError = statusError;
+            qWarning() << "[digital] voice clone status query failed:" << statusError;
             const int percent = qMin(
                 88, 22 + int(clock.elapsed() * 66 / kCloneTimeoutMs));
             emit progressChanged(percent,
@@ -149,6 +154,9 @@ void VoiceCloneTask::run()
     }
     if (isCancelled()) {
         fail(QStringLiteral("已取消克隆（云端训练可能仍会继续）。"));
+    } else if (!lastQueryError.isEmpty()) {
+        fail(QStringLiteral("音色训练超时，请稍后在音色库重试。最近状态查询错误：%1")
+                 .arg(lastQueryError));
     } else {
         fail(QStringLiteral("音色训练超时，请稍后在音色库重试。"));
     }

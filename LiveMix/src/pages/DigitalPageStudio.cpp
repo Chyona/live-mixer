@@ -1,6 +1,7 @@
 #include "DigitalPage.h"
 
 #include "DigitalPageHelpers.h"
+#include "../services/TelemetryService.h"
 #include "DigitalPageWidgets.h"
 
 #include "../core/AppConfig.h"
@@ -2504,6 +2505,12 @@ void DigitalPage::onAvatarDownloadFinished(bool success,
 
     if (!success) {
         m_avatarDownloadError = error;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("avatar_download"),
+            QStringLiteral("预置数字人视频下载失败"),
+            QStringLiteral("avatarId=%1; error=%2").arg(avatarId, error), avatarId,
+            QStringLiteral("download"),
+            error.contains(QStringLiteral("已取消")));
         if (m_project.avatar.id == avatarId) {
             emit toastRequested(
                 QStringLiteral("预置数字人视频下载失败：%1").arg(error));
@@ -2814,6 +2821,11 @@ void DigitalPage::onScriptFinished(bool success, const QString &script,
         const QString message = error.isEmpty()
             ? QStringLiteral("AI 写稿失败，请稍后重试。")
             : error;
+        Telemetry::reportRuntimeError(
+            QStringLiteral("digital_script"), QStringLiteral("AI 写稿失败"),
+            QStringLiteral("templateId=%1; ratio=%2; error=%3")
+                .arg(m_project.templateId, m_project.ratio, message),
+            QString(), QStringLiteral("script"));
         QMessageBox::warning(this, QStringLiteral("AI 写稿失败"), message);
         emit toastRequested(QStringLiteral("AI 写稿失败：%1").arg(message));
         return;

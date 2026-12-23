@@ -68,7 +68,7 @@ private:
     void setStage(StudioData::OralStage stage, StudioData::StageStatus status,
                   double progress, const QString &detail);
     void addLog(StudioData::OralStage stage, const QString &text,
-                StudioData::Tone tone);
+                StudioData::Tone tone, bool degradedReport = true);
     void emitRun();
     void updateOverallProgress();
     bool isCancelled() const { return m_cancelled.load(); }

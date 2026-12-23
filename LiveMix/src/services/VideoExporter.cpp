@@ -4,7 +4,9 @@
 #include "../api/CapCutMateClient.h"
 #include "../api/HttpClient.h"
 #include "../core/MediaUtils.h"
+#include "TelemetryService.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
 #include <QRandomGenerator>
@@ -164,6 +166,21 @@ void VideoExporter::report(bool force)
 
 void VideoExporter::fail(const QString &message)
 {
+    const QString detail = QStringLiteral(
+        "draftRowId=%1; title=%2; draftName=%3; stage=%4; progress=%5; "
+        "elapsedMs=%6; outputPath=%7; error=%8")
+        .arg(m_draftRowId)
+        .arg(m_title)
+        .arg(m_draftName)
+        .arg(static_cast<int>(m_job.stage))
+        .arg(m_job.progress, 0, 'f', 1)
+        .arg(m_job.elapsedMs)
+        .arg(m_job.outputPath)
+        .arg(message);
+    qWarning().noquote() << "[export] failed:" << detail;
+    Telemetry::reportRuntimeError(
+        QStringLiteral("export"), message, detail, QString::number(m_draftRowId),
+        QStringLiteral("export"), message.contains(QStringLiteral("已取消")));
     m_job.status = VideoExportStatus::Error;
     m_job.error = message;
     m_job.speedBytesPerSecond = 0.0;

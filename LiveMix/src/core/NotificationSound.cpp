@@ -1,6 +1,7 @@
 #include "NotificationSound.h"
 
 #include "AppConfig.h"
+#include "../services/TelemetryService.h"
 
 #include <QAudioOutput>
 #include <QCoreApplication>
@@ -11,6 +12,7 @@
 #include <QPointer>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QDebug>
 
 namespace {
 
@@ -69,12 +71,27 @@ public:
         m_audio->setVolume(1.0f);
         m_player = new QMediaPlayer(this);
         m_player->setAudioOutput(m_audio);
+        connect(m_player, &QMediaPlayer::errorOccurred, this,
+                [](QMediaPlayer::Error error, const QString &message) {
+                    qWarning() << "Notification sound playback failed:" << error
+                               << message;
+                    Telemetry::reportDegraded(
+                        QStringLiteral("notify"), QStringLiteral("提示音播放失败"),
+                        QStringLiteral("errorCode=%1; error=%2")
+                            .arg(static_cast<int>(error)).arg(message),
+                        QString(), QStringLiteral("play"));
+                });
     }
 
     void play()
     {
         const QString path = ensureLocalSoundPath();
         if (path.isEmpty()) {
+            qWarning() << "Notification sound unavailable";
+            Telemetry::reportDegraded(
+                QStringLiteral("notify"), QStringLiteral("提示音资源不可用"),
+                QStringLiteral("resource=%1").arg(kSoundResource), QString(),
+                QStringLiteral("play"));
             return;
         }
         m_player->stop();
