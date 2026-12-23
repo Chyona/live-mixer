@@ -71,10 +71,13 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 # 本地开发与 CI 打包统一使用 Qt 6.12.0，避免构建产物行为不一致。
 find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Widgets Svg Sql Network
-                                        Multimedia MultimediaWidgets)
+                                        OpenGLWidgets Multimedia MultimediaWidgets)
 
 qt_standard_project_setup()
 
@@ -261,6 +264,7 @@ qt_add_executable(LiveMixStudio
     src/ui/WindowChrome.cpp
     src/ui/Overlays.h
     src/ui/Overlays.cpp
+    src/ui/MacWindowHelper.h
     src/ui/VideoPreview.h
     src/ui/VideoPreview.cpp
     src/ui/StudioWidgets.h
@@ -307,7 +311,7 @@ qt_add_executable(LiveMixStudio
 
 target_link_libraries(LiveMixStudio PRIVATE
     Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Svg Qt6::Sql Qt6::Network
-    Qt6::Multimedia Qt6::MultimediaWidgets)
+    Qt6::OpenGLWidgets Qt6::Multimedia Qt6::MultimediaWidgets)
 
 target_compile_definitions(LiveMixStudio PRIVATE
     LIVEMIX_VERSION="${PROJECT_VERSION}"
@@ -329,6 +333,10 @@ set_target_properties(LiveMixStudio PROPERTIES
 
 if(APPLE)
     target_compile_definitions(LiveMixStudio PRIVATE LIVEMIX_PLATFORM_MACOS)
+    # 预览全屏窗口覆盖菜单栏/Dock 的原生窗口层级辅助。
+    target_sources(LiveMixStudio PRIVATE src/ui/MacWindowHelper.mm)
+    find_library(LIVEMIX_APPKIT_FRAMEWORK AppKit REQUIRED)
+    target_link_libraries(LiveMixStudio PRIVATE ${LIVEMIX_APPKIT_FRAMEWORK})
     # Bundle the brand icon so Finder/Dock show the LiveMix logo.
     set_source_files_properties(resources/AppIcon.icns PROPERTIES
         MACOSX_PACKAGE_LOCATION "Resources")

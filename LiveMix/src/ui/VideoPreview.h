@@ -39,6 +39,10 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void expansionChanged(bool expanded) override;
 
+public:
+    // 全屏进出动画期间显示静态帧并暂停视频视图刷新，动画结束后恢复实时渲染。
+    void setFullscreenTransitionFrozen(bool frozen) override;
+
 private:
     void toggleExpanded();
     void setStatus(const QString &text, bool error);
@@ -65,6 +69,8 @@ private:
     QMediaPlayer *m_player = nullptr;
     QAudioOutput *m_audio = nullptr;
     QWidget *m_videoHost = nullptr;
+    QWidget *m_freezeLayer = nullptr;   // 全屏转场期间覆盖视频区的静态帧层
+    bool m_transitionFrozen = false;
     GlyphButton *m_expandButton = nullptr;
     // 完整预览在后台预加载到的第二个播放器；切换时直接交换输出，避免换源卡顿。
     QMediaPlayer *m_preloadPlayer = nullptr;

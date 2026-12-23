@@ -7,7 +7,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Svg Test Widgets Multimedia MultimediaWidgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Svg Test Widgets
+                                      OpenGLWidgets Multimedia MultimediaWidgets)
 
 set(LIVEMIX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../LiveMix/src")
 
@@ -230,7 +231,7 @@ add_executable(tst_livemix_ui
 target_include_directories(tst_livemix_ui PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_ui PRIVATE
     Qt6::Core Qt6::Gui Qt6::Network Qt6::Svg Qt6::Test Qt6::Widgets
-    Qt6::Multimedia Qt6::MultimediaWidgets)
+    Qt6::OpenGLWidgets Qt6::Multimedia Qt6::MultimediaWidgets)
 
 enable_testing()
 add_test(NAME tst_livemix_core COMMAND tst_livemix_core)

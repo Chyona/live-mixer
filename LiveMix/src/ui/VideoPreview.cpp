@@ -22,10 +22,12 @@
 #include <QGraphicsSceneMouseEvent>
 #include <QGraphicsVideoItem>
 #include <QGraphicsView>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMediaPlayer>
 #include <QMouseEvent>
+#include <QOpenGLWidget>
 #include <QPainter>
 #include <QProcess>
 #include <QRadialGradient>
@@ -54,6 +56,64 @@
 #endif
 
 namespace {
+
+// 全屏进出原生动画期间覆盖在视频区上方的静态帧层：只画一帧图像，
+// 避免转场动画期间持续刷新视频造成掉帧和系统快照不一致。
+class FreezeFrameLayer : public QWidget
+{
+public:
+    explicit FreezeFrameLayer(QWidget *parent)
+        : QWidget(parent)
+    {
+        setAttribute(Qt::WA_OpaquePaintEvent, true);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setFocusPolicy(Qt::NoFocus);
+        hide();
+    }
+
+    void setFrame(const QImage &image)
+    {
+        m_image = image;
+        update();
+    }
+
+    void clearFrame()
+    {
+        m_image = QImage();
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.fillRect(rect(), Qt::black);
+        if (m_image.isNull() || width() <= 0 || height() <= 0) {
+            return;
+        }
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        const QSize target = m_image.size().scaled(size(), Qt::KeepAspectRatio);
+        const QRect targetRect(QPoint((width() - target.width()) / 2,
+                                      (height() - target.height()) / 2),
+                               target);
+        painter.drawImage(targetRect, m_image);
+    }
+
+private:
+    QImage m_image;
+};
+
+// 视频视图是否使用硬件加速（OpenGL）视口：离屏/最小化测试平台保持软件渲染，
+// 也可通过环境变量强制关闭以排查兼容问题。
+bool shouldUseAcceleratedVideoViewport()
+{
+    const QString platform = QGuiApplication::platformName();
+    if (platform.contains(QLatin1String("offscreen"), Qt::CaseInsensitive)
+        || platform.contains(QLatin1String("minimal"), Qt::CaseInsensitive)) {
+        return false;
+    }
+    return !qEnvironmentVariableIsSet("LIVEMIX_SOFTWARE_VIDEO");
+}
 
 // 进度条允许点击轨道直接跳转，并在按住时连续拖动；点击和拖动都立即定位。
 class SeekSlider : public QSlider
@@ -421,6 +481,14 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
     m_view->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_view->setAlignment(Qt::AlignCenter);
     m_view->setContentsMargins(0, 0, 0, 0);
+    // 有显示环境时优先用 OpenGL 视口做硬件加速合成，视频帧缩放交给 GPU；
+    // 离屏测试平台或显式设置 LIVEMIX_SOFTWARE_VIDEO 时保持软件光栅视口。
+    if (shouldUseAcceleratedVideoViewport()) {
+        auto *glViewport = new QOpenGLWidget(m_view);
+        glViewport->setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+        m_view->setViewport(glViewport);
+    }
+    m_view->setViewportUpdateMode(QGraphicsView::FullViewportUpdate);
     m_scene = new QGraphicsScene(m_view);
     m_scene->setBackgroundBrush(Qt::black);
     m_videoItem = new QGraphicsVideoItem;
@@ -442,7 +510,10 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
                 });
     }
     m_view->setScene(m_scene);
+    m_view->viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
     m_view->viewport()->installEventFilter(this);
+    m_freezeLayer = new FreezeFrameLayer(m_videoHost);
+    m_videoHost->installEventFilter(this);
     auto *replay = new ReplayOverlayItem;
     replay->onClicked = [this] { replayFromStart(); };
     m_scene->addItem(replay);
@@ -734,6 +805,14 @@ bool VideoPreviewCard::eventFilter(QObject *watched, QEvent *event)
                 return true;
             }
         }
+    } else if (m_videoHost && watched == m_videoHost
+               && event->type() == QEvent::Resize) {
+        if (m_freezeLayer) {
+            m_freezeLayer->setGeometry(m_videoHost->rect());
+            if (m_freezeLayer->isVisible()) {
+                m_freezeLayer->raise();
+            }
+        }
     }
     return ModalCard::eventFilter(watched, event);
 }
@@ -783,6 +862,51 @@ void VideoPreviewCard::expansionChanged(bool expanded)
         m_expandButton->setText(expanded ? QStringLiteral("退出全屏")
                                          : QStringLiteral("全屏预览"));
     }
+    if (!expanded) {
+        // 卡片从全屏窗口还原回弹窗：无论之前是否处于冻结状态都恢复实时画面。
+        setFullscreenTransitionFrozen(false);
+    }
+}
+
+void VideoPreviewCard::setFullscreenTransitionFrozen(bool frozen)
+{
+    if (frozen == m_transitionFrozen || !m_freezeLayer || !m_view || !m_videoHost) {
+        return;
+    }
+    m_transitionFrozen = frozen;
+    auto *layer = static_cast<FreezeFrameLayer *>(m_freezeLayer);
+    if (frozen) {
+        // 优先用最近一帧原始解码画面（全分辨率），其次用播放结束保留的末帧，
+        // 最后回退到抓取当前视图（包含重播蒙层等叠加元素）。
+        QImage frame;
+        if (!m_ended && m_lastVideoFrame.isValid()) {
+            frame = m_lastVideoFrame.toImage();
+        }
+        if (frame.isNull()) {
+            frame = m_endFrameImage;
+        }
+        if (frame.isNull()) {
+            if (auto *gl = qobject_cast<QOpenGLWidget *>(m_view->viewport())) {
+                frame = gl->grabFramebuffer();
+            } else {
+                frame = m_view->grab().toImage();
+            }
+        }
+        layer->setFrame(frame);
+        layer->setGeometry(m_videoHost->rect());
+        layer->show();
+        layer->raise();
+        // 暂停视图刷新但保留控件可见，双击视频等交互事件仍能到达视频视图。
+        m_view->setUpdatesEnabled(false);
+        m_view->viewport()->setUpdatesEnabled(false);
+    } else {
+        layer->clearFrame();
+        layer->hide();
+        m_view->setUpdatesEnabled(true);
+        m_view->viewport()->setUpdatesEnabled(true);
+        m_view->update();
+        updateVideoGeometry();
+    }
 }
 
 void VideoPreviewCard::updateVideoGeometry()
@@ -792,6 +916,17 @@ void VideoPreviewCard::updateVideoGeometry()
     }
     const QSize viewport = m_view->viewport()->size();
     if (viewport.isEmpty()) {
+        return;
+    }
+    if (m_freezeLayer) {
+        m_freezeLayer->setGeometry(m_videoHost->rect());
+        if (m_freezeLayer->isVisible()) {
+            m_freezeLayer->raise();
+        }
+    }
+    if (m_transitionFrozen) {
+        // 转场动画期间只更新静态帧层覆盖范围；场景与视频项尺寸等
+        // 动画结束后再一次性对齐，避免每一帧缩放都触发视频重排。
         return;
     }
     m_scene->setSceneRect(0, 0, viewport.width(), viewport.height());
