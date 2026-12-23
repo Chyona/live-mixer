@@ -12,6 +12,7 @@ class QPropertyAnimation;
 class QShortcut;
 class QTextEdit;
 class QVBoxLayout;
+class QWindow;
 
 class ModalCard : public QWidget
 {
@@ -34,6 +35,10 @@ public:
     void setExpanded(bool expanded);
     bool isExpanded() const { return m_expanded; }
     int preferredWidth() const { return m_preferredWidth; }
+    // 收起时先通知模态层；宿主窗口正在执行原生全屏退出动画时，由模态层
+    // 延迟布局还原，等窗口真正退出全屏后再调用 completeDeferredCollapse()。
+    void beginDeferredCollapse();
+    void completeDeferredCollapse();
 
 signals:
     void closeRequested();
@@ -52,6 +57,10 @@ private:
     bool m_shadowEnabled = true;
     bool m_expandable = false;
     bool m_expanded = false;
+    // 收起流程已开始但 expansionChanged(false) 尚未应用。
+    bool m_collapsePending = false;
+    // 模态层要求等待宿主窗口退出原生全屏后再应用收起布局。
+    bool m_deferredCollapse = false;
 };
 
 // 图片素材的应用内预览：等比适配弹窗，并在底栏显示尺寸与体积。
@@ -90,9 +99,15 @@ private:
     void centerCard();
     void applyExpandedState(bool expanded);
     void leaveHostFullScreen();
-    // 校准主窗口是否真正到达期望的全屏/窗口状态：原生全屏过渡动画期间
-    // showFullScreen()/showNormal() 可能被系统忽略，需要持续复查直到一致。
-    void scheduleHostStateCheck(bool expanded, int generation, int attempt);
+    void requestHostFullScreen();
+    void requestHostRestore();
+    // 监听宿主顶层窗口的原生状态变化通知，在过渡真正结束后再校准状态。
+    void watchHostWindow(QWidget *top);
+    void handleHostWindowStateChanged(Qt::WindowStates reportedState);
+    // 兜底复查：仅作最后保障，不在原生过渡动画期间重复发起切换。
+    void scheduleHostStateCheck(bool wantFullScreen, int generation);
+    // 宿主窗口真正退出全屏后，再还原弹窗/预览卡片的普通布局。
+    void finishPendingCollapse();
     void dismiss();
 
     QPointer<ModalCard> m_card;
@@ -102,8 +117,17 @@ private:
     // 记录进入全屏前的窗口状态，退出全屏/关闭预览时恢复。
     bool m_hostEnteredFullScreen = false;
     bool m_restoreMaximized = false;
-    // 递增令牌用于取消过期的全屏状态复查回调。
+    // 期望宿主窗口是否保持系统全屏（卡片展开时为 true）。
+    bool m_hostWantFullScreen = false;
+    // 已请求退出系统全屏，正在等待原生过渡完成。
+    bool m_hostRestoreInProgress = false;
+    // 卡片已收起，但布局还原被延迟到宿主窗口真正退出全屏之后。
+    bool m_pendingCollapse = false;
+    // 递增令牌用于取消过期的状态复查回调。
     int m_hostStateGeneration = 0;
+    int m_hostRetryCount = 0;
+    // 宿主顶层窗口的 QWindow 句柄，用于接收原生状态切换完成事件。
+    QPointer<QWindow> m_hostWindow;
 };
 
 class FullscreenEditor : public QWidget

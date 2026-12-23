@@ -25,6 +25,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWindow>
 
 namespace {
 
@@ -253,8 +254,43 @@ void ModalCard::setExpanded(bool expanded)
         return;
     }
     m_expanded = expanded;
-    expansionChanged(expanded);
-    emit expandedChanged(expanded);
+    if (expanded) {
+        m_collapsePending = false;
+        m_deferredCollapse = false;
+        expansionChanged(true);
+        emit expandedChanged(true);
+        return;
+    }
+    // 收起：先通知模态层。宿主窗口正在退出原生全屏时，模态层会要求延迟
+    // 布局还原，避免系统过渡动画期间窗口内容提前变化而出现残影窗口。
+    m_collapsePending = true;
+    m_deferredCollapse = false;
+    emit expandedChanged(false);
+    if (m_deferredCollapse || !m_collapsePending) {
+        // 模态层要求等待窗口过渡完成，或已由模态层完成布局收尾。
+        return;
+    }
+    m_collapsePending = false;
+    expansionChanged(false);
+}
+
+void ModalCard::beginDeferredCollapse()
+{
+    if (m_collapsePending) {
+        m_deferredCollapse = true;
+    }
+}
+
+void ModalCard::completeDeferredCollapse()
+{
+    if (!m_collapsePending) {
+        return;
+    }
+    m_deferredCollapse = false;
+    m_collapsePending = false;
+    if (!m_expanded) {
+        expansionChanged(false);
+    }
 }
 
 void ModalCard::expansionChanged(bool)
@@ -265,8 +301,9 @@ void ModalCard::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
-    if (m_expanded) {
-        // 全屏预览：整块铺黑与视频黑边融为一体，不留圆角与边框。
+    if (m_expanded || (m_collapsePending && m_deferredCollapse)) {
+        // 全屏预览（包括等待宿主窗口退出全屏动画期间）：整块铺黑与视频
+        // 黑边融为一体，不留圆角与边框。
         painter.fillRect(rect(), Qt::black);
         return;
     }
@@ -408,6 +445,8 @@ void ModalOverlay::showModal(ModalCard *card)
             // 误判卡片仍处于全屏态而重新进入全屏。
             m_card->setExpanded(false);
         }
+        // 旧卡片即将销毁，不再等待它的布局收尾；宿主窗口仍按状态机恢复。
+        m_pendingCollapse = false;
         leaveHostFullScreen();
         m_card->deleteLater();
         m_card = nullptr;
@@ -466,6 +505,8 @@ void ModalOverlay::closeModal()
     if (m_card && m_card->isExpanded()) {
         m_card->setExpanded(false);
     }
+    // 卡片即将隐藏销毁，不再等待它的布局收尾；宿主窗口仍按状态机恢复。
+    m_pendingCollapse = false;
     leaveHostFullScreen();
     hide();
     if (m_card) {
@@ -487,8 +528,15 @@ void ModalOverlay::relayout()
     if (!m_card) {
         return;
     }
-    if (m_card->isExpanded()) {
-        applyExpandedState(true);
+    if (m_card->isExpanded() || m_pendingCollapse) {
+        // 展开或退出全屏过渡中：保持铺满宿主窗口，避免内容重排造成画面跳变。
+        if (parentWidget()) {
+            setGeometry(parentWidget()->rect());
+        }
+        m_card->setGeometry(rect());
+        if (m_card->isExpanded() && m_card->layout()) {
+            m_card->layout()->activate();
+        }
         return;
     }
     if (m_card->layout()) {
@@ -509,18 +557,15 @@ void ModalOverlay::applyExpandedState(bool expanded)
         m_slideAnimation = nullptr;
     }
     QWidget *host = parentWidget();
+    QWidget *top = window();
     if (expanded) {
-        const int generation = ++m_hostStateGeneration;
-        // 让宿主主窗口进入系统全屏，预览卡片再铺满整个显示器。
-        // 不能只看 m_hostEnteredFullScreen 或 isFullScreen()：原生全屏动画期间
-        // 状态标记可能滞后/失真，只要窗口实际未覆盖屏幕就重新发起全屏请求。
-        if (QWidget *top = window(); top && !windowCoversScreen(top)) {
-            if (!m_hostEnteredFullScreen) {
-                m_restoreMaximized = top->isMaximized();
-                m_hostEnteredFullScreen = true;
-            }
-            top->showFullScreen();
-            scheduleHostStateCheck(true, generation, 0);
+        m_pendingCollapse = false;
+        m_hostRetryCount = 0;
+        // 宿主窗口未覆盖屏幕，或此前进入过系统全屏但正处于退出过渡中：
+        // 请求保持/重新进入系统全屏，过渡结束后由窗口状态事件校准。
+        if (top && !top->isMinimized()
+            && (m_hostEnteredFullScreen || !windowCoversScreen(top))) {
+            requestHostFullScreen();
         }
         if (host) {
             setGeometry(host->rect());
@@ -533,12 +578,217 @@ void ModalOverlay::applyExpandedState(bool expanded)
         }
         return;
     }
-    // 退出全屏并恢复主窗口原状态（普通或最大化）。
-    leaveHostFullScreen();
-    if (host) {
+
+    // 收起：宿主窗口仍处于（或正在进入/退出）系统全屏时，保持全屏预览
+    // 画面不变，等原生过渡真正结束后再还原卡片布局，避免系统过渡快照与
+    // 窗口内容不一致而出现残影窗口。
+    const bool hostInFullScreen = top && m_hostEnteredFullScreen
+        && (top->isFullScreen() || (top->windowState() & Qt::WindowFullScreen)
+            || m_hostRestoreInProgress);
+    if (hostInFullScreen) {
+        m_pendingCollapse = true;
+        m_card->beginDeferredCollapse();
+        leaveHostFullScreen();
+        return;
+    }
+    if (m_hostEnteredFullScreen) {
+        leaveHostFullScreen();
+    }
+    finishPendingCollapse();
+}
+
+void ModalOverlay::leaveHostFullScreen()
+{
+    if (!m_hostEnteredFullScreen) {
+        return;
+    }
+    // 已发起恢复请求：等待原生过渡完成，避免在动画期间重复切换。
+    if (!m_hostWantFullScreen && m_hostRestoreInProgress) {
+        return;
+    }
+    m_hostRetryCount = 0;
+    requestHostRestore();
+}
+
+void ModalOverlay::requestHostFullScreen()
+{
+    QWidget *top = window();
+    if (!top || top->isMinimized()) {
+        return;
+    }
+    if (!m_hostEnteredFullScreen) {
+        m_restoreMaximized = top->isMaximized();
+        m_hostEnteredFullScreen = true;
+    }
+    m_hostWantFullScreen = true;
+    m_hostRestoreInProgress = false;
+    watchHostWindow(top);
+    const int generation = ++m_hostStateGeneration;
+    top->showFullScreen();
+    scheduleHostStateCheck(true, generation);
+}
+
+void ModalOverlay::requestHostRestore()
+{
+    if (!m_hostEnteredFullScreen) {
+        return;
+    }
+    QWidget *top = window();
+    if (!top) {
+        return;
+    }
+    m_hostWantFullScreen = false;
+    m_hostRestoreInProgress = true;
+    watchHostWindow(top);
+    const int generation = ++m_hostStateGeneration;
+    if (m_restoreMaximized) {
+        top->showMaximized();
+    } else {
+        top->showNormal();
+    }
+    scheduleHostStateCheck(false, generation);
+}
+
+void ModalOverlay::watchHostWindow(QWidget *top)
+{
+    QWindow *handle = top ? top->windowHandle() : nullptr;
+    if (m_hostWindow == handle) {
+        return;
+    }
+    if (m_hostWindow) {
+        m_hostWindow->removeEventFilter(this);
+    }
+    m_hostWindow = handle;
+    if (m_hostWindow) {
+        m_hostWindow->installEventFilter(this);
+    }
+}
+
+void ModalOverlay::handleHostWindowStateChanged(Qt::WindowStates reportedState)
+{
+    if (!m_hostEnteredFullScreen) {
+        return;
+    }
+    // 最小化/还原过程中不补发全屏切换请求，避免与系统最小化动画争抢；
+    // 窗口还原时系统会再次通知状态变化，届时再校准全屏状态。
+    if (reportedState & Qt::WindowMinimized) {
+        return;
+    }
+    const bool actualFullScreen = reportedState & Qt::WindowFullScreen;
+    if (m_hostWantFullScreen) {
+        if (actualFullScreen) {
+            m_hostRestoreInProgress = false;
+            m_hostRetryCount = 0;
+            ++m_hostStateGeneration;
+            return;
+        }
+        // 期望全屏但过渡结束后仍不在全屏（例如退出动画期间发出的进入请求
+        // 被系统忽略）：在原生回调返回后的下一轮事件循环补发一次。
+        if (m_hostRetryCount >= 3) {
+            qWarning() << "ModalOverlay: host window did not enter full screen";
+            return;
+        }
+        ++m_hostRetryCount;
+        requestHostFullScreen();
+        return;
+    }
+    if (actualFullScreen) {
+        // 已请求退出但过渡结束后仍在全屏（例如进入动画期间发出的退出请求
+        // 被系统忽略）：在原生回调返回后的下一轮事件循环补发退出请求。
+        if (m_hostRetryCount >= 3) {
+            qWarning() << "ModalOverlay: host window did not exit full screen";
+            m_hostEnteredFullScreen = false;
+            m_hostRestoreInProgress = false;
+            m_hostRetryCount = 0;
+            m_restoreMaximized = false;
+            ++m_hostStateGeneration;
+            if (m_pendingCollapse) {
+                finishPendingCollapse();
+            }
+            return;
+        }
+        ++m_hostRetryCount;
+        requestHostRestore();
+        return;
+    }
+    // 宿主窗口已真正退出全屏：此时再还原预览卡片布局。
+    m_hostEnteredFullScreen = false;
+    m_hostRestoreInProgress = false;
+    m_hostRetryCount = 0;
+    m_restoreMaximized = false;
+    ++m_hostStateGeneration;
+    if (m_pendingCollapse) {
+        finishPendingCollapse();
+    }
+}
+
+void ModalOverlay::scheduleHostStateCheck(bool wantFullScreen, int generation)
+{
+    constexpr int kFallbackDelayMs = 1200;
+    constexpr int kMaxRetries = 3;
+    QTimer::singleShot(kFallbackDelayMs, this,
+                       [this, wantFullScreen, generation] {
+        if (generation != m_hostStateGeneration
+            || m_hostWantFullScreen != wantFullScreen
+            || !m_hostEnteredFullScreen) {
+            return;
+        }
+        QWidget *top = window();
+        if (!top || top->isMinimized()) {
+            return;
+        }
+        const bool fullScreen = top->isFullScreen() || windowCoversScreen(top);
+        if (fullScreen == wantFullScreen) {
+            if (!wantFullScreen) {
+                m_hostEnteredFullScreen = false;
+                m_hostRestoreInProgress = false;
+                m_hostRetryCount = 0;
+                m_restoreMaximized = false;
+                ++m_hostStateGeneration;
+                if (m_pendingCollapse) {
+                    finishPendingCollapse();
+                }
+            }
+            return;
+        }
+        // 正常路径以原生窗口状态事件为准；兜底仅在长时间没有收到事件时
+        // 补发请求，避免在过渡动画进行中反复切换。
+        if (m_hostRetryCount >= kMaxRetries) {
+            qWarning() << "ModalOverlay: host window state fallback exhausted;"
+                       << "wantFullScreen =" << wantFullScreen;
+            if (!wantFullScreen) {
+                m_hostEnteredFullScreen = false;
+                m_hostRestoreInProgress = false;
+                m_hostRetryCount = 0;
+                m_restoreMaximized = false;
+                ++m_hostStateGeneration;
+                if (m_pendingCollapse) {
+                    finishPendingCollapse();
+                }
+            }
+            return;
+        }
+        ++m_hostRetryCount;
+        if (wantFullScreen) {
+            requestHostFullScreen();
+        } else {
+            requestHostRestore();
+        }
+    });
+}
+
+void ModalOverlay::finishPendingCollapse()
+{
+    m_pendingCollapse = false;
+    if (!m_card) {
+        return;
+    }
+    // 先让子类恢复内部布局（如预览卡片把视频区从全屏缩回固定高度），
+    // 再按普通弹窗重新计算卡片尺寸并居中。
+    m_card->completeDeferredCollapse();
+    if (QWidget *host = parentWidget()) {
         setGeometry(host->rect().adjusted(1, 1, -1, -1));
     }
-    // 还原为设计稿固定宽度，高度按内容重新计算后居中。
     m_card->setFixedWidth(m_card->preferredWidth());
     m_card->setMinimumHeight(0);
     m_card->setMaximumHeight(QWIDGETSIZE_MAX);
@@ -547,61 +797,6 @@ void ModalOverlay::applyExpandedState(bool expanded)
     }
     m_card->adjustSize();
     centerCard();
-}
-
-void ModalOverlay::leaveHostFullScreen()
-{
-    if (!m_hostEnteredFullScreen) {
-        return;
-    }
-    m_hostEnteredFullScreen = false;
-    QWidget *top = window();
-    if (!top) {
-        return;
-    }
-    const bool maximize = m_restoreMaximized;
-    const int generation = ++m_hostStateGeneration;
-    if (maximize) {
-        top->showMaximized();
-    } else {
-        top->showNormal();
-    }
-    // 即使当前 isFullScreen() 为 false，也复查一次：全屏入场动画可能仍在
-    // 进行中并在稍后把窗口推进全屏，需要再次请求退出。
-    scheduleHostStateCheck(false, generation, 0);
-}
-
-void ModalOverlay::scheduleHostStateCheck(bool expanded, int generation,
-                                          int attempt)
-{
-    constexpr int kCheckIntervalMs = 300;
-    constexpr int kMaxAttempts = 12; // 约 3.6 秒，覆盖原生全屏过渡动画
-    QTimer::singleShot(kCheckIntervalMs, this,
-                       [this, expanded, generation, attempt] {
-        if (generation != m_hostStateGeneration) {
-            return;
-        }
-        QWidget *top = window();
-        if (!top) {
-            return;
-        }
-        const bool fullScreen = windowCoversScreen(top);
-        // 原生全屏动画可能先让状态看起来正确、动画结束后又回到另一状态
-        // （例如入场动画途中请求退出），所以持续复查完整窗口，而不是
-        // 一次匹配就停止。
-        if (expanded && !fullScreen) {
-            top->showFullScreen();
-        } else if (!expanded && fullScreen) {
-            if (m_restoreMaximized) {
-                top->showMaximized();
-            } else {
-                top->showNormal();
-            }
-        }
-        if (attempt + 1 < kMaxAttempts) {
-            scheduleHostStateCheck(expanded, generation, attempt + 1);
-        }
-    });
 }
 
 void ModalOverlay::centerCard()
@@ -632,7 +827,7 @@ void ModalOverlay::paintEvent(QPaintEvent *)
 void ModalOverlay::mousePressEvent(QMouseEvent *event)
 {
     if (m_card && !m_card->geometry().contains(event->position().toPoint())) {
-        if (m_card->isExpanded()) {
+        if (m_card->isExpanded() || m_pendingCollapse) {
             // 全屏预览时避免点边缘误关闭：使用「退出全屏」按钮或 Esc 退出。
             event->accept();
             return;
@@ -646,16 +841,31 @@ void ModalOverlay::mousePressEvent(QMouseEvent *event)
 
 bool ModalOverlay::eventFilter(QObject *watched, QEvent *event)
 {
+    if (m_hostWindow && watched == m_hostWindow.data()
+        && event->type() == QEvent::WindowStateChange) {
+        const Qt::WindowStates reported =
+            static_cast<QWindow *>(watched)->windowStates();
+        // 延迟到原生过渡通知返回后再校准，避免在通知回调里再次触发切换。
+        QTimer::singleShot(0, this, [this, reported] {
+            handleHostWindowStateChanged(reported);
+        });
+        return false;
+    }
     if (watched == parentWidget() && event->type() == QEvent::Resize) {
-        const bool expanded = m_card && m_card->isExpanded();
+        const bool fill = (m_card && m_card->isExpanded()) || m_pendingCollapse;
         if (parentWidget()) {
-            setGeometry(expanded ? parentWidget()->rect()
-                                 : parentWidget()->rect().adjusted(1, 1, -1, -1));
+            setGeometry(fill ? parentWidget()->rect()
+                             : parentWidget()->rect().adjusted(1, 1, -1, -1));
         }
-        if (expanded) {
-            applyExpandedState(true);
-        } else {
-            centerCard();
+        if (m_card) {
+            if (fill) {
+                m_card->setGeometry(rect());
+                if (m_card->layout()) {
+                    m_card->layout()->activate();
+                }
+            } else {
+                centerCard();
+            }
         }
     }
     return QWidget::eventFilter(watched, event);
