@@ -33,6 +33,7 @@
 #include <QSlider>
 #include <QStringList>
 #include <QStyle>
+#include <QStyleOptionSlider>
 #include <QTemporaryFile>
 #include <QTimer>
 #include <QUrl>
@@ -117,8 +118,20 @@ private:
         if (maximum() <= minimum()) {
             return;
         }
+        // 手柄只在轨道内移动，手柄中心相对轨道两端各内缩半个手柄宽度；
+        // 按手柄行程映射才能让点击后手柄中心正好落在鼠标位置。
+        QStyleOptionSlider opt;
+        initStyleOption(&opt);
+        const QRect groove = style()->subControlRect(
+            QStyle::CC_Slider, &opt, QStyle::SC_SliderGroove, this);
+        const QRect handle = style()->subControlRect(
+            QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, this);
+        const qreal handleWidth = qMax(0, handle.width());
+        const qreal start = groove.x() + handleWidth / 2.0;
+        const int span = qMax(1, qRound(groove.width() - handleWidth));
+        const int pos = qBound(0, qRound(x - start), span);
         setValue(QStyle::sliderValueFromPosition(
-            minimum(), maximum(), qRound(x), qMax(1, width())));
+            minimum(), maximum(), pos, span));
     }
 
     bool m_dragging = false;
@@ -492,7 +505,10 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
 
     auto *seekSlider = new SeekSlider(this);
     m_slider = seekSlider;
+    // 进度条使用毫秒作为取值单位，避免按整秒取整在宽进度条上造成明显定位偏移。
     m_slider->setRange(0, 0);
+    m_slider->setSingleStep(1000);
+    m_slider->setPageStep(10000);
     m_slider->setCursor(Qt::PointingHandCursor);
     m_slider->setStyleSheet(QStringLiteral(
         "QSlider::groove:horizontal { height:4px; background:#2A3042; border-radius:2px; }"
@@ -511,7 +527,7 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
     seekSlider->scrubStarted = [this](int value) {
         clearEndedState();
         m_seeking = true;
-        m_seekTargetMs = qint64(value) * 1000;
+        m_seekTargetMs = qint64(value);
         m_lastKnownPositionMs = m_seekTargetMs;
         // 用户主动定位后，交接完成时的位置校验不再纠偏。
         m_switchPositionGuardCancelled = true;
@@ -523,12 +539,12 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
         m_player->setPosition(m_seekTargetMs);
     };
     seekSlider->scrubbed = [this](int value) {
-        m_seekTargetMs = qint64(value) * 1000;
+        m_seekTargetMs = qint64(value);
         m_lastKnownPositionMs = m_seekTargetMs;
         m_current->setText(MediaUtils::formatDuration(m_seekTargetMs));
     };
     seekSlider->scrubFinished = [this](int value) {
-        m_seekTargetMs = qint64(value) * 1000;
+        m_seekTargetMs = qint64(value);
         m_lastKnownPositionMs = m_seekTargetMs;
         if (m_pendingFullSwitch) {
             // 完整预览已就绪（或在交接中被拖动打断），按松开时的位置重新交接。
@@ -601,9 +617,9 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
                 if (m_player != player) {
                     return;
                 }
-                const int seconds = static_cast<int>(
-                    qMin<qint64>(qMax<qint64>(0, duration / 1000), INT_MAX));
-                m_slider->setRange(0, seconds);
+                const int durationMs = static_cast<int>(
+                    qMin<qint64>(qMax<qint64>(0, duration), INT_MAX));
+                m_slider->setRange(0, durationMs);
                 m_duration->setText(MediaUtils::formatDuration(duration));
             });
     connect(player, &QMediaPlayer::positionChanged, this,
@@ -613,9 +629,9 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
                 }
                 m_seekTargetMs = -1;
                 m_lastKnownPositionMs = position;
-                const int seconds = static_cast<int>(
-                    qMin<qint64>(qMax<qint64>(0, position / 1000), INT_MAX));
-                m_slider->setValue(seconds);
+                const int positionMs = static_cast<int>(
+                    qMin<qint64>(qMax<qint64>(0, position), INT_MAX));
+                m_slider->setValue(positionMs);
                 m_current->setText(MediaUtils::formatDuration(position));
             });
     connect(player, &QMediaPlayer::playbackStateChanged, this,
@@ -1370,14 +1386,14 @@ void VideoPreviewCard::handoffToFullPreview(bool resume)
 
     const qint64 duration = m_player->duration();
     if (duration > 0) {
-        const int seconds = static_cast<int>(
-            qMin<qint64>(qMax<qint64>(0, duration / 1000), INT_MAX));
-        m_slider->setRange(0, seconds);
+        const int durationMs = static_cast<int>(
+            qMin<qint64>(qMax<qint64>(0, duration), INT_MAX));
+        m_slider->setRange(0, durationMs);
         m_duration->setText(MediaUtils::formatDuration(duration));
     }
-    const int seconds = static_cast<int>(
-        qMin<qint64>(qMax<qint64>(0, m_switchPositionMs / 1000), INT_MAX));
-    m_slider->setValue(seconds);
+    const int positionMs = static_cast<int>(
+        qMin<qint64>(qMax<qint64>(0, m_switchPositionMs), INT_MAX));
+    m_slider->setValue(positionMs);
     m_current->setText(MediaUtils::formatDuration(m_switchPositionMs));
     m_playButton->setGlyph(resume ? Icons::Glyph::Pause : Icons::Glyph::Play);
     m_status->clear();

@@ -68,6 +68,7 @@ private slots:
     void videoPreviewPermissionErrorShowsHint();
     void videoPreviewPlaybackErrorShowsMessage();
     void videoPreviewEndedStateAndReplayReset();
+    void videoPreviewSeekSliderMapsClickInMilliseconds();
 
 private:
     QTemporaryDir *m_dir = nullptr;
@@ -288,6 +289,65 @@ void TestLiveMixUi::videoPreviewEndedStateAndReplayReset()
     QVERIFY(!card.m_replayOverlay->isVisible());
     QVERIFY(card.m_playIntent);
     QVERIFY(!card.m_endFrameItem->isVisible());
+}
+
+void TestLiveMixUi::videoPreviewSeekSliderMapsClickInMilliseconds()
+{
+    VideoPreviewCard card(QStringLiteral("进度条"), m_videoPath);
+    QVERIFY(card.m_slider != nullptr);
+
+    // 模拟加载到一个 30 秒视频：进度条范围必须是毫秒，不能按整秒量化。
+    QVERIFY(QMetaObject::invokeMethod(
+        card.m_player, "durationChanged", Qt::DirectConnection,
+        Q_ARG(qint64, 30000)));
+    QCOMPARE(card.m_slider->minimum(), 0);
+    QCOMPARE(card.m_slider->maximum(), 30000);
+
+    QVERIFY(QMetaObject::invokeMethod(
+        card.m_player, "positionChanged", Qt::DirectConnection,
+        Q_ARG(qint64, 12345)));
+    QCOMPARE(card.m_slider->value(), 12345);
+
+    card.resize(820, 620);
+    card.show();
+    QCoreApplication::processEvents();
+    // 后台可能异步上报真实视频时长，这里重新固定为 30 秒。
+    QVERIFY(QMetaObject::invokeMethod(
+        card.m_player, "durationChanged", Qt::DirectConnection,
+        Q_ARG(qint64, 30000)));
+    QSlider *slider = card.m_slider;
+    slider->setEnabled(true);
+    QVERIFY(slider->width() > 64);
+
+    // 样式表固定手柄宽度 12px，手柄在轨道内移动的行程为 width - 12。
+    constexpr qreal handleWidth = 12.0;
+    const int span = qMax(1, qRound(slider->width() - handleWidth));
+
+    for (qreal fraction : {0.25, 0.5, 0.75}) {
+        const int x = qRound(slider->width() * fraction);
+        QTest::mouseClick(slider, Qt::LeftButton, Qt::NoModifier,
+                          QPoint(x, slider->height() / 2));
+        const int expectPos = qBound(
+            0, qRound(x - handleWidth / 2.0), span);
+        const int expected = qRound(
+            qreal(expectPos) * slider->maximum() / span);
+        QVERIFY2(qAbs(slider->value() - expected) <= 2,
+                 qPrintable(QStringLiteral("fraction=%1 x=%2 width=%3 value=%4 expected=%5")
+                                .arg(fraction)
+                                .arg(x)
+                                .arg(slider->width())
+                                .arg(slider->value())
+                                .arg(expected)));
+        // 手柄中心应正好落在鼠标点击位置。
+        const qreal knobCenter = handleWidth / 2.0
+            + qreal(slider->value() - slider->minimum())
+                / qMax(1, slider->maximum() - slider->minimum()) * span;
+        QVERIFY2(qAbs(knobCenter - x) <= 1.0,
+                 qPrintable(QStringLiteral("fraction=%1 knobCenter=%2 click=%3")
+                                .arg(fraction)
+                                .arg(knobCenter)
+                                .arg(x)));
+    }
 }
 
 int main(int argc, char **argv)
