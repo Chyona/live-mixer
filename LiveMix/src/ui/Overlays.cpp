@@ -16,6 +16,7 @@
 #include <QPainterPath>
 #include <QPixmap>
 #include <QPropertyAnimation>
+#include <QScreen>
 #include <QShortcut>
 #include <QTextBlockFormat>
 #include <QTextCursor>
@@ -153,6 +154,23 @@ QPixmap blurredBackdrop(QWidget *host, const QSize &size)
     QImage small = source.scaled(reduced, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     QImage blurred = small.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     return QPixmap::fromImage(blurred);
+}
+
+// 判断顶层窗口是否真正处于全屏：原生全屏切换动画期间 isFullScreen() 与
+// 实际窗口几何可能不同步，以窗口是否覆盖整个屏幕作为最终判定依据。
+bool windowCoversScreen(QWidget *window)
+{
+    if (!window) {
+        return false;
+    }
+    const QScreen *screen = window->screen();
+    if (!screen) {
+        return window->isFullScreen();
+    }
+    const QRect screenRect = screen->geometry();
+    const QRect windowRect = window->geometry();
+    return windowRect.width() >= screenRect.width()
+        && windowRect.height() >= screenRect.height();
 }
 
 } // namespace
@@ -385,6 +403,12 @@ void ModalOverlay::showModal(ModalCard *card)
 
     hide();
     if (m_card) {
+        if (m_card->isExpanded()) {
+            // 先同步收起卡片，避免退出全屏引发的窗口 resize 让 eventFilter
+            // 误判卡片仍处于全屏态而重新进入全屏。
+            m_card->setExpanded(false);
+        }
+        leaveHostFullScreen();
         m_card->deleteLater();
         m_card = nullptr;
     }
@@ -437,10 +461,12 @@ void ModalOverlay::closeModal()
     if (!isVisible() && m_card.isNull()) {
         return;
     }
-    // 全屏预览中关闭：先恢复主窗口原来的窗口状态，避免应用停留在全屏。
+    // 全屏预览中关闭：先收起卡片再恢复主窗口窗口状态，避免 showNormal()
+    // 触发的 resize 事件把仍标记为展开的卡片重新推入全屏。
     if (m_card && m_card->isExpanded()) {
-        leaveHostFullScreen();
+        m_card->setExpanded(false);
     }
+    leaveHostFullScreen();
     hide();
     if (m_card) {
         ModalCard *card = m_card;
@@ -484,12 +510,17 @@ void ModalOverlay::applyExpandedState(bool expanded)
     }
     QWidget *host = parentWidget();
     if (expanded) {
+        const int generation = ++m_hostStateGeneration;
         // 让宿主主窗口进入系统全屏，预览卡片再铺满整个显示器。
-        if (QWidget *top = window(); top && !top->isFullScreen()
-            && !m_hostEnteredFullScreen) {
-            m_restoreMaximized = top->isMaximized();
-            m_hostEnteredFullScreen = true;
+        // 不能只看 m_hostEnteredFullScreen 或 isFullScreen()：原生全屏动画期间
+        // 状态标记可能滞后/失真，只要窗口实际未覆盖屏幕就重新发起全屏请求。
+        if (QWidget *top = window(); top && !windowCoversScreen(top)) {
+            if (!m_hostEnteredFullScreen) {
+                m_restoreMaximized = top->isMaximized();
+                m_hostEnteredFullScreen = true;
+            }
             top->showFullScreen();
+            scheduleHostStateCheck(true, generation, 0);
         }
         if (host) {
             setGeometry(host->rect());
@@ -529,28 +560,48 @@ void ModalOverlay::leaveHostFullScreen()
         return;
     }
     const bool maximize = m_restoreMaximized;
+    const int generation = ++m_hostStateGeneration;
     if (maximize) {
         top->showMaximized();
     } else {
         top->showNormal();
     }
-#ifdef Q_OS_MACOS
-    // macOS 原生全屏切换有动画：入场动画尚未结束时请求退出可能被系统忽略，
-    // 延迟复查一次，确保主窗口不会停留在全屏状态。
-    QPointer<QWidget> guard(top);
-    QTimer::singleShot(1000, this, [this, guard, maximize] {
-        if (!guard || m_hostEnteredFullScreen) {
+    // 即使当前 isFullScreen() 为 false，也复查一次：全屏入场动画可能仍在
+    // 进行中并在稍后把窗口推进全屏，需要再次请求退出。
+    scheduleHostStateCheck(false, generation, 0);
+}
+
+void ModalOverlay::scheduleHostStateCheck(bool expanded, int generation,
+                                          int attempt)
+{
+    constexpr int kCheckIntervalMs = 300;
+    constexpr int kMaxAttempts = 12; // 约 3.6 秒，覆盖原生全屏过渡动画
+    QTimer::singleShot(kCheckIntervalMs, this,
+                       [this, expanded, generation, attempt] {
+        if (generation != m_hostStateGeneration) {
             return;
         }
-        if (guard->isFullScreen()) {
-            if (maximize) {
-                guard->showMaximized();
+        QWidget *top = window();
+        if (!top) {
+            return;
+        }
+        const bool fullScreen = windowCoversScreen(top);
+        // 原生全屏动画可能先让状态看起来正确、动画结束后又回到另一状态
+        // （例如入场动画途中请求退出），所以持续复查完整窗口，而不是
+        // 一次匹配就停止。
+        if (expanded && !fullScreen) {
+            top->showFullScreen();
+        } else if (!expanded && fullScreen) {
+            if (m_restoreMaximized) {
+                top->showMaximized();
             } else {
-                guard->showNormal();
+                top->showNormal();
             }
         }
+        if (attempt + 1 < kMaxAttempts) {
+            scheduleHostStateCheck(expanded, generation, attempt + 1);
+        }
     });
-#endif
 }
 
 void ModalOverlay::centerCard()
