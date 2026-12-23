@@ -104,6 +104,8 @@ struct ClipDraft
     qint64 durationMs = 0;  // 成片实际总时长（多段拼接后）
     qint64 createdAtMs = 0;
     QString downloadedPath;
+    // 最近一次导出成片的本地 MP4 路径；为空表示尚未导出过成片。
+    QString exportedPath;
 };
 
 // 任务步骤名称：0=ASR 转写，1=AI 选片，2=生成草稿。

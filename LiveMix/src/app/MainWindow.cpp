@@ -1274,6 +1274,21 @@ void MainWindow::wireSignals()
                 if (m_results) {
                     m_results->setVideoJob(job);
                 }
+                // 记录成片路径：重启后结果页仍能显示首帧并提供预览。
+                if (job.status == VideoExportStatus::Done && !job.outputPath.isEmpty()
+                    && m_repository && m_repository->isOpen()) {
+                    QString markError;
+                    if (!m_repository->markDraftExported(job.draftRowId,
+                                                         job.outputPath, &markError)) {
+                        qWarning() << "Failed to persist exported video path:"
+                                   << markError;
+                        Telemetry::reportRuntimeError(
+                            QStringLiteral("persistence"),
+                            QStringLiteral("保存成片导出路径失败"), markError,
+                            QString::number(job.draftRowId),
+                            QStringLiteral("mark_exported"));
+                    }
+                }
                 updateDraftStatusBar();
                 const bool inBatch = m_videos && m_videos->batchRunning()
                     && m_videos->isBatchJob(job.draftRowId);
@@ -1473,6 +1488,10 @@ void MainWindow::wireSignals()
             &MainWindow::requestDraftDownload);
     connect(m_results, &ResultsPage::videoExportRequested, this,
             &MainWindow::requestVideoExport);
+    connect(m_results, &ResultsPage::videoPreviewRequested, this,
+            &MainWindow::previewExportedVideo);
+    connect(m_results, &ResultsPage::videoExportConfirmRequested, this,
+            &MainWindow::confirmVideoExport);
     connect(m_results, &ResultsPage::openDraftBatchRequested, this,
             &MainWindow::showDraftBatchDialog);
     connect(m_results, &ResultsPage::openVideoBatchRequested, this,
@@ -1703,6 +1722,30 @@ void MainWindow::showModalForPreview(const QString &modalId)
     } else if (modalId.startsWith(QLatin1String("batch-draft"))
                || modalId.startsWith(QLatin1String("batch-video"))) {
         showBatchExportPreview(modalId);
+    } else if (modalId == QLatin1String("export-confirm")) {
+        // 开发预览：模拟点击未导出成片的封面，展示导出确认弹窗。
+        if (m_repository && m_repository->isOpen()) {
+            const QVector<ClipDraft> drafts = m_repository->clipDrafts(-1);
+            for (const ClipDraft &draft : drafts) {
+                if (draft.exportedPath.isEmpty()
+                    || !QFileInfo::exists(draft.exportedPath)) {
+                    confirmVideoExport(draft.id);
+                    return;
+                }
+            }
+        }
+    } else if (modalId == QLatin1String("export-preview")) {
+        // 开发预览：打开第一条已导出成片的封面视频预览。
+        if (m_repository && m_repository->isOpen()) {
+            const QVector<ClipDraft> drafts = m_repository->clipDrafts(-1);
+            for (const ClipDraft &draft : drafts) {
+                if (!draft.exportedPath.isEmpty()
+                    && QFileInfo::exists(draft.exportedPath)) {
+                    previewExportedVideo(draft.id);
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -2530,6 +2573,20 @@ void MainWindow::requestVideoExport(qint64 draftRowId)
         return;
     }
 
+    // 已导出成片：直接在文件管理器中定位，不要求 API 密钥与导出目录仍可用。
+    if (m_videos->hasJob(draftRowId)) {
+        const VideoExportJob existing = m_videos->job(draftRowId);
+        if (existing.status == VideoExportStatus::Done
+            && QFileInfo::exists(existing.outputPath)) {
+            revealExportedFile(existing.outputPath, draft.title);
+            return;
+        }
+    } else if (!draft.exportedPath.isEmpty()
+               && QFileInfo::exists(draft.exportedPath)) {
+        revealExportedFile(draft.exportedPath, draft.title);
+        return;
+    }
+
     const AppConfig config = m_configStore ? m_configStore->config() : AppConfig();
     const QString apiKey = config.service.apiKey.trimmed();
     const QString exportDir = config.storage.exportDir.trimmed();
@@ -2549,10 +2606,6 @@ void MainWindow::requestVideoExport(qint64 draftRowId)
     if (m_videos->hasJob(draftRowId)) {
         const VideoExportJob job = m_videos->job(draftRowId);
         if (job.status == VideoExportStatus::Done) {
-            if (QFileInfo::exists(job.outputPath)) {
-                revealExportedFile(job.outputPath, draft.title);
-                return;
-            }
             // 成片已被移动或删除：重新导出。
             m_videos->restart(draft, apiKey, exportDir);
             showVideoExportDialog(draftRowId);
@@ -2567,6 +2620,189 @@ void MainWindow::requestVideoExport(qint64 draftRowId)
 
     m_videos->start(draft, apiKey, exportDir);
     showVideoExportDialog(draftRowId);
+}
+
+void MainWindow::previewExportedVideo(qint64 draftRowId)
+{
+    if (!m_repository || !m_repository->isOpen()) {
+        showToast(QStringLiteral("本地数据库不可用，无法预览成片。"));
+        return;
+    }
+    QString error;
+    const ClipDraft draft = m_repository->clipDraft(draftRowId, &error);
+    if (draft.id < 0) {
+        showToast(error);
+        return;
+    }
+
+    QString path;
+    if (m_videos && m_videos->hasJob(draftRowId)) {
+        const VideoExportJob job = m_videos->job(draftRowId);
+        if (job.status == VideoExportStatus::Done) {
+            path = job.outputPath;
+        }
+    }
+    if (path.isEmpty()) {
+        path = draft.exportedPath;
+    }
+    if (path.isEmpty() || !QFileInfo::exists(path)) {
+        // 打开前文件被移动或删除：转为重新导出确认。
+        confirmVideoExport(draftRowId);
+        return;
+    }
+    openVideoPreviewPath(draft.title.trimmed().isEmpty()
+                             ? QStringLiteral("成片预览")
+                             : draft.title,
+                         path);
+}
+
+void MainWindow::confirmVideoExport(qint64 draftRowId)
+{
+    if (!m_modalOverlay) {
+        return;
+    }
+    if (!m_repository || !m_repository->isOpen()) {
+        showToast(QStringLiteral("本地数据库不可用，无法导出成片。"));
+        return;
+    }
+    QString error;
+    const ClipDraft draft = m_repository->clipDraft(draftRowId, &error);
+    if (draft.id < 0) {
+        showToast(error);
+        return;
+    }
+
+    const QString title = draft.title.trimmed().isEmpty()
+        ? QStringLiteral("直播切片")
+        : draft.title.trimmed();
+
+    // 弹窗打开前状态可能已变化：已开始导出或已导出完成时直接进入对应界面。
+    bool retry = false;
+    bool missing = false;
+    if (m_videos && m_videos->hasJob(draftRowId)) {
+        const VideoExportJob job = m_videos->job(draftRowId);
+        if (job.status == VideoExportStatus::Running) {
+            showVideoExportDialog(draftRowId);
+            return;
+        }
+        if (job.status == VideoExportStatus::Done) {
+            if (QFileInfo::exists(job.outputPath)) {
+                openVideoPreviewPath(title, job.outputPath);
+                return;
+            }
+            missing = true;
+        } else if (job.status == VideoExportStatus::Error) {
+            retry = true;
+        }
+    } else if (!draft.exportedPath.isEmpty()) {
+        if (QFileInfo::exists(draft.exportedPath)) {
+            openVideoPreviewPath(title, draft.exportedPath);
+            return;
+        }
+        missing = true;
+    }
+    QString heading;
+    QString body;
+    QString confirmText;
+    if (retry) {
+        heading = QStringLiteral("「%1」上次导出失败").arg(title);
+        body = QStringLiteral(
+            "已生成的画面会保留，重新导出将从断点继续。\n是否现在重新导出成片？");
+        confirmText = QStringLiteral("重新导出");
+    } else if (missing) {
+        heading = QStringLiteral("成片文件已不存在");
+        body = QStringLiteral(
+            "「%1」之前导出的成片可能已被移动或删除。\n"
+            "是否重新导出到当前成片导出目录？")
+                   .arg(title);
+        confirmText = QStringLiteral("重新导出");
+    } else {
+        heading = QStringLiteral("「%1」还没有导出成片").arg(title);
+        body = QStringLiteral(
+            "导出成片会由云端合成 MP4 并下载到本地，单条约需 2–3 分钟。\n"
+            "导出完成后封面会自动显示首帧，点击即可预览。");
+        confirmText = QStringLiteral("开始导出");
+    }
+
+    auto *card = new ModalCard(QStringLiteral("导出成片"), 460);
+    card->setContentSpacing(14);
+
+    auto *hero = new QWidget(card);
+    auto *heroLayout = new QHBoxLayout(hero);
+    heroLayout->setContentsMargins(0, 0, 0, 0);
+    heroLayout->setSpacing(12);
+
+    auto *iconHost = new QWidget(hero);
+    iconHost->setAttribute(Qt::WA_StyledBackground, true);
+    iconHost->setFixedSize(42, 42);
+    iconHost->setStyleSheet(QStringLiteral(
+        "background:rgba(110,139,255,0.14);border:1px solid rgba(110,139,255,0.30);"
+        "border-radius:10px;"));
+    auto *iconLayout = new QVBoxLayout(iconHost);
+    iconLayout->setContentsMargins(0, 0, 0, 0);
+    constexpr int kIconSide = 18;
+    constexpr qreal kIconPixelRatio = 2.0;
+    QPixmap iconPixmap(qRound(kIconSide * kIconPixelRatio),
+                       qRound(kIconSide * kIconPixelRatio));
+    iconPixmap.setDevicePixelRatio(kIconPixelRatio);
+    iconPixmap.fill(Qt::transparent);
+    {
+        QPainter painter(&iconPixmap);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        Icons::paint(&painter, QRectF(0, 0, kIconSide, kIconSide),
+                     Icons::Glyph::Film, Theme::Primary, 2.0);
+    }
+    auto *iconLabel = new QLabel(iconHost);
+    iconLabel->setPixmap(iconPixmap);
+    iconLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    iconLayout->addWidget(iconLabel, 0, Qt::AlignCenter);
+    heroLayout->addWidget(iconHost, 0, Qt::AlignTop);
+
+    auto *textColumn = new QWidget(hero);
+    auto *textLayout = new QVBoxLayout(textColumn);
+    textLayout->setContentsMargins(0, 1, 0, 1);
+    textLayout->setSpacing(6);
+    auto *headingLabel = Ui::label(heading, 13, 600, Theme::Text1, textColumn);
+    headingLabel->setWordWrap(true);
+    textLayout->addWidget(headingLabel);
+    auto *bodyLabel = Ui::label(body, 12, 400, Theme::Text2, textColumn);
+    bodyLabel->setWordWrap(true);
+    textLayout->addWidget(bodyLabel);
+    heroLayout->addWidget(textColumn, 1);
+    card->contentLayout()->addWidget(hero);
+
+    auto *hintRow = new QWidget(card);
+    hintRow->setObjectName(QStringLiteral("exportConfirmHint"));
+    hintRow->setAttribute(Qt::WA_StyledBackground, true);
+    hintRow->setStyleSheet(
+        QStringLiteral("#exportConfirmHint{background:%1;border-radius:6px;}")
+            .arg(Theme::Surface2.name()));
+    auto *hintLayout = new QHBoxLayout(hintRow);
+    hintLayout->setContentsMargins(10, 8, 10, 8);
+    hintLayout->setSpacing(6);
+    hintLayout->addWidget(Ui::label(
+        QStringLiteral("导出在后台进行，关闭进度窗口不会中断。"), 11, 400,
+        Theme::Text3, hintRow));
+    hintLayout->addStretch(1);
+    card->contentLayout()->addWidget(hintRow);
+
+    auto *cancel = new Button(QStringLiteral("暂不导出"), Button::Default, card);
+    auto *confirm = new Button(confirmText, Button::Primary, card);
+    confirm->setLeadingGlyph(Icons::Glyph::Film);
+    connect(cancel, &QAbstractButton::clicked, this, [this] {
+        if (m_modalOverlay) {
+            m_modalOverlay->closeModal();
+        }
+    });
+    connect(confirm, &QAbstractButton::clicked, this, [this, draftRowId] {
+        if (m_modalOverlay) {
+            m_modalOverlay->closeModal();
+        }
+        requestVideoExport(draftRowId);
+    });
+    card->addFooterButton(cancel);
+    card->addFooterButton(confirm);
+    m_modalOverlay->showModal(card);
 }
 
 void MainWindow::showVideoExportDialog(qint64 draftRowId)
@@ -2627,16 +2863,27 @@ void MainWindow::requestVideoBatch(const QVector<qint64> &draftRowIds)
 
     QVector<ClipDraft> drafts;
     drafts.reserve(draftRowIds.size());
+    int exportedCount = 0;
     for (qint64 draftRowId : draftRowIds) {
         QString error;
         const ClipDraft draft = m_repository->clipDraft(draftRowId, &error);
-        if (draft.id >= 0 && !draft.draftUrl.trimmed().isEmpty()) {
-            drafts.append(draft);
+        if (draft.id < 0 || draft.draftUrl.trimmed().isEmpty()) {
+            continue;
         }
+        if (!draft.exportedPath.isEmpty() && QFileInfo::exists(draft.exportedPath)) {
+            ++exportedCount;
+            continue;
+        }
+        drafts.append(draft);
     }
     if (drafts.isEmpty()) {
-        showToast(QStringLiteral("所选草稿缺少云端地址，无法导出成片。"));
+        showToast(exportedCount > 0
+                      ? QStringLiteral("所选草稿均已导出成片，无需重复导出")
+                      : QStringLiteral("所选草稿缺少云端地址，无法导出成片。"));
         return;
+    }
+    if (exportedCount > 0) {
+        showToast(QStringLiteral("已跳过 %1 个已导出成片的草稿").arg(exportedCount));
     }
 
     m_videos->startBatch(drafts, apiKey, exportDir);

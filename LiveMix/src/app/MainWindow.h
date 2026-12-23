@@ -117,6 +117,10 @@ private:
     void showDraftBatchDialog();
     void requestVideoExport(qint64 draftRowId);
     void showVideoExportDialog(qint64 draftRowId);
+    // 点击已导出成片的封面：播放本地 MP4 成片。
+    void previewExportedVideo(qint64 draftRowId);
+    // 点击未导出成片的封面：先提示确认，再开始导出。
+    void confirmVideoExport(qint64 draftRowId);
     void requestVideoBatch(const QVector<qint64> &draftRowIds);
     void showVideoBatchDialog();
     void openDraftFolder(const QString &path);

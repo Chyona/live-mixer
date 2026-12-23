@@ -48,6 +48,10 @@ signals:
     void restartRequested();
     void openDraftRequested(qint64 draftRowId);
     void videoExportRequested(qint64 draftRowId);
+    // 点击已导出成片的封面：打开应用内视频预览。
+    void videoPreviewRequested(qint64 draftRowId);
+    // 点击未导出成片（或文件缺失/上次失败）的封面：先确认，再开始导出。
+    void videoExportConfirmRequested(qint64 draftRowId);
     void openDraftBatchRequested();
     void openVideoBatchRequested();
     void batchDraftRequested(const QVector<qint64> &draftRowIds);
@@ -100,6 +104,8 @@ private:
     QHash<qint64, VideoExportJob> m_videoJobs;
     // 草稿目录是否已存在；批量进度刷新很频繁，不能在每次刷新时访问文件系统。
     QHash<qint64, bool> m_draftDownloaded;
+    // 最近一次导出成片的本地路径（来自数据库），用于重启后继续显示首帧与预览。
+    QHash<qint64, QString> m_draftExportedPaths;
 
     DraftBatchSnapshot m_draftBatch;
     VideoBatchSnapshot m_videoBatch;

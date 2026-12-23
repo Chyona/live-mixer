@@ -56,6 +56,9 @@ public:
     ClipDraft clipDraft(qint64 id, QString *error = nullptr) const;
     bool markDraftDownloaded(qint64 draftId, const QString &localPath,
                              QString *error = nullptr);
+    // 记录最近一次导出成片的本地路径，重启后仍可显示首帧并预览。
+    bool markDraftExported(qint64 draftId, const QString &videoPath,
+                           QString *error = nullptr);
 
     // 一键成片任务：启动时创建，进度随时更新，结束后保留历史供任务中心回看。
     qint64 createClipTask(qint64 sourceId, const QString &title,

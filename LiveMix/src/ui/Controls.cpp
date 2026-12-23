@@ -945,6 +945,32 @@ void MediaThumbnail::setTopRadius(int radius)
     update();
 }
 
+void MediaThumbnail::setAction(Action action)
+{
+    if (m_action == action) {
+        return;
+    }
+    m_action = action;
+    if (m_action == Action::None) {
+        m_hovered = false;
+        m_pressed = false;
+        unsetCursor();
+    } else {
+        setCursor(Qt::PointingHandCursor);
+    }
+    update();
+}
+
+void MediaThumbnail::setProgressPercent(int percent)
+{
+    const int next = percent < 0 ? -1 : qBound(0, percent, 100);
+    if (m_progressPercent == next) {
+        return;
+    }
+    m_progressPercent = next;
+    update();
+}
+
 bool MediaThumbnail::hasHeightForWidth() const
 {
     return true;
@@ -971,11 +997,13 @@ void MediaThumbnail::paintEvent(QPaintEvent *)
     painter.setRenderHint(QPainter::Antialiasing, true);
     const QRectF area(rect());
     const QPainterPath clip = topRoundedPath(area, m_topRadius);
+    const bool hasImage = !m_previewImage.isNull() && area.width() > 0
+        && area.height() > 0;
     painter.save();
     painter.setClipPath(clip);
 
-    if (!m_previewImage.isNull() && area.width() > 0 && area.height() > 0) {
-        // 已有封面帧：等比铺满并居中裁剪，底部压暗保证时长标签可读。
+    if (hasImage) {
+        // 已有封面帧：等比铺满并居中裁剪，上下压暗保证徽标、时长与交互提示可读。
         const QImage scaled = m_previewImage.scaled(
             area.size().toSize(), Qt::KeepAspectRatioByExpanding,
             Qt::SmoothTransformation);
@@ -983,6 +1011,12 @@ void MediaThumbnail::paintEvent(QPaintEvent *)
             QPointF((area.width() - scaled.width()) / 2.0,
                     (area.height() - scaled.height()) / 2.0),
             scaled);
+        QLinearGradient topShade(
+            area.topLeft(),
+            QPointF(area.left(), area.top() + area.height() * 0.34));
+        topShade.setColorAt(0.0, QColor(0, 0, 0, 96));
+        topShade.setColorAt(1.0, QColor(0, 0, 0, 0));
+        painter.fillRect(area, topShade);
         QLinearGradient shade(area.topLeft(), area.bottomLeft());
         shade.setColorAt(0.55, QColor(0, 0, 0, 0));
         shade.setColorAt(1.0, QColor(0, 0, 0, 95));
@@ -1019,7 +1053,115 @@ void MediaThumbnail::paintEvent(QPaintEvent *)
         sweep.setColorAt(0.75, QColor(255, 255, 255, 0));
         painter.fillRect(area, sweep);
     }
+
+    // 悬停蒙层：仅可交互封面显示，轻微压暗以突出操作提示。
+    const bool interactive = m_action != Action::None && area.width() >= 120
+        && area.height() >= 64;
+    if (interactive && m_hovered) {
+        painter.fillRect(area, QColor(4, 6, 12, m_pressed ? 105 : 72));
+    }
     painter.restore();
+
+    // 中心操作视觉：已导出显示常驻播放按钮，其余动作悬停时显示行动提示。
+    if (interactive) {
+        const QPointF center(area.center().x(), area.center().y());
+        if (m_action == Action::PreviewVideo) {
+            const qreal radius = 20.0;
+            const QRectF circle(center.x() - radius, center.y() - radius,
+                                radius * 2.0, radius * 2.0);
+            painter.setPen(QPen(m_hovered ? Theme::PrimaryHover
+                                          : QColor(255, 255, 255, 165), 1.0));
+            painter.setBrush(m_hovered ? Theme::Primary : QColor(8, 10, 16, 155));
+            painter.drawEllipse(circle);
+            const qreal glyphSide = 16.0;
+            const QRectF glyphRect(center.x() - glyphSide / 2.0 + 1.0,
+                                   center.y() - glyphSide / 2.0, glyphSide,
+                                   glyphSide);
+            Icons::paint(&painter, glyphRect, Icons::Glyph::Play, Qt::white, 2.0);
+        } else if (m_hovered) {
+            QString text;
+            Icons::Glyph glyph = Icons::Glyph::Film;
+            switch (m_action) {
+            case Action::ExportVideo:
+                text = QStringLiteral("点击导出成片");
+                break;
+            case Action::ViewProgress:
+                text = QStringLiteral("查看导出进度");
+                glyph = Icons::Glyph::Clock;
+                break;
+            case Action::RetryExport:
+                text = QStringLiteral("点击重新导出");
+                glyph = Icons::Glyph::Reset;
+                break;
+            default:
+                break;
+            }
+            if (!text.isEmpty()) {
+                const QFont pillFont = Theme::font(11, QFont::Medium);
+                const QFontMetrics metrics(pillFont);
+                const qreal glyphSide = 13.0;
+                const qreal gap = 6.0;
+                const qreal textWidth = metrics.horizontalAdvance(text);
+                const qreal pillWidth = 12.0 + glyphSide + gap + textWidth + 12.0;
+                const qreal pillHeight = 30.0;
+                const QRectF pill(center.x() - pillWidth / 2.0,
+                                  center.y() - pillHeight / 2.0, pillWidth,
+                                  pillHeight);
+                painter.setPen(QPen(Theme::alpha(Theme::Primary, 0.62), 1.0));
+                painter.setBrush(QColor(8, 10, 16, 205));
+                painter.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
+                const QRectF glyphRect(pill.left() + 12.0,
+                                       center.y() - glyphSide / 2.0, glyphSide,
+                                       glyphSide);
+                Icons::paint(&painter, glyphRect, glyph, Theme::Primary, 2.0);
+                painter.setFont(pillFont);
+                painter.setPen(QColor(255, 255, 255, 240));
+                painter.drawText(QRectF(glyphRect.right() + gap, pill.top(),
+                                        textWidth + 2.0, pillHeight),
+                                 Qt::AlignLeft | Qt::AlignVCenter, text);
+            }
+        }
+    }
+
+    // 已导出封面的悬停提示：底部左侧显示操作文案。
+    if (interactive && m_hovered && m_action == Action::PreviewVideo
+        && area.width() >= 220) {
+        const QString text = QStringLiteral("点击预览成片");
+        const QFont hintFont = Theme::font(10, QFont::Medium);
+        const QFontMetrics metrics(hintFont);
+        const qreal glyphSide = 11.0;
+        const qreal gap = 5.0;
+        const qreal textWidth = metrics.horizontalAdvance(text);
+        const QRectF pill(8.0, area.bottom() - 6.0 - 22.0,
+                          10.0 + glyphSide + gap + textWidth + 10.0, 22.0);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0, 0, 0, 172));
+        painter.drawRoundedRect(pill, 5, 5);
+        Icons::paint(&painter,
+                     QRectF(pill.left() + 9.0,
+                            pill.center().y() - glyphSide / 2.0, glyphSide,
+                            glyphSide),
+                     Icons::Glyph::Play, Qt::white, 2.0);
+        painter.setFont(hintFont);
+        painter.setPen(QColor(255, 255, 255, 238));
+        painter.drawText(QRectF(pill.left() + 9.0 + glyphSide + gap, pill.top(),
+                                textWidth + 2.0, pill.height()),
+                         Qt::AlignLeft | Qt::AlignVCenter, text);
+    }
+
+    // 导出进行中：封面底部显示进度条。
+    if (interactive && m_progressPercent >= 0
+        && m_action == Action::ViewProgress) {
+        const qreal barHeight = 3.0;
+        const QRectF track(area.left(), area.bottom() - barHeight, area.width(),
+                           barHeight);
+        painter.fillRect(track, QColor(255, 255, 255, 46));
+        painter.fillRect(QRectF(track.left(), track.top(),
+                                track.width()
+                                    * qBound(0, m_progressPercent, 100) / 100.0,
+                                barHeight),
+                         Theme::Primary);
+    }
 
     painter.setFont(Theme::monoFont(10));
     painter.setRenderHint(QPainter::TextAntialiasing, true);
@@ -1045,8 +1187,14 @@ void MediaThumbnail::paintEvent(QPaintEvent *)
         const QFontMetrics metrics(Theme::font(10));
         const int textWidth = metrics.horizontalAdvance(m_readyBadge);
         const QRectF pill(8, 8, textWidth + 16, 19);
-        painter.setPen(QPen(Theme::alpha(tone, 0.35), 1.0));
-        painter.setBrush(Theme::alpha(tone, 0.15));
+        if (hasImage) {
+            // 真实封面亮度不可控：加深底色保证状态徽标始终清晰可读。
+            painter.setPen(QPen(Theme::alpha(tone, 0.55), 1.0));
+            painter.setBrush(QColor(8, 10, 16, 188));
+        } else {
+            painter.setPen(QPen(Theme::alpha(tone, 0.35), 1.0));
+            painter.setBrush(Theme::alpha(tone, 0.15));
+        }
         painter.drawRoundedRect(pill, 5, 5);
         painter.setFont(Theme::font(10));
         painter.setPen(tone);
@@ -1083,6 +1231,51 @@ void MediaThumbnail::hideEvent(QHideEvent *event)
         m_blinkTimer->stop();
     }
     QWidget::hideEvent(event);
+}
+
+void MediaThumbnail::enterEvent(QEnterEvent *event)
+{
+    if (m_action != Action::None) {
+        m_hovered = true;
+        update();
+    }
+    QWidget::enterEvent(event);
+}
+
+void MediaThumbnail::leaveEvent(QEvent *event)
+{
+    if (m_hovered || m_pressed) {
+        m_hovered = false;
+        m_pressed = false;
+        update();
+    }
+    QWidget::leaveEvent(event);
+}
+
+void MediaThumbnail::mousePressEvent(QMouseEvent *event)
+{
+    if (m_action != Action::None && event->button() == Qt::LeftButton) {
+        m_pressed = true;
+        update();
+        event->accept();
+        return;
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void MediaThumbnail::mouseReleaseEvent(QMouseEvent *event)
+{
+    if (m_action != Action::None && event->button() == Qt::LeftButton) {
+        const bool fire = m_pressed && rect().contains(event->position().toPoint());
+        m_pressed = false;
+        update();
+        if (fire) {
+            emit clicked();
+        }
+        event->accept();
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
 }
 
 // -----------------------------------------------------------------------------

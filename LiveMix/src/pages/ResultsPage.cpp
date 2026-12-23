@@ -3,11 +3,15 @@
 
 #include "../core/FileManager.h"
 #include "../core/MediaUtils.h"
+#include "../media/FfmpegLocator.h"
+#include "../media/FfmpegUtils.h"
+#include "../services/TelemetryService.h"
 #include "../ui/Controls.h"
 #include "../ui/Icons.h"
 
 #include <QClipboard>
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QGraphicsDropShadowEffect>
 #include <QGridLayout>
@@ -18,6 +22,8 @@
 #include <QLayout>
 #include <QPainter>
 #include <QPixmap>
+#include <QPointer>
+#include <QProcess>
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QShortcut>
@@ -25,6 +31,16 @@
 #include <QVBoxLayout>
 
 #include <functional>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -319,6 +335,124 @@ private:
     int m_angle = 0;
 };
 
+// 成片首帧按需在后台截取：命中缓存直接回调，未命中时调用 ffmpeg 补截 0 秒帧。
+// 封面加载不能阻塞界面线程，多个导出卡片各持有一个加载器，随卡片一起销毁。
+class PosterFrameLoader : public QObject
+{
+public:
+    PosterFrameLoader(const QString &videoPath,
+                      std::function<void(const QImage &)> onReady, QObject *parent)
+        : QObject(parent)
+        , m_videoPath(videoPath)
+        , m_onReady(std::move(onReady))
+    {
+        m_cachePath = FfmpegUtils::posterFrameCachePath(videoPath);
+        const QImage cached(m_cachePath);
+        if (!cached.isNull()) {
+            QTimer::singleShot(0, this, [this, cached] {
+                if (m_onReady) {
+                    m_onReady(cached);
+                }
+            });
+            return;
+        }
+        start();
+    }
+
+    ~PosterFrameLoader() override
+    {
+        if (m_process) {
+            m_process->disconnect(this);
+            if (m_process->state() != QProcess::NotRunning) {
+                m_process->kill();
+                m_process->waitForFinished(500);
+            }
+        }
+    }
+
+private:
+    void start()
+    {
+        const QString ffmpeg = FfmpegLocator::ffmpegPath();
+        if (ffmpeg.isEmpty() || !QDir().mkpath(QFileInfo(m_cachePath).absolutePath())) {
+            Telemetry::reportDegraded(
+                QStringLiteral("preview"),
+                QStringLiteral("无法生成成片首帧：环境准备失败"),
+                QStringLiteral("video=%1; cache=%2; ffmpeg=%3")
+                    .arg(m_videoPath, m_cachePath, ffmpeg),
+                QString(), QStringLiteral("export_poster"));
+            return;
+        }
+
+        auto *process = new QProcess(this);
+        m_process = process;
+        connect(process, &QProcess::readyReadStandardError, this, [this, process] {
+            m_errorOutput += process->readAllStandardError();
+        });
+        connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this, [this, process](int exitCode, QProcess::ExitStatus status) {
+                    m_errorOutput += process->readAllStandardError();
+                    bool ready = false;
+                    if (exitCode == 0 && status == QProcess::NormalExit) {
+                        const QImage image(m_cachePath);
+                        if (!image.isNull()) {
+                            ready = true;
+                            if (m_onReady) {
+                                m_onReady(image);
+                            }
+                        }
+                    }
+                    if (!ready) {
+                        const QString errorText = QString::fromLocal8Bit(m_errorOutput);
+                        qWarning() << "[results] poster frame extraction failed:"
+                                   << m_videoPath << exitCode << errorText.right(400);
+                        Telemetry::reportDegraded(
+                            QStringLiteral("preview"),
+                            QStringLiteral("生成成片首帧失败"),
+                            QStringLiteral("video=%1; cache=%2; exitCode=%3; stderr=%4")
+                                .arg(m_videoPath, m_cachePath)
+                                .arg(exitCode)
+                                .arg(errorText.right(600)),
+                            QString(), QStringLiteral("export_poster"));
+                    }
+                    process->deleteLater();
+                });
+        connect(process, &QProcess::errorOccurred, this,
+                [this, process, ffmpeg](QProcess::ProcessError error) {
+                    if (error != QProcess::FailedToStart) {
+                        return;
+                    }
+                    Telemetry::reportDegraded(
+                        QStringLiteral("preview"),
+                        QStringLiteral("启动成片首帧生成进程失败"),
+                        QStringLiteral("video=%1; ffmpeg=%2; error=%3")
+                            .arg(m_videoPath, ffmpeg, process->errorString()),
+                        QString(), QStringLiteral("export_poster"));
+                    process->deleteLater();
+                });
+#ifdef Q_OS_WIN
+        process->setCreateProcessArgumentsModifier(
+            [](QProcess::CreateProcessArguments *args) {
+                args->flags |= CREATE_NO_WINDOW;
+            });
+#endif
+        process->start(ffmpeg,
+                       {QStringLiteral("-y"), QStringLiteral("-nostdin"),
+                        QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"),
+                        QStringLiteral("error"), QStringLiteral("-ss"),
+                        QStringLiteral("0"), QStringLiteral("-i"), m_videoPath,
+                        QStringLiteral("-frames:v"), QStringLiteral("1"),
+                        QStringLiteral("-vf"), QStringLiteral("scale=640:-2"),
+                        m_cachePath});
+    }
+
+    QString m_videoPath;
+    QString m_cachePath;
+    QByteArray m_errorOutput;
+    std::function<void(const QImage &)> m_onReady;
+    QPointer<QProcess> m_process;
+};
+
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -331,6 +465,8 @@ public:
     using CopyCallback = std::function<void(const QString &text, const QString &label)>;
     using OpenCallback = std::function<void(qint64 draftId)>;
     using VideoCallback = std::function<void(qint64 draftId)>;
+    using PreviewCallback = std::function<void(qint64 draftId)>;
+    using ConfirmCallback = std::function<void(qint64 draftId)>;
     using ToggleCallback = std::function<void(qint64 draftId)>;
 
     struct State
@@ -348,14 +484,22 @@ public:
         bool draftEligible = true;
         bool videoEligible = true;
         bool draftDownloaded = false;
+        // 成片已导出且本地文件存在：封面显示首帧，点击预览。
+        bool videoExported = false;
+        // 有导出记录但本地文件已被移动/删除：提示重新导出。
+        bool videoMissing = false;
+        QString exportedPath;
     };
 
     DraftCard(const ClipDraft &draft, int index, QWidget *parent, CopyCallback copy,
-              OpenCallback open, VideoCallback video, ToggleCallback toggle)
+              OpenCallback open, VideoCallback video, PreviewCallback preview,
+              ConfirmCallback confirm, ToggleCallback toggle)
         : Card(Theme::Surface1, Theme::Border, 10, parent)
         , m_draft(draft)
         , m_open(std::move(open))
         , m_video(std::move(video))
+        , m_preview(std::move(preview))
+        , m_confirm(std::move(confirm))
         , m_toggle(std::move(toggle))
     {
         setHoverEnabled(true);
@@ -366,6 +510,8 @@ public:
         m_thumb = new MediaThumbnail(MediaThumbnail::Cool, this);
         m_thumb->setTopRadius(9);
         m_thumb->setDuration(MediaUtils::formatDuration(draft.durationMs));
+        connect(m_thumb, &MediaThumbnail::clicked, this,
+                [this] { handleThumbnailClick(); });
         contentLayout()->addWidget(m_thumb);
 
         auto *body = new QWidget(this);
@@ -558,6 +704,12 @@ public:
         const DraftDownloadJob *draftJob = state.draftJob;
         const VideoExportJob *videoJob = state.videoJob;
 
+        // 已导出且文件存在时显示成片首帧；状态变化时自动清除旧封面。
+        updatePoster(state.exportedPath, state.videoExported);
+
+        const bool draftDone = (draftJob && draftJob->status == DraftDownloadStatus::Done)
+            || state.draftDownloaded;
+
         // 缩略图徽标：先报错，再报进行中，最后按完成情况显示。
         QString badge = QStringLiteral("待导出");
         MediaThumbnail::BadgeTone tone = MediaThumbnail::BadgeNeutral;
@@ -570,17 +722,16 @@ public:
         } else if (draftJob && draftJob->isRunning()) {
             badge = QStringLiteral("导出草稿中");
             tone = MediaThumbnail::BadgeRun;
-        } else if (videoJob && videoJob->status == VideoExportStatus::Done
-                   && draftJob && draftJob->status == DraftDownloadStatus::Done) {
+        } else if (state.videoExported && draftDone) {
             badge = QStringLiteral("已导出");
             tone = MediaThumbnail::BadgeOk;
-        } else if (videoJob && videoJob->status == VideoExportStatus::Done) {
+        } else if (state.videoExported) {
             badge = QStringLiteral("成片已导出");
             tone = MediaThumbnail::BadgeOk;
-        } else if (draftJob && draftJob->status == DraftDownloadStatus::Done) {
-            badge = QStringLiteral("已下载到本地");
-            tone = MediaThumbnail::BadgeOk;
-        } else if (state.draftDownloaded) {
+        } else if (state.videoMissing) {
+            badge = QStringLiteral("成片文件缺失");
+            tone = MediaThumbnail::BadgeError;
+        } else if (draftDone) {
             badge = QStringLiteral("已下载到本地");
             tone = MediaThumbnail::BadgeOk;
         } else if (state.draftBatch
@@ -594,6 +745,39 @@ public:
         }
         m_thumb->setReadyBadge(badge);
         m_thumb->setReadyBadgeTone(tone);
+
+        // 封面交互：导出中查看进度、已导出预览首帧、失败/缺失重试、未导出引导导出。
+        MediaThumbnail::Action action = MediaThumbnail::Action::None;
+        int thumbProgress = -1;
+        QString thumbTip;
+        if (state.selecting) {
+            thumbTip.clear();
+        } else if (state.videoBatch
+                   && state.videoBatch->status != VideoBatchItemStatus::Done) {
+            action = MediaThumbnail::Action::ViewProgress;
+            thumbTip = QStringLiteral("点击查看批量导出进度");
+        } else if (videoJob && videoJob->status == VideoExportStatus::Running) {
+            action = MediaThumbnail::Action::ViewProgress;
+            thumbProgress = qMin(99, int(qBound(0.0, videoJob->progress, 100.0)));
+            thumbTip = QStringLiteral("成片导出中，点击查看导出进度");
+        } else if (videoJob && videoJob->status == VideoExportStatus::Error) {
+            action = MediaThumbnail::Action::RetryExport;
+            thumbTip = QStringLiteral("上次导出失败，点击重新导出");
+        } else if (state.videoMissing) {
+            action = MediaThumbnail::Action::RetryExport;
+            thumbTip = QStringLiteral("成片文件已不存在，点击重新导出");
+        } else if (state.videoExported) {
+            action = MediaThumbnail::Action::PreviewVideo;
+            thumbTip = QStringLiteral("点击预览成片");
+        } else {
+            action = MediaThumbnail::Action::ExportVideo;
+            thumbTip = QStringLiteral("尚未导出成片，点击后可导出");
+        }
+        m_thumb->setAction(action);
+        m_thumb->setProgressPercent(thumbProgress);
+        if (m_thumb->toolTip() != thumbTip) {
+            m_thumb->setToolTip(thumbTip);
+        }
 
         // 两个动作按钮。
         updateDraftButton();
@@ -642,6 +826,75 @@ protected:
     }
 
 private:
+    // 只在目标成片路径变化时重建封面色（清空 / 读取缓存 / 后台截帧）。
+    void updatePoster(const QString &exportedPath, bool videoExported)
+    {
+        const QString target = videoExported ? exportedPath : QString();
+        if (m_posterTarget == target) {
+            return;
+        }
+        m_posterTarget = target;
+        if (m_posterLoader) {
+            delete m_posterLoader;
+            m_posterLoader = nullptr;
+        }
+        m_thumb->setPreviewImage(QImage());
+        if (target.isEmpty()) {
+            return;
+        }
+        const QImage cached(FfmpegUtils::posterFrameCachePath(target));
+        if (!cached.isNull()) {
+            m_thumb->setPreviewImage(cached);
+            return;
+        }
+        m_posterLoader = new PosterFrameLoader(
+            target,
+            [this, target](const QImage &image) {
+                if (m_posterTarget == target && !image.isNull()) {
+                    m_thumb->setPreviewImage(image);
+                }
+            },
+            this);
+    }
+
+    void handleThumbnailClick()
+    {
+        if (m_state.selecting) {
+            return;
+        }
+        if (m_state.videoBatch
+            && m_state.videoBatch->status != VideoBatchItemStatus::Done) {
+            if (m_openVideoBatch) {
+                m_openVideoBatch();
+            }
+            return;
+        }
+        if (m_state.videoJob
+            && m_state.videoJob->status == VideoExportStatus::Running) {
+            if (m_video) {
+                m_video(m_draft.id);
+            }
+            return;
+        }
+        if (m_state.videoJob
+            && m_state.videoJob->status == VideoExportStatus::Error) {
+            if (m_confirm) {
+                m_confirm(m_draft.id);
+            }
+            return;
+        }
+        if (m_state.videoExported) {
+            if (m_preview) {
+                m_preview(m_draft.id);
+            }
+            return;
+        }
+        // 尚未导出或成片文件已缺失：先确认，再开始导出。
+        if (m_confirm) {
+            m_confirm(m_draft.id);
+        }
+    }
+
     void updateDraftButton()
     {
         const DraftDownloadJob *job = m_state.draftJob;
@@ -706,6 +959,24 @@ private:
         const int percent =
             job ? qMin(99, int(qBound(0.0, job->progress, 100.0))) : 0;
 
+        QString tooltip;
+        if (batchItem && batchItem->status != VideoBatchItemStatus::Done) {
+            tooltip = QStringLiteral("查看批量导出进度");
+        } else if (job && job->status == VideoExportStatus::Running) {
+            tooltip = QStringLiteral("查看导出进度");
+        } else if (job && job->status == VideoExportStatus::Error) {
+            tooltip = QStringLiteral("重试导出成片");
+        } else if (m_state.videoExported) {
+            tooltip = QStringLiteral("在文件管理器中定位成片文件");
+        } else if (m_state.videoMissing) {
+            tooltip = QStringLiteral("成片文件已不存在，点击重新导出");
+        } else {
+            tooltip = QStringLiteral("云端合成 MP4 并下载到本地，约需 2–3 分钟");
+        }
+        if (m_videoButton->toolTip() != tooltip) {
+            m_videoButton->setToolTip(tooltip);
+        }
+
         if (batchItem && batchItem->status == VideoBatchItemStatus::Queued) {
             setButtonState(m_videoButton, QStringLiteral("批量排队中"), Button::Default,
                            Icons::Glyph::Clock, -1, QColor());
@@ -727,9 +998,14 @@ private:
                            Button::Danger, Icons::Glyph::Alert, -1, QColor());
             return;
         }
-        if (job && job->status == VideoExportStatus::Done) {
+        if (m_state.videoExported) {
             setButtonState(m_videoButton, FileManager::revealPathLabel(),
                            Button::Default, Icons::Glyph::Check, -1, Theme::Success);
+            return;
+        }
+        if (m_state.videoMissing) {
+            setButtonState(m_videoButton, QStringLiteral("重新导出"), Button::Default,
+                           Icons::Glyph::Reset, -1, Theme::Warn);
             return;
         }
         setButtonState(m_videoButton, QStringLiteral("导出成片"), Button::Default,
@@ -779,11 +1055,15 @@ private:
     State m_state;
     OpenCallback m_open;
     VideoCallback m_video;
+    PreviewCallback m_preview;
+    ConfirmCallback m_confirm;
     ToggleCallback m_toggle;
     std::function<void()> m_openDraftBatch;
     std::function<void()> m_openVideoBatch;
 
     MediaThumbnail *m_thumb = nullptr;
+    QString m_posterTarget;
+    PosterFrameLoader *m_posterLoader = nullptr;
     QWidget *m_generatedAtHost = nullptr;
     QWidget *m_generatedAtBar = nullptr;
     ElidedLabel *m_generatedAtValue = nullptr;
@@ -928,11 +1208,13 @@ void ResultsPage::setDrafts(const QVector<ClipDraft> &drafts)
     m_drafts = drafts;
     m_cards.clear();
     m_draftDownloaded.clear();
+    m_draftExportedPaths.clear();
     for (const ClipDraft &draft : drafts) {
         m_draftDownloaded.insert(
             draft.id,
             !draft.downloadedPath.isEmpty()
                 && QFileInfo(draft.downloadedPath).isDir());
+        m_draftExportedPaths.insert(draft.id, draft.exportedPath);
     }
     // 重新读取草稿（如后台下载完成）时，保留仍在列表中的选择，避免打断批量选择。
     if (!m_selecting) {
@@ -976,6 +1258,8 @@ void ResultsPage::setDrafts(const QVector<ClipDraft> &drafts)
             },
             [this](qint64 draftId) { emit openDraftRequested(draftId); },
             [this](qint64 draftId) { emit videoExportRequested(draftId); },
+            [this](qint64 draftId) { emit videoPreviewRequested(draftId); },
+            [this](qint64 draftId) { emit videoExportConfirmRequested(draftId); },
             [this](qint64 draftId) { toggleSelected(draftId); });
         card->setOpenBatchCallbacks(
             [this] { emit openDraftBatchRequested(); },
@@ -1078,10 +1362,19 @@ bool ResultsPage::draftEligible(qint64 draftRowId) const
 
 bool ResultsPage::videoEligible(qint64 draftRowId) const
 {
-    if (!m_videoJobs.contains(draftRowId)) {
-        return true;
+    if (m_videoJobs.contains(draftRowId)) {
+        const VideoExportJob &job = m_videoJobs.value(draftRowId);
+        if (job.status == VideoExportStatus::Error) {
+            return true;
+        }
+        if (job.status == VideoExportStatus::Done) {
+            // 成片文件被移动或删除后允许重新导出，其余已完成项不参与批量。
+            return job.outputPath.isEmpty() || !QFileInfo::exists(job.outputPath);
+        }
+        return false;
     }
-    return m_videoJobs.value(draftRowId).status == VideoExportStatus::Error;
+    const QString exported = m_draftExportedPaths.value(draftRowId);
+    return exported.isEmpty() || !QFileInfo::exists(exported);
 }
 
 bool ResultsPage::anyEligible(qint64 draftRowId) const
@@ -1156,6 +1449,28 @@ void ResultsPage::refreshCard(qint64 draftRowId)
     state.videoEligible = videoEligible(draftRowId);
     state.selectable = state.draftEligible || state.videoEligible;
     state.draftDownloaded = m_draftDownloaded.value(draftRowId, false);
+    // 成片导出状态：任务快照优先；重启后回退到数据库记录的导出路径。
+    if (state.videoJob) {
+        if (state.videoJob->status == VideoExportStatus::Done) {
+            const QString exported = state.videoJob->outputPath;
+            if (!exported.isEmpty() && QFileInfo::exists(exported)) {
+                state.videoExported = true;
+                state.exportedPath = exported;
+            } else {
+                state.videoMissing = true;
+            }
+        }
+    } else {
+        const QString exported = m_draftExportedPaths.value(draftRowId);
+        if (!exported.isEmpty()) {
+            if (QFileInfo::exists(exported)) {
+                state.videoExported = true;
+                state.exportedPath = exported;
+            } else {
+                state.videoMissing = true;
+            }
+        }
+    }
     state.anyRunning =
         (state.draftJob && state.draftJob->isRunning())
         || (state.videoJob && state.videoJob->status == VideoExportStatus::Running);
@@ -1163,8 +1478,7 @@ void ResultsPage::refreshCard(qint64 draftRowId)
         state.draftDownloaded
         || (state.draftJob
             && state.draftJob->status == DraftDownloadStatus::Done);
-    state.bothDone = draftDone && state.videoJob
-        && state.videoJob->status == VideoExportStatus::Done;
+    state.bothDone = draftDone && state.videoExported;
     state.anyError =
         (state.draftJob && state.draftJob->status == DraftDownloadStatus::Error)
         || (state.videoJob && state.videoJob->status == VideoExportStatus::Error);
