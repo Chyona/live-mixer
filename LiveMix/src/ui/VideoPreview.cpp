@@ -15,14 +15,20 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontMetrics>
+#include <QGraphicsItem>
+#include <QGraphicsPixmapItem>
 #include <QGraphicsScene>
+#include <QGraphicsSceneMouseEvent>
 #include <QGraphicsVideoItem>
 #include <QGraphicsView>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMediaPlayer>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QProcess>
+#include <QRadialGradient>
 #include <QShortcut>
 #include <QSlider>
 #include <QStringList>
@@ -116,6 +122,144 @@ private:
     }
 
     bool m_dragging = false;
+};
+
+// 播放结束后的居中「重新播放」入口：作为场景图元叠加在视频上方，点击即可从头重播。
+class ReplayOverlayItem : public QGraphicsItem
+{
+public:
+    ReplayOverlayItem()
+    {
+        setAcceptHoverEvents(true);
+        setAcceptedMouseButtons(Qt::LeftButton);
+        setCursor(Qt::PointingHandCursor);
+        setZValue(2.0);
+        setVisible(false);
+        setToolTip(QStringLiteral("点击重新播放"));
+    }
+
+    std::function<void()> onClicked;
+
+    void setAreaSize(const QSizeF &size)
+    {
+        if (m_size == size) {
+            return;
+        }
+        prepareGeometryChange();
+        m_size = size;
+        update();
+    }
+
+    QRectF boundingRect() const override { return QRectF(QPointF(0, 0), m_size); }
+
+    void paint(QPainter *painter, const QStyleOptionGraphicsItem *,
+               QWidget *) override
+    {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        const qreal width = m_size.width();
+        const qreal height = m_size.height();
+        const QPointF center(width / 2.0, height / 2.0);
+        // 柔和暗角：椭圆径向渐变在区域边缘恰好淡出，让按钮在明亮画面上
+        // 也清晰可见，同时保留最后一帧画面且不留矩形底。
+        painter->save();
+        painter->translate(center);
+        if (width > 0.0) {
+            painter->scale(1.0, height / width);
+        }
+        const qreal glowRadius = width / 2.0;
+        if (glowRadius > 0.0) {
+            QRadialGradient glow(QPointF(0, 0), glowRadius);
+            glow.setColorAt(0.0, QColor(0, 0, 0, 118));
+            glow.setColorAt(0.55, QColor(0, 0, 0, 52));
+            glow.setColorAt(1.0, QColor(0, 0, 0, 0));
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(glow);
+            painter->drawEllipse(
+                QRectF(-glowRadius, -glowRadius, glowRadius * 2.0, glowRadius * 2.0));
+        }
+        painter->restore();
+
+        const qreal radius = 30.0;
+        const QRectF circle(center.x() - radius, center.y() - radius,
+                            radius * 2.0, radius * 2.0);
+        QColor fill = QColor(8, 10, 16, 192);
+        QColor border(255, 255, 255, 152);
+        if (m_hovered) {
+            fill = m_pressed ? Theme::PrimaryHover : Theme::Primary;
+            border = Theme::PrimaryHover;
+        }
+        painter->setPen(QPen(border, 1.2));
+        painter->setBrush(fill);
+        painter->drawEllipse(circle);
+
+        const qreal glyphSide = 24.0;
+        Icons::paint(painter,
+                     QRectF(center.x() - glyphSide / 2.0,
+                            center.y() - glyphSide / 2.0, glyphSide, glyphSide),
+                     Icons::Glyph::Reset, Qt::white, 2.0);
+
+        const QString text = QStringLiteral("点击重新播放");
+        const QFont font = Theme::font(11, QFont::Medium);
+        const QFontMetrics metrics(font);
+        const qreal textWidth = metrics.horizontalAdvance(text);
+        const QRectF pill(center.x() - (textWidth + 22.0) / 2.0,
+                          circle.bottom() + 10.0, textWidth + 22.0, 24.0);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(0, 0, 0, 162));
+        painter->drawRoundedRect(pill, 12.0, 12.0);
+        painter->setFont(font);
+        painter->setPen(QColor(255, 255, 255, 236));
+        painter->drawText(pill, Qt::AlignCenter, text);
+        painter->restore();
+    }
+
+protected:
+    void hoverEnterEvent(QGraphicsSceneHoverEvent *event) override
+    {
+        m_hovered = true;
+        update();
+        QGraphicsItem::hoverEnterEvent(event);
+    }
+
+    void hoverLeaveEvent(QGraphicsSceneHoverEvent *event) override
+    {
+        m_hovered = false;
+        m_pressed = false;
+        update();
+        QGraphicsItem::hoverLeaveEvent(event);
+    }
+
+    void mousePressEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            m_pressed = true;
+            update();
+            event->accept();
+            return;
+        }
+        QGraphicsItem::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            const bool fire = m_pressed && boundingRect().contains(event->pos());
+            m_pressed = false;
+            update();
+            if (fire && onClicked) {
+                onClicked();
+            }
+            event->accept();
+            return;
+        }
+        QGraphicsItem::mouseReleaseEvent(event);
+    }
+
+private:
+    QSizeF m_size;
+    bool m_hovered = false;
+    bool m_pressed = false;
 };
 
 // 录制进程被强制结束时播放列表可能没有 ENDLIST，HLS 解复用器会一直等待后续
@@ -269,8 +413,27 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
     m_videoItem = new QGraphicsVideoItem;
     m_videoItem->setAspectRatioMode(Qt::KeepAspectRatio);
     m_scene->addItem(m_videoItem);
+    // 播放结束瞬间播放器会清空画面；用独立图元保留最后一帧，叠加在视频上方。
+    m_endFrameItem = new QGraphicsPixmapItem;
+    m_endFrameItem->setZValue(1.0);
+    m_endFrameItem->setTransformationMode(Qt::SmoothTransformation);
+    m_endFrameItem->setVisible(false);
+    m_scene->addItem(m_endFrameItem);
+    // 持续记录最近一帧解码画面（QVideoFrame 为引用计数，拷贝开销很低）。
+    if (QVideoSink *sink = m_videoItem->videoSink()) {
+        connect(sink, &QVideoSink::videoFrameChanged, this,
+                [this](const QVideoFrame &frame) {
+                    if (frame.isValid() && frame.width() > 0 && frame.height() > 0) {
+                        m_lastVideoFrame = frame;
+                    }
+                });
+    }
     m_view->setScene(m_scene);
     m_view->viewport()->installEventFilter(this);
+    auto *replay = new ReplayOverlayItem;
+    replay->onClicked = [this] { replayFromStart(); };
+    m_scene->addItem(replay);
+    m_replayOverlay = replay;
     videoLayout->addWidget(m_view);
     contentLayout()->addWidget(m_videoHost);
 
@@ -346,6 +509,7 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
     setupPlaybackConnections(m_player);
 
     seekSlider->scrubStarted = [this](int value) {
+        clearEndedState();
         m_seeking = true;
         m_seekTargetMs = qint64(value) * 1000;
         m_lastKnownPositionMs = m_seekTargetMs;
@@ -399,10 +563,12 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
         }
         m_playIntent = true;
         // 播完后再次点击播放才从头开始；用户先把进度拖回中间时应从该位置继续。
-        if (m_player->mediaStatus() == QMediaPlayer::EndOfMedia
-            && m_player->position()
-                >= qMax<qint64>(0, m_player->duration() - 500)) {
-            m_player->setPosition(0);
+        if (m_ended
+            || (m_player->mediaStatus() == QMediaPlayer::EndOfMedia
+                && m_player->position()
+                    >= qMax<qint64>(0, m_player->duration() - 500))) {
+            replayFromStart();
+            return;
         }
         m_player->play();
     });
@@ -462,9 +628,11 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
                                                ? Icons::Glyph::Pause
                                                : Icons::Glyph::Play);
                 }
-                if (state == QMediaPlayer::PlayingState && !m_error
-                    && !m_headPreviewActive && !m_holdPausedFrame) {
-                    m_status->clear();
+                if (state == QMediaPlayer::PlayingState) {
+                    clearEndedState();
+                    if (!m_error && !m_headPreviewActive && !m_holdPausedFrame) {
+                        m_status->clear();
+                    }
                 }
             });
     connect(player, &QMediaPlayer::mediaStatusChanged, this,
@@ -496,6 +664,13 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
                     break;
                 case QMediaPlayer::EndOfMedia:
                     m_playButton->setGlyph(Icons::Glyph::Play);
+                    // 开头预览播完但完整预览仍在准备/交接时不算真正结束；
+                    // 切到完整预览后由完整播放器走到结尾再展示结束态。
+                    if (!m_headPreviewActive
+                        || (!m_fullPrepare && !m_fullPrepareScheduled
+                            && !m_preloadPlayer && !m_handoffActive)) {
+                        showEndedState();
+                    }
                     break;
                 case QMediaPlayer::InvalidMedia:
                     if (!m_permissionError) {
@@ -606,6 +781,27 @@ void VideoPreviewCard::updateVideoGeometry()
     m_scene->setSceneRect(0, 0, viewport.width(), viewport.height());
     m_videoItem->setSize(QSizeF(viewport));
     m_videoItem->setPos(0, 0);
+
+    if (m_endFrameItem && !m_endFrameImage.isNull()) {
+        const qreal imageWidth = m_endFrameImage.width();
+        const qreal imageHeight = m_endFrameImage.height();
+        if (imageWidth > 0 && imageHeight > 0) {
+            const qreal scale =
+                qMin(viewport.width() / imageWidth, viewport.height() / imageHeight);
+            m_endFrameItem->setScale(scale);
+            m_endFrameItem->setPos(
+                (viewport.width() - imageWidth * scale) / 2.0,
+                (viewport.height() - imageHeight * scale) / 2.0);
+        }
+    }
+    if (m_replayOverlay) {
+        auto *overlay = static_cast<ReplayOverlayItem *>(m_replayOverlay);
+        const qreal overlayWidth = qMin<qreal>(280.0, viewport.width());
+        const qreal overlayHeight = qMin<qreal>(180.0, viewport.height());
+        overlay->setAreaSize(QSizeF(overlayWidth, overlayHeight));
+        overlay->setPos((viewport.width() - overlayWidth) / 2.0,
+                        (viewport.height() - overlayHeight) / 2.0);
+    }
 }
 
 VideoPreviewCard::~VideoPreviewCard()
@@ -653,6 +849,7 @@ VideoPreviewCard::~VideoPreviewCard()
 
 void VideoPreviewCard::startPlayback(const QString &filePath)
 {
+    clearEndedState();
     m_permissionError = false;
     if (MediaUtils::probeReadAccess(filePath) == MediaUtils::ReadAccess::PermissionDenied) {
         m_permissionError = true;
@@ -1101,6 +1298,7 @@ void VideoPreviewCard::handoffToFullPreview(bool resume)
     if (!m_preloadPlayer || !m_preloadReady) {
         return;
     }
+    clearEndedState();
     m_handoffActive = true;
     ++m_handoffGeneration;
 
@@ -1293,4 +1491,73 @@ void VideoPreviewCard::setStatus(const QString &text, bool error)
         m_playButton->setEnabled(false);
         m_slider->setEnabled(false);
     }
+}
+
+void VideoPreviewCard::showEndedState()
+{
+    if (m_ended) {
+        return;
+    }
+    m_ended = true;
+    QImage image;
+    if (m_lastVideoFrame.isValid()) {
+        image = m_lastVideoFrame.toImage();
+    }
+    m_endFrameImage = image;
+    if (m_endFrameItem) {
+        if (!image.isNull()) {
+            m_endFrameItem->setPixmap(QPixmap::fromImage(image));
+            m_endFrameItem->setVisible(true);
+        } else {
+            m_endFrameItem->setPixmap(QPixmap());
+            m_endFrameItem->setVisible(false);
+        }
+    }
+    if (m_replayOverlay) {
+        m_replayOverlay->setVisible(true);
+    }
+    updateVideoGeometry();
+}
+
+void VideoPreviewCard::clearEndedState()
+{
+    if (!m_ended) {
+        if (m_replayOverlay && m_replayOverlay->isVisible()) {
+            m_replayOverlay->setVisible(false);
+        }
+        if (m_endFrameItem && m_endFrameItem->isVisible()) {
+            m_endFrameItem->setVisible(false);
+        }
+        return;
+    }
+    m_ended = false;
+    if (m_endFrameItem) {
+        m_endFrameItem->setVisible(false);
+        m_endFrameItem->setPixmap(QPixmap());
+    }
+    m_endFrameImage = QImage();
+    if (m_replayOverlay) {
+        m_replayOverlay->setVisible(false);
+    }
+}
+
+void VideoPreviewCard::replayFromStart()
+{
+    if (m_error || !m_player) {
+        return;
+    }
+    clearEndedState();
+    m_playIntent = true;
+    m_switchPositionGuardCancelled = true;
+    m_seeking = false;
+    m_seekTargetMs = -1;
+    m_lastKnownPositionMs = 0;
+    if (m_slider) {
+        m_slider->setValue(0);
+    }
+    if (m_current) {
+        m_current->setText(MediaUtils::formatDuration(0));
+    }
+    m_player->setPosition(0);
+    m_player->play();
 }

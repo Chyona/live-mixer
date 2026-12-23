@@ -90,6 +90,9 @@ private:
     void centerCard();
     void applyExpandedState(bool expanded);
     void leaveHostFullScreen();
+    // 校准主窗口是否真正到达期望的全屏/窗口状态：原生全屏过渡动画期间
+    // showFullScreen()/showNormal() 可能被系统忽略，需要持续复查直到一致。
+    void scheduleHostStateCheck(bool expanded, int generation, int attempt);
     void dismiss();
 
     QPointer<ModalCard> m_card;
@@ -99,6 +102,8 @@ private:
     // 记录进入全屏前的窗口状态，退出全屏/关闭预览时恢复。
     bool m_hostEnteredFullScreen = false;
     bool m_restoreMaximized = false;
+    // 递增令牌用于取消过期的全屏状态复查回调。
+    int m_hostStateGeneration = 0;
 };
 
 class FullscreenEditor : public QWidget
