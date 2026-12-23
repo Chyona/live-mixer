@@ -8,11 +8,15 @@
 #include "Overlays.h"
 
 #include <QByteArray>
+#include <QImage>
 #include <QString>
+#include <QVideoFrame>
 
 class QAudioOutput;
 class QEvent;
 class GlyphButton;
+class QGraphicsItem;
+class QGraphicsPixmapItem;
 class QGraphicsScene;
 class QGraphicsVideoItem;
 class QGraphicsView;
@@ -38,6 +42,10 @@ protected:
 private:
     void toggleExpanded();
     void setStatus(const QString &text, bool error);
+    // 播放结束后保留最后一帧并显示居中的重新播放入口。
+    void showEndedState();
+    void clearEndedState();
+    void replayFromStart();
     void startPlayback(const QString &filePath);
     void prepareHlsPreview(const QString &playlistPath);
     void startHeadPreview(const QString &playlistPath);
@@ -65,6 +73,11 @@ private:
     QGraphicsView *m_view = nullptr;
     QGraphicsScene *m_scene = nullptr;
     QGraphicsVideoItem *m_videoItem = nullptr;
+    QGraphicsPixmapItem *m_endFrameItem = nullptr;
+    QVideoFrame m_lastVideoFrame;
+    QImage m_endFrameImage;
+    QGraphicsItem *m_replayOverlay = nullptr;
+    bool m_ended = false;
     QSlider *m_slider = nullptr;
     QLabel *m_current = nullptr;
     QLabel *m_duration = nullptr;
