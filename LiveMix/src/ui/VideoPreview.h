@@ -93,4 +93,6 @@ private:
     bool m_switchPositionGuardCancelled = false;
     bool m_seeking = false;
     bool m_error = false;
+    // 最近一次加载失败是否由文件访问权限（macOS TCC）导致，用于区分错误文案。
+    bool m_permissionError = false;
 };

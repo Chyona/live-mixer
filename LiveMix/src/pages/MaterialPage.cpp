@@ -99,11 +99,15 @@ bool matchesFilter(const MediaSource &source, const QString &filter)
 class PosterLoader : public QObject
 {
 public:
+    using ErrorCallback = std::function<void(bool permissionDenied)>;
+
     PosterLoader(const QString &videoPath, qint64 positionMs,
-                 std::function<void(const QImage &)> onReady, QObject *parent)
+                 std::function<void(const QImage &)> onReady, ErrorCallback onError,
+                 QObject *parent)
         : QObject(parent)
         , m_videoPath(videoPath)
         , m_onReady(std::move(onReady))
+        , m_onError(std::move(onError))
     {
         m_cachePath = FfmpegUtils::thumbnailCachePath(videoPath);
         if (QFileInfo::exists(m_cachePath)) {
@@ -141,12 +145,26 @@ private:
 
         auto *process = new QProcess(this);
         m_process = process;
+        connect(process, &QProcess::readyReadStandardError, this, [this, process] {
+            m_errorOutput += process->readAllStandardError();
+        });
         connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
                 this, [this, process](int exitCode, QProcess::ExitStatus) {
+                    m_errorOutput += process->readAllStandardError();
+                    bool ready = false;
                     if (exitCode == 0 && QFileInfo::exists(m_cachePath)) {
                         const QImage image(m_cachePath);
-                        if (!image.isNull() && m_onReady) {
-                            m_onReady(image);
+                        if (!image.isNull()) {
+                            ready = true;
+                            if (m_onReady) {
+                                m_onReady(image);
+                            }
+                        }
+                    }
+                    if (!ready && m_onError) {
+                        const QString errorText = QString::fromLocal8Bit(m_errorOutput);
+                        if (MediaUtils::isPermissionErrorMessage(errorText)) {
+                            m_onError(true);
                         }
                     }
                     process->deleteLater();
@@ -179,7 +197,9 @@ private:
 
     QString m_videoPath;
     QString m_cachePath;
+    QByteArray m_errorOutput;
     std::function<void(const QImage &)> m_onReady;
+    ErrorCallback m_onError;
     QPointer<QProcess> m_process;
 };
 
@@ -370,13 +390,29 @@ public:
                 const qint64 positionMs =
                     source.durationMs > 3000 ? 1000
                                              : qMax<qint64>(0, source.durationMs / 3);
-                new PosterLoader(source.localPath, positionMs,
-                                 [this](const QImage &image) {
-                                     if (m_thumb) {
-                                         m_thumb->setPreviewImage(image);
-                                     }
-                                 },
-                                 this);
+                new PosterLoader(
+                    source.localPath, positionMs,
+                    [this](const QImage &image) {
+                        if (m_thumb) {
+                            m_thumb->setPreviewImage(image);
+                        }
+                    },
+                    [this](bool permissionDenied) {
+                        if (!permissionDenied) {
+                            return;
+                        }
+                        if (m_thumb) {
+                            m_thumb->setReadyBadge(QStringLiteral("需要访问权限"));
+                            m_thumb->setReadyBadgeTone(MediaThumbnail::BadgeError);
+                            m_thumb->setToolTip(QStringLiteral(
+                                "无法生成封面：缺少文件访问权限，点击播放可重新授权"));
+                        }
+                        if (m_playButton) {
+                            m_playButton->setToolTipText(QStringLiteral(
+                                "无法读取视频：需要授权访问该文件，点击播放可重新授权"));
+                        }
+                    },
+                    this);
             }
         }
         contentLayout()->addWidget(body);

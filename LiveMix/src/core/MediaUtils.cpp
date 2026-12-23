@@ -6,6 +6,12 @@
 #include <QFileInfo>
 #include <QTextStream>
 
+#ifndef Q_OS_WIN
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace MediaUtils {
 
 QString formatDuration(qint64 milliseconds)
@@ -127,6 +133,53 @@ QString sanitizeFileComponent(const QString &value, int maxLength)
         result = QStringLiteral("recording");
     }
     return result.left(qMax(1, maxLength));
+}
+
+ReadAccess probeReadAccess(const QString &path)
+{
+    if (path.isEmpty()) {
+        return ReadAccess::NotFound;
+    }
+    const QFileInfo info(path);
+    if (!info.exists() || !info.isFile()) {
+        return ReadAccess::NotFound;
+    }
+#ifdef Q_OS_WIN
+    QFile file(path);
+    if (file.open(QIODevice::ReadOnly)) {
+        file.close();
+        return ReadAccess::Readable;
+    }
+    return file.error() == QFileDevice::PermissionsError ? ReadAccess::PermissionDenied
+                                                         : ReadAccess::Failed;
+#else
+    const QByteArray encoded = QFile::encodeName(path);
+    const int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ::close(fd);
+        return ReadAccess::Readable;
+    }
+    if (errno == EPERM || errno == EACCES) {
+        return ReadAccess::PermissionDenied;
+    }
+    if (errno == ENOENT || errno == ENOTDIR) {
+        return ReadAccess::NotFound;
+    }
+    return ReadAccess::Failed;
+#endif
+}
+
+bool isPermissionErrorMessage(const QString &message)
+{
+    const QString text = message.toLower();
+    return text.contains(QLatin1String("operation not permitted"))
+        || text.contains(QLatin1String("permission denied"))
+        || text.contains(QLatin1String("access denied"))
+        || text.contains(QLatin1String("not authorized"))
+        || text.contains(QStringLiteral("拒绝访问"))
+        || text.contains(QStringLiteral("权限不足"))
+        || text.contains(QStringLiteral("无权限"))
+        || text.contains(QStringLiteral("不允许"));
 }
 
 } // namespace MediaUtils

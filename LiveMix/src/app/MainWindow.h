@@ -102,6 +102,11 @@ private:
                            const QString &promptLabel,
                            int targetClipCount = -1);
     void openVideoPreview(qint64 sourceId);
+    // 本地视频预览统一入口：先做只读访问探测（触发 macOS 原生授权确认），
+    // 被拒绝时展示权限引导弹窗。
+    void openVideoPreviewPath(const QString &title, const QString &filePath);
+    void showMediaAccessDialog(const QString &title, const QString &filePath);
+    bool openFullDiskAccessSettings();
     // 草稿导出前解析草稿输出目录：未配置时重新自动探测，
     // 仍找不到则引导用户到「设置 → 存储与输出」配置。
     QString resolveDraftDirectoryForExport();
