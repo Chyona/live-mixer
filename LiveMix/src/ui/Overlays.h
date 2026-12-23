@@ -4,6 +4,7 @@
 
 #include <QPointer>
 #include <QPixmap>
+#include <QRect>
 #include <QWidget>
 
 class QHBoxLayout;
@@ -12,7 +13,6 @@ class QPropertyAnimation;
 class QShortcut;
 class QTextEdit;
 class QVBoxLayout;
-class QWindow;
 
 class ModalCard : public QWidget
 {
@@ -35,10 +35,13 @@ public:
     void setExpanded(bool expanded);
     bool isExpanded() const { return m_expanded; }
     int preferredWidth() const { return m_preferredWidth; }
-    // 收起时先通知模态层；宿主窗口正在执行原生全屏退出动画时，由模态层
+    // 收起时先通知模态层；全屏窗口正在执行原生退出动画时，由模态层
     // 延迟布局还原，等窗口真正退出全屏后再调用 completeDeferredCollapse()。
     void beginDeferredCollapse();
     void completeDeferredCollapse();
+    // 全屏窗口原生进入/退出动画期间冻结内容刷新（视频预览显示静态帧），
+    // 避免转场动画期间持续绘制导致掉帧和系统快照不一致。
+    virtual void setFullscreenTransitionFrozen(bool frozen);
 
 signals:
     void closeRequested();
@@ -59,7 +62,7 @@ private:
     bool m_expanded = false;
     // 收起流程已开始但 expansionChanged(false) 尚未应用。
     bool m_collapsePending = false;
-    // 模态层要求等待宿主窗口退出原生全屏后再应用收起布局。
+    // 模态层要求等待全屏窗口退出原生全屏后再应用收起布局。
     bool m_deferredCollapse = false;
 };
 
@@ -79,12 +82,16 @@ class ModalOverlay : public QWidget
 
 public:
     explicit ModalOverlay(QWidget *host);
+    ~ModalOverlay() override;
 
     void showModal(ModalCard *card);
     void closeModal();
     // 弹窗内容动态变化（如显示视频预览）后，重新计算高度并居中。
     void relayout();
-    bool isOpen() const { return !m_card.isNull() && isVisible(); }
+    bool isOpen() const
+    {
+        return !m_card.isNull() && (isVisible() || !m_fullscreenWindow.isNull());
+    }
 
 signals:
     void closed();
@@ -95,18 +102,20 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    enum class FullscreenPhase { None, Entering, Entered, Exiting };
+
     void refreshBackdrop();
     void centerCard();
     void applyExpandedState(bool expanded);
-    void leaveHostFullScreen();
-    void requestHostFullScreen();
-    void requestHostRestore();
-    // 监听宿主顶层窗口的原生状态变化通知，在过渡真正结束后再校准状态。
-    void watchHostWindow(QWidget *top);
-    void handleHostWindowStateChanged(Qt::WindowStates reportedState);
-    // 兜底复查：仅作最后保障，不在原生过渡动画期间重复发起切换。
-    void scheduleHostStateCheck(bool wantFullScreen, int generation);
-    // 宿主窗口真正退出全屏后，再还原弹窗/预览卡片的普通布局。
+    // 全屏预览运行在独立的、不透明顶层窗口里，通过窗口几何动画从卡片
+    // 原始位置放大/缩回，不触发 macOS 原生全屏的 Space 切换。
+    void enterFullscreen();
+    void startFullscreenAnimation(bool entering);
+    void stopFullscreenAnimation();
+    void completeEnterFullscreen();
+    void completeExitFullscreen();
+    void restoreCardToOverlay();
+    void finalizeClose();
     void finishPendingCollapse();
     void dismiss();
 
@@ -114,20 +123,19 @@ private:
     QPointer<QPropertyAnimation> m_slideAnimation;
     QPixmap m_backdrop;
     QShortcut *m_escape = nullptr;
-    // 记录进入全屏前的窗口状态，退出全屏/关闭预览时恢复。
-    bool m_hostEnteredFullScreen = false;
-    bool m_restoreMaximized = false;
-    // 期望宿主窗口是否保持系统全屏（卡片展开时为 true）。
-    bool m_hostWantFullScreen = false;
-    // 已请求退出系统全屏，正在等待原生过渡完成。
-    bool m_hostRestoreInProgress = false;
-    // 卡片已收起，但布局还原被延迟到宿主窗口真正退出全屏之后。
+    // 卡片已收起，但布局还原被延迟到全屏窗口真正退出全屏之后。
     bool m_pendingCollapse = false;
-    // 递增令牌用于取消过期的状态复查回调。
-    int m_hostStateGeneration = 0;
-    int m_hostRetryCount = 0;
-    // 宿主顶层窗口的 QWindow 句柄，用于接收原生状态切换完成事件。
-    QPointer<QWindow> m_hostWindow;
+    // 关闭请求发生在全屏切换过程中：等原生动画结束后再销毁窗口。
+    bool m_closeAfterFullscreenExit = false;
+    QPointer<QWidget> m_fullscreenWindow;
+    QPointer<QPropertyAnimation> m_fullscreenAnimation;
+    QRect m_fullscreenStartRect;
+    QRect m_fullscreenEndRect;
+    FullscreenPhase m_fullscreenPhase = FullscreenPhase::None;
+    // 递增令牌用于取消过期的过渡回调。
+    int m_transitionGeneration = 0;
+    // 宿主窗口尺寸变化后延迟刷新模糊背景，避免拉伸旧快照出现残影。
+    int m_backdropGeneration = 0;
 };
 
 class FullscreenEditor : public QWidget
