@@ -2,8 +2,9 @@
 #
 # LiveMix Studio — macOS 本地测试数据清理脚本。
 #
-# 只清理开发/测试运行客户端过程中产生的本地数据与缓存，让下一次启动等同于
-# 新用户首次安装；不处理应用包、构建产物或安装包。录制视频和用户成片始终保留。
+# 只清理开发/测试运行客户端过程中产生的本地数据与缓存，并删除项目 build 目录中
+# 编译生成的开发版 LiveMixStudio.app，让下一次启动等同于新用户首次安装；
+# 不处理 /Applications 中安装的应用包或 dist 安装包。录制视频和用户成片始终保留。
 #
 # Examples:
 #   ./scripts/clean-client.sh
@@ -27,7 +28,9 @@ LiveMix Studio 本地测试数据清理脚本（macOS）
   默认（与 --keep-data 效果相同）清理应用运行数据，并保留本地数据：
   1. 应用运行数据：缓存、日志、偏好设置、开机启动项、已保存窗口状态、
      更新临时文件
-  2. 本地数据（数据库、配置、设备标识、历史记录）默认保留；传入
+  2. 编译产物：项目 build 目录下编译生成的开发版 LiveMixStudio.app
+     （build、build-dmg 等构建目录中的 app 包）
+  3. 本地数据（数据库、配置、设备标识、历史记录）默认保留；传入
      --clean-data 时一并清理，执行前会提示确认
 
 录制视频与用户成片（Recordings、Exports、口播成片、数字人口播、混剪成片、
@@ -91,6 +94,8 @@ done
 [ "$(uname -s)" = "Darwin" ] || fail "本脚本仅支持 macOS。"
 
 HOME_DIR="${HOME:?HOME 未设置}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 APP_SUPPORT_PARENT="$HOME_DIR/Library/Application Support/LiveMix"
 APP_SUPPORT_DIR="$APP_SUPPORT_PARENT/LiveMix Studio"
@@ -173,6 +178,20 @@ done < <(
         \( -name 'livemix-update-*' -o -name 'livemix-mount-*' \) \
         2>/dev/null
 )
+
+# 编译产物：项目 build*/ 目录下编译生成的开发版应用包（始终清理）
+APP_BUNDLE_TARGETS=()
+for build_dir in "$PROJECT_ROOT"/build "$PROJECT_ROOT"/build-*; do
+    [ -d "$build_dir" ] || continue
+    for app in \
+        "$build_dir/LiveMixStudio.app" \
+        "$build_dir/Debug/LiveMixStudio.app" \
+        "$build_dir/Release/LiveMixStudio.app"; do
+        if path_exists "$app"; then
+            APP_BUNDLE_TARGETS+=("$app")
+        fi
+    done
+done
 
 # 本地数据：全新安装测试必须删除，否则会带上旧用户的数据库/配置/设备标识
 DATA_TARGETS=()
@@ -258,6 +277,13 @@ if [ "${#STATE_TARGETS[@]}" -eq 0 ] && [ "${#TEMP_TARGETS[@]}" -eq 0 ]; then
     printf '  （无）\n'
 fi
 
+printf ' [编译产物]\n'
+if [ "${#APP_BUNDLE_TARGETS[@]}" -gt 0 ]; then
+    print_paths "${APP_BUNDLE_TARGETS[@]}"
+else
+    printf '  （无）\n'
+fi
+
 printf ' [本地数据]\n'
 if [ "$KEEP_DATA" -eq 1 ]; then
     printf '  默认保留（数据库、配置、设备标识、历史记录）；使用 --clean-data 可一并清理\n'
@@ -337,6 +363,15 @@ if [ "${#TEMP_TARGETS[@]}" -gt 0 ]; then
     done
 fi
 if [ "${#STATE_TARGETS[@]}" -eq 0 ] && [ "${#TEMP_TARGETS[@]}" -eq 0 ]; then
+    printf '  无需清理\n'
+fi
+
+info "清理编译产物"
+if [ "${#APP_BUNDLE_TARGETS[@]}" -gt 0 ]; then
+    for path in "${APP_BUNDLE_TARGETS[@]}"; do
+        remove_path "$path" || true
+    done
+else
     printf '  无需清理\n'
 fi
 
