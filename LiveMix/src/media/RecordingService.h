@@ -24,6 +24,9 @@ public:
     struct StartResult
     {
         bool ok = false;
+        // 同地址任务已在进行中时不重复创建，duplicate=true 且 error 为提示文案；
+        // 此时 sourceId（录制/下载中）或 pendingId（探测/解析中）指向已有任务。
+        bool duplicate = false;
         qint64 sourceId = -1;
         qint64 sessionId = -1;
         // 异步开始流程（链接探测 / 直播间解析）的临时任务 ID。
@@ -66,6 +69,10 @@ private:
     struct BilibiliResolve;
 
     Job *findJob(qint64 sourceId) const;
+    // 同地址的录制/下载/探测/解析任务已在执行时返回 true，
+    // 并通过 sourceId / pendingId 返回已有任务 ID。
+    bool hasActiveDuplicate(const QString &sourceUri, qint64 *sourceId,
+                            qint64 *pendingId) const;
 
     // 先探测链接内容：mp4 直链走下载，其余交给 ffmpeg 录制。
     void beginLinkProbe(const QString &uri, const QString &title, qint64 pendingId);
@@ -124,12 +131,15 @@ private:
     // inputUri：实际交给 ffmpeg 的流地址（抖音/快手/B站等解析结果）；为空时使用 sourceUri。
     // pendingId：异步开始流程的占位任务 ID；同步调用时为 -1。
     // userAgent / referer：平台 CDN 校验请求头时传给 ffmpeg 的 HTTP 头；为空时不添加。
+    // requestedUri：用户最初输入的地址；抖音短链解析后 sourceUri 变为规范房间地址，
+    // 去重时仍需匹配原始短链，为空时与 sourceUri 相同。
     StartResult startStreamRecording(const QString &sourceUri, const QString &title,
                                      bool forceHls = false,
                                      const QString &inputUri = QString(),
                                      qint64 pendingId = -1,
                                      const QString &userAgent = QString(),
-                                     const QString &referer = QString());
+                                     const QString &referer = QString(),
+                                     const QString &requestedUri = QString());
     void startDownloadJob(const QString &sourceUri, const QString &title,
                           qint64 pendingId = -1);
     void handleDownloadReadyRead(Job *job);

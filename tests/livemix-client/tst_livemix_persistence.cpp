@@ -30,6 +30,7 @@
 #include "core/ServiceEndpoints.h"
 #include "data/ClipTypes.h"
 #include "data/MediaRepository.h"
+#include "media/RecordingService.h"
 #include "model/PromptCatalog.h"
 
 #include "TestIdentity.h"
@@ -216,6 +217,7 @@ private slots:
     void repositoryOldSchemaMigration();
     void repositoryConcurrentOpenAndPersistence();
     void repositoryConcurrentReadWrite();
+    void recordingServiceRejectsDuplicateUri();
 
 private:
     QString m_envOrig;
@@ -1766,6 +1768,81 @@ void TestLiveMixPersistence::repositoryConcurrentReadWrite()
         QVERIFY(!source.title.isEmpty());
         QVERIFY(source.isReady());
     }
+}
+
+void TestLiveMixPersistence::recordingServiceRejectsDuplicateUri()
+{
+#ifdef Q_OS_WIN
+    QSKIP("依赖 POSIX shell 脚本模拟 ffmpeg");
+#endif
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString binDir = dir.filePath(QStringLiteral("bin"));
+    QVERIFY(QDir().mkpath(binDir));
+    for (const QString &name : { QStringLiteral("ffmpeg"), QStringLiteral("ffprobe") }) {
+        const QString path = QDir(binDir).filePath(name);
+        QVERIFY(writeFile(path, "#!/bin/sh\nexit 0\n"));
+        QVERIFY(QFile::setPermissions(
+            path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    EnvGuard guard("LIVEMIX_FFMPEG_DIR");
+    guard.set(binDir.toUtf8());
+
+    ConfigStore store(dir.filePath(QStringLiteral("config.json")));
+    AppConfig cfg = ConfigStore::defaults();
+    cfg.storage.recordingDir = dir.filePath(QStringLiteral("recordings"));
+    cfg.recording.ffmpegPath.clear();
+    store.setConfig(cfg);
+
+    MediaRepository repo(dir.filePath(QStringLiteral("media.db")));
+    QString error;
+    QVERIFY2(repo.open(&error), qPrintable(error));
+
+    RecordingService service(&store, &repo);
+
+    // 探测中的同地址再次添加：返回已有 pendingId，不发起第二个任务。
+    const QString probeUri = QStringLiteral("http://127.0.0.1:9/live/stream.m3u8");
+    const RecordingService::StartResult first =
+        service.startOnlineRecording(probeUri, QStringLiteral("首次"));
+    QVERIFY2(first.ok, qPrintable(first.error));
+    QVERIFY(first.pendingId >= 0);
+    const RecordingService::StartResult duplicatePending =
+        service.startOnlineRecording(probeUri + QStringLiteral("  "),
+                                     QStringLiteral("重复"));
+    QVERIFY(!duplicatePending.ok);
+    QVERIFY(duplicatePending.duplicate);
+    QCOMPARE(duplicatePending.pendingId, first.pendingId);
+    QVERIFY(duplicatePending.error.contains(QStringLiteral("请勿重复添加")));
+
+    // 不同地址不受影响。
+    const RecordingService::StartResult other =
+        service.startOnlineRecording(QStringLiteral("http://127.0.0.1:9/live/other.m3u8"));
+    QVERIFY2(other.ok, qPrintable(other.error));
+    QVERIFY(!other.duplicate);
+    QVERIFY(other.pendingId != first.pendingId);
+
+    // 已开始的录制任务同样不允许重复添加。
+    const QString rtmpUri = QStringLiteral("rtmp://127.0.0.1:1935/live/demo");
+    const RecordingService::StartResult job =
+        service.startOnlineRecording(rtmpUri, QStringLiteral("直播"));
+    QVERIFY2(job.ok, qPrintable(job.error));
+    QVERIFY(job.sourceId >= 0);
+    const RecordingService::StartResult duplicateJob =
+        service.startOnlineRecording(rtmpUri);
+    QVERIFY(!duplicateJob.ok);
+    QVERIFY(duplicateJob.duplicate);
+    QCOMPARE(duplicateJob.sourceId, job.sourceId);
+    QCOMPARE(duplicateJob.pendingId, -1);
+    QCOMPARE(repo.sources(&error).size(), 1);
+    QVERIFY(error.isEmpty());
+
+    service.stopAllAndWait(3000);
+    // 任务结束后同一地址可以再次录制（历史素材不参与去重）。
+    const RecordingService::StartResult again = service.startOnlineRecording(rtmpUri);
+    QVERIFY2(again.ok, qPrintable(again.error));
+    QVERIFY(!again.duplicate);
+    QVERIFY(again.sourceId != job.sourceId);
+    service.stopAllAndWait(3000);
 }
 
 int main(int argc, char **argv)
