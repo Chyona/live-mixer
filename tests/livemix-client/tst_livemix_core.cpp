@@ -151,6 +151,12 @@ void TestLiveMixCore::asrVerboseJsonParsesSegmentsWordsAndMetadata()
                 "speaker_id": 2,
                 "confidence": "0.85"
             },
+            {
+                "text": "第三句。",
+                "start": 2.5,
+                "end": 3.0,
+                "additions": {"speaker": "3"}
+            },
             {"text": "", "start": 0.0, "end": 1.0},
             {"text": "无效时间", "start": 3.0, "end": 2.0}
         ]
@@ -159,7 +165,7 @@ void TestLiveMixCore::asrVerboseJsonParsesSegmentsWordsAndMetadata()
     const AsrTranscript transcript = AsrTranscript::fromOpenAiVerboseJson(json);
     QVERIFY(!transcript.isEmpty());
     QCOMPARE(transcript.text, QStringLiteral("你好世界。第二句。"));
-    QCOMPARE(transcript.utterances.size(), 2);
+    QCOMPARE(transcript.utterances.size(), 3);
 
     const AsrUtterance &first = transcript.utterances.at(0);
     QCOMPARE(first.text, QStringLiteral("你好世界。"));
@@ -180,9 +186,30 @@ void TestLiveMixCore::asrVerboseJsonParsesSegmentsWordsAndMetadata()
     QCOMPARE(second.confidence, 85.0);
     QVERIFY(second.words.isEmpty());
 
-    QCOMPARE(transcript.durationMs(), qint64(2500));
-    QCOMPARE(transcript.speakerCount(), 2);
+    // 火山原始结构把说话人放在 additions.speaker。
+    const AsrUtterance &third = transcript.utterances.at(2);
+    QCOMPARE(third.text, QStringLiteral("第三句。"));
+    QCOMPARE(third.speaker, QStringLiteral("3"));
+    QCOMPARE(third.confidence, -1.0);
+
+    QCOMPARE(transcript.durationMs(), qint64(3000));
+    QCOMPARE(transcript.speakerCount(), 3);
     QCOMPARE(transcript.averageConfidence(), 87.5);
+
+    // 少数返回把说话人包成对象，也提取编号 / 标签。
+    const QJsonObject objectSpeaker = QJsonDocument::fromJson(R"({
+        "text": "对象说话人。",
+        "segments": [{
+            "text": "对象说话人。",
+            "start": 0.0,
+            "end": 1.0,
+            "speaker": {"id": "4"}
+        }]
+    })").object();
+    const AsrTranscript objectTranscript =
+        AsrTranscript::fromOpenAiVerboseJson(objectSpeaker);
+    QCOMPARE(objectTranscript.utterances.size(), 1);
+    QCOMPARE(objectTranscript.utterances.first().speaker, QStringLiteral("4"));
 }
 
 void TestLiveMixCore::asrVerboseJsonFallsBackToWholeText()

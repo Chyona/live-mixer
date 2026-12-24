@@ -4265,9 +4265,10 @@ QString LiveClipService::sourceFingerprint(const QString &inputPath) const
 {
     // 文件大小 + 修改时间足以识别“同一个源文件”，避免修改文件后误用旧缓存。
     // 版本号参与指纹：字幕改用词级时间线后，旧缓存里的 utterances 没有 words，
-    // 必须让它失效并重新识别一次，否则成片仍会按字符占比分摊时间。
+    // 必须让它失效并重新识别一次，否则成片仍会按字符占比分摊时间；
+    // asr-v4 补齐说话人字段解析（含 additions.speaker），旧缓存同样失效重识别。
     const QFileInfo info(inputPath);
-    const QString cacheVersion = QStringLiteral("asr-v3");
+    const QString cacheVersion = QStringLiteral("asr-v4");
     return QStringLiteral("%1:%2:%3")
         .arg(cacheVersion)
         .arg(info.size())
