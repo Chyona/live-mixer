@@ -71,6 +71,9 @@ private:
     void buildPages();
     void wireSignals();
     void buildOverlays();
+    // preserveScroll：保留目标页面当前滚动位置（例如从结果页返回视频库），
+    // 普通导航仍回到页面顶部。
+    void navigateToPage(const QString &pageId, bool preserveScroll);
     void createResizeHandles();
     void updateResizeHandles();
     void applyWindowState();
