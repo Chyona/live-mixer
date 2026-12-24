@@ -1008,6 +1008,9 @@ struct RecordingService::Job
     Mode mode = Mode::Stream;
     qint64 sourceId = -1;
     qint64 sessionId = -1;
+    // 落库的源地址，以及用户最初输入的地址（抖音短链解析后两者可能不同）。
+    QString sourceUri;
+    QString requestedUri;
     QString title;
     QString outputDir;
     QString outputPath;
@@ -1074,6 +1077,16 @@ RecordingService::StartResult RecordingService::startOnlineRecording(
     }
     if (!m_configStore) {
         result.error = QStringLiteral("配置未加载，无法开始录制。");
+        return result;
+    }
+
+    qint64 duplicateSourceId = -1;
+    qint64 duplicatePendingId = -1;
+    if (hasActiveDuplicate(sourceUri, &duplicateSourceId, &duplicatePendingId)) {
+        result.duplicate = true;
+        result.sourceId = duplicateSourceId;
+        result.pendingId = duplicatePendingId;
+        result.error = QStringLiteral("该地址已在录制或下载中，请勿重复添加。");
         return result;
     }
 
@@ -1266,13 +1279,15 @@ void RecordingService::finishLinkProbe(Probe *probe, bool timedOut)
     const StartResult result =
         startStreamRecording(uri, title, forceHls, QString(), pendingId);
     if (!result.ok) {
-        Telemetry::reportRuntimeError(
-            QStringLiteral("recording"), result.error,
-            QStringLiteral("pendingId=%1; title=%2; uri=%3")
-                .arg(pendingId)
-                .arg(title)
-                .arg(QUrl(uri).adjusted(QUrl::RemoveQuery | QUrl::RemoveUserInfo).toString()),
-            QString::number(pendingId), QStringLiteral("start_stream"));
+        if (!result.duplicate) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("recording"), result.error,
+                QStringLiteral("pendingId=%1; title=%2; uri=%3")
+                    .arg(pendingId)
+                    .arg(title)
+                    .arg(QUrl(uri).adjusted(QUrl::RemoveQuery | QUrl::RemoveUserInfo).toString()),
+                QString::number(pendingId), QStringLiteral("start_stream"));
+        }
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -1563,6 +1578,7 @@ void RecordingService::finishDouyinStreamProbe(DouyinResolve *resolve, bool time
     const QString streamUri = resolve->streamUri;
     const QString streamKind = resolve->streamKind;
     const qint64 pendingId = resolve->pendingId;
+    const QString requestedUri = resolve->pageUri;
     m_douyinResolves.remove(resolve);
     delete resolve;
 
@@ -1570,18 +1586,21 @@ void RecordingService::finishDouyinStreamProbe(DouyinResolve *resolve, bool time
                              .arg(roomId, streamKind);
     const QString resolvedTitle =
         title.isEmpty() ? QStringLiteral("抖音直播 %1").arg(roomId) : title;
-    const StartResult result =
-        startStreamRecording(roomUri, resolvedTitle, false, streamUri, pendingId);
+    const StartResult result = startStreamRecording(
+        roomUri, resolvedTitle, false, streamUri, pendingId, QString(), QString(),
+        requestedUri);
     if (!result.ok) {
-        Telemetry::reportRuntimeError(
-            QStringLiteral("recording"), result.error,
-            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; roomId=%4; streamKind=%5")
-                .arg(pendingId)
-                .arg(resolvedTitle)
-                .arg(roomUri)
-                .arg(roomId)
-                .arg(streamKind),
-            QString::number(pendingId), QStringLiteral("start_stream"));
+        if (!result.duplicate) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("recording"), result.error,
+                QStringLiteral("pendingId=%1; title=%2; pageUri=%3; roomId=%4; streamKind=%5")
+                    .arg(pendingId)
+                    .arg(resolvedTitle)
+                    .arg(roomUri)
+                    .arg(roomId)
+                    .arg(streamKind),
+                QString::number(pendingId), QStringLiteral("start_stream"));
+        }
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -1970,15 +1989,17 @@ void RecordingService::finishWechatChannelsStreamProbe(
         pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
         pendingId);
     if (!result.ok) {
-        Telemetry::reportRuntimeError(
-            QStringLiteral("recording"), result.error,
-            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; exportId=%4; streamKind=%5")
-                .arg(pendingId)
-                .arg(resolvedTitle)
-                .arg(pageUri)
-                .arg(exportId)
-                .arg(streamKind),
-            QString::number(pendingId), QStringLiteral("start_stream"));
+        if (!result.duplicate) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("recording"), result.error,
+                QStringLiteral("pendingId=%1; title=%2; pageUri=%3; exportId=%4; streamKind=%5")
+                    .arg(pendingId)
+                    .arg(resolvedTitle)
+                    .arg(pageUri)
+                    .arg(exportId)
+                    .arg(streamKind),
+                QString::number(pendingId), QStringLiteral("start_stream"));
+        }
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -2403,15 +2424,17 @@ void RecordingService::finishKuaishouStreamProbe(KuaishouResolve *resolve,
         pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
         pendingId);
     if (!result.ok) {
-        Telemetry::reportRuntimeError(
-            QStringLiteral("recording"), result.error,
-            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; userId=%4; streamKind=%5")
-                .arg(pendingId)
-                .arg(resolvedTitle)
-                .arg(pageUri)
-                .arg(userId)
-                .arg(streamKind),
-            QString::number(pendingId), QStringLiteral("start_stream"));
+        if (!result.duplicate) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("recording"), result.error,
+                QStringLiteral("pendingId=%1; title=%2; pageUri=%3; userId=%4; streamKind=%5")
+                    .arg(pendingId)
+                    .arg(resolvedTitle)
+                    .arg(pageUri)
+                    .arg(userId)
+                    .arg(streamKind),
+                QString::number(pendingId), QStringLiteral("start_stream"));
+        }
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -2946,15 +2969,17 @@ void RecordingService::finishBilibiliStreamProbe(BilibiliResolve *resolve,
         pageUri, resolvedTitle, streamKind == QLatin1String("hls"), streamUri,
         pendingId, browserUserAgent(), QStringLiteral("https://live.bilibili.com/"));
     if (!result.ok) {
-        Telemetry::reportRuntimeError(
-            QStringLiteral("recording"), result.error,
-            QStringLiteral("pendingId=%1; title=%2; pageUri=%3; roomId=%4; streamKind=%5")
-                .arg(pendingId)
-                .arg(resolvedTitle)
-                .arg(pageUri)
-                .arg(roomId)
-                .arg(streamKind),
-            QString::number(pendingId), QStringLiteral("start_stream"));
+        if (!result.duplicate) {
+            Telemetry::reportRuntimeError(
+                QStringLiteral("recording"), result.error,
+                QStringLiteral("pendingId=%1; title=%2; pageUri=%3; roomId=%4; streamKind=%5")
+                    .arg(pendingId)
+                    .arg(resolvedTitle)
+                    .arg(pageUri)
+                    .arg(roomId)
+                    .arg(streamKind),
+                QString::number(pendingId), QStringLiteral("start_stream"));
+        }
         emit recordingFinished(-1, pendingId, false, result.error);
     }
 }
@@ -3032,7 +3057,7 @@ void RecordingService::abortPendingBilibiliResolves()
 RecordingService::StartResult RecordingService::startStreamRecording(
     const QString &sourceUri, const QString &title, bool forceHls,
     const QString &inputUri, qint64 pendingId, const QString &userAgent,
-    const QString &referer)
+    const QString &referer, const QString &requestedUri)
 {
     StartResult result;
     if (!m_repository || !m_repository->isOpen()) {
@@ -3041,6 +3066,18 @@ RecordingService::StartResult RecordingService::startStreamRecording(
     }
     if (!m_configStore) {
         result.error = QStringLiteral("配置未加载，无法开始录制。");
+        return result;
+    }
+
+    // 解析/探测完成后可能收敛到与已有任务相同的规范地址（如抖音短链与
+    // 直播间页地址），落库前再检查一次，避免创建第二个录制任务。
+    qint64 duplicateSourceId = -1;
+    qint64 duplicatePendingId = -1;
+    if (hasActiveDuplicate(sourceUri, &duplicateSourceId, &duplicatePendingId)) {
+        result.duplicate = true;
+        result.sourceId = duplicateSourceId;
+        result.pendingId = duplicatePendingId;
+        result.error = QStringLiteral("该地址已在录制或下载中，请勿重复添加。");
         return result;
     }
 
@@ -3090,6 +3127,9 @@ RecordingService::StartResult RecordingService::startStreamRecording(
     job->mode = Job::Mode::Stream;
     job->sourceId = handle.sourceId;
     job->sessionId = handle.sessionId;
+    job->sourceUri = sourceUri;
+    job->requestedUri =
+        requestedUri.trimmed().isEmpty() ? sourceUri : requestedUri.trimmed();
     job->title = resolvedTitle;
     job->outputDir = outputDir;
     job->outputPath = playlistPath;
@@ -3256,6 +3296,8 @@ void RecordingService::startDownloadJob(const QString &sourceUri, const QString 
     job->mode = Job::Mode::Download;
     job->sourceId = handle.sourceId;
     job->sessionId = handle.sessionId;
+    job->sourceUri = sourceUri;
+    job->requestedUri = sourceUri;
     job->title = resolvedTitle;
     job->outputDir = outputDir;
     job->outputPath = finalPath;
@@ -3692,6 +3734,70 @@ void RecordingService::shutdown()
 RecordingService::Job *RecordingService::findJob(qint64 sourceId) const
 {
     return m_jobs.value(sourceId, nullptr);
+}
+
+bool RecordingService::hasActiveDuplicate(const QString &sourceUri,
+                                          qint64 *sourceId, qint64 *pendingId) const
+{
+    const QString target = sourceUri.trimmed();
+    const auto matches = [&target](const QString &uri) {
+        return !uri.isEmpty() && uri.trimmed() == target;
+    };
+
+    for (auto it = m_jobs.constBegin(); it != m_jobs.constEnd(); ++it) {
+        const Job *job = it.value();
+        if (!job) {
+            continue;
+        }
+        if (matches(job->sourceUri) || matches(job->requestedUri)) {
+            if (sourceId) {
+                *sourceId = job->sourceId;
+            }
+            return true;
+        }
+    }
+
+    for (const Probe *probe : m_probes) {
+        if (probe && matches(probe->uri)) {
+            if (pendingId) {
+                *pendingId = probe->pendingId;
+            }
+            return true;
+        }
+    }
+    for (const DouyinResolve *resolve : m_douyinResolves) {
+        if (resolve && matches(resolve->pageUri)) {
+            if (pendingId) {
+                *pendingId = resolve->pendingId;
+            }
+            return true;
+        }
+    }
+    for (const WechatChannelsResolve *resolve : m_wechatChannelsResolves) {
+        if (resolve && matches(resolve->pageUri)) {
+            if (pendingId) {
+                *pendingId = resolve->pendingId;
+            }
+            return true;
+        }
+    }
+    for (const KuaishouResolve *resolve : m_kuaishouResolves) {
+        if (resolve && matches(resolve->pageUri)) {
+            if (pendingId) {
+                *pendingId = resolve->pendingId;
+            }
+            return true;
+        }
+    }
+    for (const BilibiliResolve *resolve : m_bilibiliResolves) {
+        if (resolve && matches(resolve->pageUri)) {
+            if (pendingId) {
+                *pendingId = resolve->pendingId;
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 void RecordingService::handleStandardOutput(Job *job)

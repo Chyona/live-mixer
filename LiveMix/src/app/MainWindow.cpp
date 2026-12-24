@@ -1889,6 +1889,11 @@ bool MainWindow::startOnlineRecording(const QString &uri, const QString &title)
         return false;
     }
     const RecordingService::StartResult result = m_recording->startOnlineRecording(uri, title);
+    if (result.duplicate) {
+        // 同地址任务已在进行中：不重复录制，保留弹窗让用户修改或取消。
+        showToast(result.error);
+        return false;
+    }
     if (!result.ok) {
         const QUrl parsed(uri);
         const QString safeUri = parsed.isValid()

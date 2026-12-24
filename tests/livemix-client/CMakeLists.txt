@@ -35,6 +35,19 @@ foreach(_moc_service IN LISTS LIVEMIX_MOC_SERVICES)
     set(LIVEMIX_MOC_${_moc_service} "${_moc_out}")
 endforeach()
 
+# RecordingService.h 含 Q_OBJECT，沿用同样的手动 moc 方式。
+set_source_files_properties(
+    "${LIVEMIX_SRC}/media/RecordingService.cpp"
+    PROPERTIES SKIP_AUTOMOC TRUE)
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/moc_RecordingService.cpp"
+    COMMAND Qt6::moc -I "${LIVEMIX_SRC}"
+            -o "${CMAKE_CURRENT_BINARY_DIR}/moc_RecordingService.cpp"
+            "${LIVEMIX_SRC}/media/RecordingService.h"
+    DEPENDS "${LIVEMIX_SRC}/media/RecordingService.h" Qt6::moc)
+set(LIVEMIX_MOC_RecordingService
+    "${CMAKE_CURRENT_BINARY_DIR}/moc_RecordingService.cpp")
+
 set(LIVEMIX_CORE_SOURCES
     ${LIVEMIX_SRC}/data/ClipTypes.cpp
     ${LIVEMIX_SRC}/data/LlmModels.cpp
@@ -82,8 +95,12 @@ add_executable(tst_livemix_persistence
     ${LIVEMIX_SRC}/services/TelemetryService.cpp
     ${LIVEMIX_SRC}/data/ClipTypes.cpp
     ${LIVEMIX_SRC}/data/MediaRepository.cpp
+    ${LIVEMIX_SRC}/media/FfmpegLocator.cpp
+    ${LIVEMIX_SRC}/media/MediaProbe.cpp
+    ${LIVEMIX_SRC}/media/RecordingService.cpp
     ${LIVEMIX_SRC}/model/PromptCatalog.cpp
     ${LIVEMIX_MOC_BackendConnectivity}
+    ${LIVEMIX_MOC_RecordingService}
 )
 target_include_directories(tst_livemix_persistence PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_persistence PRIVATE
