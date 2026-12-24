@@ -1481,8 +1481,10 @@ void MainWindow::wireSignals()
                 showToast(toastText);
             });
 
-    connect(m_results, &ResultsPage::backRequested, this,
-            [this] { navigateTo(QStringLiteral("material")); });
+    connect(m_results, &ResultsPage::backRequested, this, [this] {
+        // 从结果页返回时保留视频库进入前的滚动位置，直播素材较多时可直接回到原卡片。
+        navigateToPage(QStringLiteral("material"), true);
+    });
     connect(m_results, &ResultsPage::restartRequested, this, [this] {
         openStartPipeline(m_resultsSourceId >= 0 ? m_resultsSourceId : m_lastSourceId);
     });
@@ -1615,20 +1617,27 @@ void MainWindow::buildOverlays()
 
 void MainWindow::navigateTo(const QString &pageId)
 {
+    navigateToPage(pageId, false);
+}
+
+void MainWindow::navigateToPage(const QString &pageId, bool preserveScroll)
+{
     if (!m_pageIndexes.contains(pageId)) {
         return;
     }
     const int index = m_pageIndexes.value(pageId);
     m_stack->setCurrentIndex(index);
-    if (auto *page = qobject_cast<Page *>(m_stack->widget(index))) {
-        page->scrollToTop();
+    if (!preserveScroll) {
+        if (auto *page = qobject_cast<Page *>(m_stack->widget(index))) {
+            page->scrollToTop();
+        }
     }
     if (pageId == QLatin1String("tasks")) {
         refreshTasks();
     } else if (pageId == QLatin1String("material")) {
         // 草稿数量会随成片任务变化，进入视频库时重新读取以更新卡片入口。
-        // 页面已先滚到顶部，这里不恢复旧位置。
-        refreshMaterialLibrary(false);
+        // 从结果页返回时恢复进入前的滚动位置；普通入口仍回到顶部。
+        refreshMaterialLibrary(preserveScroll);
     }
 
     static const QSet<QString> primaryPages = {
