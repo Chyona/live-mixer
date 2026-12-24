@@ -510,10 +510,12 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
 
     auto *apiInput = new InputField(servicePane.content);
     apiInput->setText(config.service.apiUrl);
+    // 服务地址由官方统一提供，暂不支持用户修改。
+    apiInput->setReadOnly(true);
     auto *apiField = makeField(
         QStringLiteral("API 地址（OpenAI 兼容）"), apiInput,
-        QStringLiteral("该网关已聚合 ASR 语音识别与大模型能力，配置一次即可使用全部 AI 功能，"
-                       "无需单独填写。"),
+        QStringLiteral("服务地址由官方统一提供，暂不支持修改。该网关已聚合 ASR 语音识别与大模型能力，"
+                       "配置密钥即可使用全部 AI 功能。"),
         true, servicePane.content);
     serviceLayout->addWidget(apiField, 0, Qt::AlignLeft);
     serviceLayout->addSpacing(16);
@@ -1248,7 +1250,7 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
     generalLayout->addWidget(aboutField, 0, Qt::AlignLeft);
     stack->addWidget(generalPane.scroll);
 
-    auto persist = [this, apiInput, keyInput, draftInput, exportInput, cacheInput,
+    auto persist = [this, keyInput, draftInput, exportInput, cacheInput,
                     recordingInput, segmentInput, limitInput, autoClean,
                     subtitleCheck, themeTabs, generalChecks, finishSwitches,
                     autoButton, speedSlider,
@@ -1261,7 +1263,7 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
         }
 
         AppConfig updated = m_config->config();
-        updated.service.apiUrl = apiInput->text().trimmed();
+        // API 地址内置不可修改，保留原配置，避免界面值覆盖。
         updated.service.apiKey = keyInput->text().trimmed();
 
         updated.storage.draftDir =
@@ -1344,7 +1346,7 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
                     || (scheme != QLatin1String("http")
                         && scheme != QLatin1String("https"))) {
                     emit toastRequested(
-                        QStringLiteral("请填写有效的 API 地址和密钥"));
+                        QStringLiteral("请填写有效的 API 密钥"));
                     return;
                 }
 
