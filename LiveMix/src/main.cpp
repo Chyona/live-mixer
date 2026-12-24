@@ -11,6 +11,7 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QByteArray>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QPixmap>
@@ -20,6 +21,17 @@
 
 int main(int argc, char *argv[])
 {
+    // 视频预览使用 QGraphicsVideoItem，其 paint() 会在界面线程调用
+    // QVideoFrame::map() 把硬件帧回读到 CPU；与此同时 FFmpeg 解码线程仍在
+    // 同一 D3D11 设备上硬解，两边会在 NVIDIA 用户态驱动内互相等待导致跨线程
+    // 死锁（Windows AppHang），预览 HEVC 成片时稳定复现。这里在加载多媒体
+    // 后端前禁用 FFmpeg 硬件解码，让解码回退到软件路径；"vaapi" 在 Windows
+    // 上不可用，Qt 会安静地回退到软件解码。需要排查硬件解码时可显式设置该
+    // 环境变量覆盖。
+    if (!qEnvironmentVariableIsSet("QT_FFMPEG_DECODING_HW_DEVICE_TYPES")) {
+        qputenv("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", QByteArrayLiteral("vaapi"));
+    }
+
     QApplication app(argc, argv);
     QApplication::setOrganizationName(QStringLiteral("LiveMix"));
     QApplication::setApplicationName(QStringLiteral("LiveMix Studio"));
