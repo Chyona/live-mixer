@@ -20,6 +20,7 @@ struct LlmSelectionRequest
 {
     QString baseUrl;       // 例如 https://api.jcaigc.cn/v1
     QString apiKey;
+    QString model;         // 模型 ID；空字符串 = 自动（沿用默认模型）
     QString systemPrompt;  // 选片提示词（内置提示词由后端导入）
     QVector<AsrUtterance> segments; // 本段待分析 ASR 句段，索引从 0 开始
     bool strictJson = false; // 解析失败重试时使用更严格的指令
@@ -32,6 +33,7 @@ struct LlmTranslationRequest
 {
     QString baseUrl;
     QString apiKey;
+    QString model;     // 模型 ID；空字符串 = 自动（沿用默认模型）
     QStringList texts; // 按字幕顺序待翻译的中文文本
 };
 
@@ -53,6 +55,7 @@ struct LlmSfxRequest
 {
     QString baseUrl;
     QString apiKey;
+    QString model; // 模型 ID；空字符串 = 自动（沿用默认模型）
     QVector<LlmSfxSegment> segments;
     QVector<LlmSfxCategory> categories;
 };

@@ -25,6 +25,7 @@
 #include "api/HttpClient.h"
 #include "api/LlmClient.h"
 #include "data/ClipTypes.h"
+#include "data/LlmModels.h"
 #include "oral/OralAsrClient.h"
 #include "oral/OralCoverClient.h"
 #include "oral/OralTypes.h"
@@ -161,6 +162,7 @@ private slots:
     void llmAbortBeforeRequest();
     void llmSfxAndTranslationPartial();
     void llmValidationErrors();
+    void llmRequestModelOverride();
 
     void oralAsrUrlLinkAndServerErrors();
     void oralAsrInputValidation();
@@ -1036,6 +1038,86 @@ void TestLiveMixResilience::llmValidationErrors()
     error.clear();
     QVERIFY(!llm.translateCaptions(translation, &translations, &error));
     QVERIFY(error.contains(QStringLiteral("无效")));
+}
+
+void TestLiveMixResilience::llmRequestModelOverride()
+{
+    if (mockUrl().isEmpty()) {
+        QSKIP("需要本地 mock service plane（设置 MOCK_URL）");
+    }
+    HttpClient http;
+    LlmClient llm(&http);
+
+    // 未指定模型（自动）时沿用默认模型 qwen3.8-flash。
+    setConfig(QJsonObject{{QStringLiteral("llm_content"),
+                           QStringLiteral("{\"indices\":[0],\"title\":\"标题\","
+                                          "\"description\":\"描述\",\"topics\":[\"话题\"]}")}});
+    LlmSelectionRequest selection;
+    selection.baseUrl = mockUrl() + QStringLiteral("/v1");
+    selection.apiKey = QStringLiteral("test-key");
+    selection.systemPrompt = QStringLiteral("选片");
+    selection.segments = {makeSegment(QStringLiteral("第一句话。"), 0, 1000)};
+    LlmSelectionResult result;
+    QString error;
+    QVERIFY2(llm.selectProject(selection, &result, &error), qPrintable(error));
+    QJsonArray records = ledgerFor(QStringLiteral("POST"),
+                                   QStringLiteral("/v1/chat/completions"));
+    QCOMPARE(records.size(), 1);
+    QJsonObject body = QJsonDocument::fromJson(
+        records.last().toObject().value(QStringLiteral("body")).toString().toUtf8())
+        .object();
+    QCOMPARE(body.value(QStringLiteral("model")).toString(), LlmModels::defaultModelId());
+
+    // 指定模型时请求体使用所选模型 ID。
+    selection.model = QStringLiteral("deepseek-flash");
+    result = LlmSelectionResult();
+    error.clear();
+    QVERIFY2(llm.selectProject(selection, &result, &error), qPrintable(error));
+    records = ledgerFor(QStringLiteral("POST"), QStringLiteral("/v1/chat/completions"));
+    QCOMPARE(records.size(), 2);
+    body = QJsonDocument::fromJson(
+        records.last().toObject().value(QStringLiteral("body")).toString().toUtf8())
+        .object();
+    QCOMPARE(body.value(QStringLiteral("model")).toString(), QStringLiteral("deepseek-flash"));
+
+    // 字幕翻译与音效选点同样跟随所选模型。
+    setConfig(QJsonObject{{QStringLiteral("llm_content"),
+                           QStringLiteral("{\"translations\":[{\"index\":0,"
+                                          "\"text\":\"Hello\"}]}")}});
+    LlmTranslationRequest translation;
+    translation.baseUrl = mockUrl() + QStringLiteral("/v1");
+    translation.apiKey = QStringLiteral("test-key");
+    translation.model = QStringLiteral("gpt-6-luna");
+    translation.texts = {QStringLiteral("你好")};
+    QStringList translations;
+    error.clear();
+    QVERIFY2(llm.translateCaptions(translation, &translations, &error), qPrintable(error));
+    records = ledgerFor(QStringLiteral("POST"), QStringLiteral("/v1/chat/completions"));
+    QCOMPARE(records.size(), 3);
+    body = QJsonDocument::fromJson(
+        records.last().toObject().value(QStringLiteral("body")).toString().toUtf8())
+        .object();
+    QCOMPARE(body.value(QStringLiteral("model")).toString(), QStringLiteral("gpt-6-luna"));
+
+    setConfig(QJsonObject{{QStringLiteral("llm_content"),
+                           QStringLiteral("{\"selections\":[{\"index\":0,"
+                                          "\"category\":0}]}")}});
+    LlmSfxRequest sfx;
+    sfx.baseUrl = mockUrl() + QStringLiteral("/v1");
+    sfx.apiKey = QStringLiteral("test-key");
+    sfx.model = QStringLiteral("qwen3.8-max");
+    sfx.segments = {{0, 1000, QStringLiteral("第一句")}};
+    sfx.categories = {{QStringLiteral("强调"), QStringLiteral("重点")}};
+    QVector<int> categories;
+    error.clear();
+    QVERIFY2(llm.selectSfx(sfx, &categories, &error), qPrintable(error));
+    QCOMPARE(categories, QVector<int>({0}));
+    records = ledgerFor(QStringLiteral("POST"), QStringLiteral("/v1/chat/completions"));
+    QCOMPARE(records.size(), 4);
+    body = QJsonDocument::fromJson(
+        records.last().toObject().value(QStringLiteral("body")).toString().toUtf8())
+        .object();
+    QCOMPARE(body.value(QStringLiteral("model")).toString(), QStringLiteral("qwen3.8-max"));
 }
 
 void TestLiveMixResilience::oralAsrUrlLinkAndServerErrors()

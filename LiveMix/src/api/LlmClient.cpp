@@ -3,6 +3,8 @@
 
 #include "HttpClient.h"
 
+#include "../data/LlmModels.h"
+
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,7 +19,6 @@
 
 namespace {
 
-constexpr char kModel[] = "qwen3.8-flash";
 // 流式请求的空闲超时：模型持续输出时不计时，只有连续 5 分钟没有新数据才中断。
 constexpr int kLlmIdleTimeoutMs = 5 * 60 * 1000;
 
@@ -697,7 +698,7 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
     streamOptions.insert(QStringLiteral("include_usage"), true);
 
     QJsonObject payload;
-    payload.insert(QStringLiteral("model"), QString::fromLatin1(kModel));
+    payload.insert(QStringLiteral("model"), LlmModels::resolve(request.model));
     payload.insert(QStringLiteral("messages"), messages);
     payload.insert(QStringLiteral("temperature"), 0.2);
     // 思考模式会先输出推理内容，预留足够 token 防止 JSON 被截断。
@@ -1016,7 +1017,7 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
         messages.append(userMessage);
 
         QJsonObject payload;
-        payload.insert(QStringLiteral("model"), QString::fromLatin1(kModel));
+        payload.insert(QStringLiteral("model"), LlmModels::resolve(request.model));
         payload.insert(QStringLiteral("messages"), messages);
         payload.insert(QStringLiteral("temperature"), 0.1);
         // 推理模型会先消耗 reasoning token；给足余量，避免 JSON 被截断。
@@ -1182,7 +1183,7 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
         messages.append(userMessage);
 
         QJsonObject payload;
-        payload.insert(QStringLiteral("model"), QString::fromLatin1(kModel));
+        payload.insert(QStringLiteral("model"), LlmModels::resolve(request.model));
         payload.insert(QStringLiteral("messages"), messages);
         payload.insert(QStringLiteral("temperature"), 0.2);
         // 推理模型会先消耗 reasoning token；与 v3 一致给足余量。
