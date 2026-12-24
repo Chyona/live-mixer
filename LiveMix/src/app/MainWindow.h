@@ -100,7 +100,8 @@ private:
     void openStartPipeline(qint64 sourceId = -1);
     void startClipPipeline(qint64 sourceId, const QString &promptText,
                            const QString &promptLabel,
-                           int targetClipCount = -1);
+                           int targetClipCount = -1,
+                           const QString &llmModel = QString());
     void openVideoPreview(qint64 sourceId);
     // 本地视频预览统一入口：先做只读访问探测（触发 macOS 原生授权确认），
     // 被拒绝时展示权限引导弹窗。
@@ -190,6 +191,8 @@ private:
     QString m_lastPromptLabel;
     // 最近一次一键成片的成片数量设置；-1 表示自动。
     int m_lastClipTarget = -1;
+    // 最近一次一键成片选择的 AI 模型；空字符串表示自动（默认模型）。
+    QString m_lastLlmModel;
     // 当前提示词列表（内置 + 用户），以及全屏编辑器正在编辑的数据库记录。
     QVector<PromptEntry> m_prompts;
     qint64 m_editingPromptId = -1;

@@ -66,9 +66,9 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 ## 当前测试覆盖
 
 以下“测试函数”不含各套件的 `initTestCase` / `cleanupTestCase`；Qt Test 汇总输出会多 2×套件数。
-全量合计 **155 个测试函数 / 175 passed**（mock、TLS 代理、本机 ffmpeg 均可用时）。
+全量合计 **160 个测试函数 / 180 passed**（mock、TLS 代理、本机 ffmpeg 均可用时）。
 
-### tst_livemix_core（17 个函数，纯逻辑，无网络）
+### tst_livemix_core（18 个函数，纯逻辑，无网络）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
@@ -77,6 +77,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `oral/OralTrimPlan` | 剪口气：语气词与片尾静音删除、200ms 收尾余量、超 25% 语气词整体拒绝、过短保留兜底、越界词序号忽略 |
 | `mixcut/MixcutEditPlanBuilder` + `MixcutTypes` | 主镜头目标数量边界、字幕预设、字幕条数/字数/时间边界、主镜头无重叠连续覆盖、转场清除、缺失 clip 丢弃与空档补齐、画中画边界 |
 | `core/MediaUtils` | 时长/字节格式、目录包含判断、递归目录大小、HLS `#EXTINF` 总时长、文件名清理、权限错误文案识别 |
+| `data/LlmModels` | 文档模型清单数量与 ID 唯一性、自动默认模型解析（空串回退 qwen3.8-flash）、厂商别名搜索文本 |
 
 ### tst_livemix_api（10 个函数，需本地 mock）
 
@@ -111,13 +112,13 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `oral/OralSfxCatalog`、`mixcut/MixcutSfxCatalog`、`oral/OralCoverPrompts` | 内置目录按资源 ID 对齐、缺货忽略、顺序稳定；封面导演提示词稳定非空 |
 | `media/FfmpegLocator`、`MediaProbe`、`FfmpegUtils`、`AsrAudioChunker` | `LIVEMIX_FFMPEG_DIR` 覆盖与回退；合成视频真实探测/包数/时长/尺寸/提 MP3/裁剪/多区间合并/截帧/流信息/缓存路径；HLS 转封装/完整复用/遗留 `index-*.part.mp4` 转正/不完整 MP4 判定；无音轨视频错误处理与裁剪；中文/空格/Emoji 路径；PCM 分片归属区间连续与上下文窗口、Split 二分、Abort、非法参数、WAV 头校验 |
 
-### tst_livemix_resilience（23 个函数，需本地 mock）
+### tst_livemix_resilience（24 个函数，需本地 mock）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
 | `api/HttpClient` | hang 超时恢复、连续断连失败、截断响应、非 JSON 响应、`Retry-After` 秒/HTTP-date/边界、取消挂起请求、脱敏诊断、8 线程并发、6 线程并发下载、`downloadToFile` 成功/404/截断/取消/不可写 |
 | `api/AsrClient` | 缺 `task_id` 不轮询且不重复提交、200 错误包裹、提交 429 透传 `Retry-After`、等待阶段取消无二次提交、空参数保护 |
-| `api/LlmClient` | Markdown 围栏/裸数组/带解释文字/缺字段选片、429 按 `Retry-After` 重试、SSE 截断与断连重试后失败、请求前取消、音效选点与译文部分缺失/数组格式、参数校验 |
+| `api/LlmClient` | Markdown 围栏/裸数组/带解释文字/缺字段选片、429 按 `Retry-After` 重试、SSE 截断与断连重试后失败、请求前取消、音效选点与译文部分缺失/数组格式、参数校验、请求体模型字段（自动默认 / 指定模型覆盖选片、翻译、音效） |
 | `oral/OralAsrClient` | `file_url` 链路成功与 multipart 字段、500/坏 JSON 失败、缺失文件/空 Key/非法地址保护、回退错误分类 |
 | `oral/OralCoverClient` | 提示词生成、生图请求体（模型/参考图/1K/画幅/seed/水印）、503 重试一次、400 不重试、空 data/坏 base64/坏 JSON/504 不重试、参数校验 |
 
@@ -153,12 +154,13 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `services/VideoExporter` | 完整云端合成→轮询→下载、续传跳过合成并保留已用时间、云端 failed 状态、下载 404 不留半成品、取消后不产出文件与任务清理 |
 | `services/VideoExportManager` | 批量 3 路并发与排队、重复批量提示；按草稿注入失败后的失败隔离与仅重试失败项；processing 状态下批量取消与任务清理 |
 
-### tst_livemix_ui（6 个函数，offscreen）
+### tst_livemix_ui（9 个函数，offscreen）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
 | `ui/Overlays` | `ModalCard` 展开状态、重复设置不发信号、不可展开卡片忽略、宽度属性 |
 | `ui/VideoPreview` | 全屏/还原按钮文案/tooltip/accessibleName/布局策略切换与按钮点击；`InvalidMedia` 提示并禁用播放/进度条；权限错误提示含“完全磁盘访问权限”；通用播放失败显示错误消息；`EndOfMedia` 保留末帧蒙层、重播入口与 `replayFromStart` 状态恢复 |
+| `ui/ModelSelect` | 默认「自动」与选中标签；打开浮层、搜索过滤（ID / 中英文厂商别名）、无结果空状态；键盘上下选择 + 回车确认、Esc 只关闭下拉不改选择；点击模型行与「自动」恢复默认、程序化设置有效/未知 ID 回退 |
 
 ### mock-service-plane
 

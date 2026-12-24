@@ -8,6 +8,7 @@
 #include "../core/FileManager.h"
 #include "../core/MediaUtils.h"
 #include "../core/NotificationSound.h"
+#include "../data/LlmModels.h"
 #include "../data/MediaRepository.h"
 #include "../media/FfmpegLocator.h"
 #include "../media/FfmpegUtils.h"
@@ -34,6 +35,7 @@
 #include "../ui/Controls.h"
 #include "../ui/DraftDownloadDialog.h"
 #include "../ui/Icons.h"
+#include "../ui/ModelSelect.h"
 #include "../ui/VideoExportDialog.h"
 #include "../ui/Overlays.h"
 #include "../ui/VideoPreview.h"
@@ -1517,7 +1519,7 @@ void MainWindow::wireSignals()
             return;
         }
         startClipPipeline(m_lastSourceId, m_lastPromptText, m_lastPromptLabel,
-                          m_lastClipTarget);
+                          m_lastClipTarget, m_lastLlmModel);
     });
     connect(m_pipeline, &PipelinePage::startRunRequested, this,
             [this] { openStartPipeline(); });
@@ -2164,7 +2166,8 @@ void MainWindow::retryTask(qint64 taskId)
 }
 
 void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
-                                   const QString &promptLabel, int targetClipCount)
+                                   const QString &promptLabel, int targetClipCount,
+                                   const QString &llmModel)
 {
     if (m_clipThread) {
         showToast(QStringLiteral("已有一键成片任务在运行，请等待完成。"));
@@ -2225,6 +2228,7 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
     request.databasePath = m_repository->databasePath();
     request.apiKey = config.service.apiKey.trimmed();
     request.gatewayBaseUrl = config.service.apiUrl.trimmed();
+    request.llmModel = llmModel.trimmed();
     request.promptText = promptText;
     request.promptLabel = promptLabel;
     request.cacheDir = config.storage.cacheDir;
@@ -2243,6 +2247,7 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
     m_lastPromptText = promptText;
     m_lastPromptLabel = promptLabel;
     m_lastClipTarget = targetClipCount > 0 ? targetClipCount : -1;
+    m_lastLlmModel = llmModel.trimmed();
     // 任务完成后的结果页只展示这次成片的草稿。
     m_resultsSourceId = sourceId;
     qRegisterMetaType<PipelineUi::Event>("PipelineUi::Event");
@@ -2317,11 +2322,14 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
                         : QStringLiteral("unknown");
                     const QString detail = QStringLiteral(
                         "taskId=%1; sourceId=%2; promptLabel=%3; targetClipCount=%4; "
-                        "step=%5; stepText=%6; percent=%7")
+                        "model=%5; step=%6; stepText=%7; percent=%8")
                         .arg(m_clipTaskId)
                         .arg(m_lastSourceId)
                         .arg(m_lastPromptLabel)
                         .arg(m_lastClipTarget)
+                        .arg(m_lastLlmModel.isEmpty()
+                                 ? QStringLiteral("auto")
+                                 : m_lastLlmModel)
                         .arg(m_clipStep)
                         .arg(m_clipStepText)
                         .arg(m_clipPercent);
@@ -3697,6 +3705,52 @@ void MainWindow::openStartPipeline(qint64 sourceId)
     promptLayout->addWidget(hintRow);
     card->contentLayout()->addWidget(promptGroup);
 
+    // AI 模型：默认「自动」沿用当前默认模型，可搜索并选择清单中的其它模型。
+    auto *modelGroup = new QWidget(card);
+    auto *modelLayout = new QVBoxLayout(modelGroup);
+    modelLayout->setContentsMargins(0, 0, 0, 0);
+    modelLayout->setSpacing(6);
+    auto *modelLabelRow = new QWidget(modelGroup);
+    auto *modelLabelLayout = new QHBoxLayout(modelLabelRow);
+    modelLabelLayout->setContentsMargins(0, 0, 0, 0);
+    modelLabelLayout->setSpacing(6);
+    modelLabelLayout->addWidget(
+        Ui::label(QStringLiteral("AI 模型"), 12, 400, Theme::Text2, modelLabelRow));
+    modelLabelLayout->addStretch(1);
+    auto *modelDocs = new LinkLabel(QStringLiteral("查看支持模型 →"), modelLabelRow);
+    modelDocs->setPixelSize(11);
+    connect(modelDocs, &QAbstractButton::clicked, this, [] {
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://docs.jcaigc.cn/llm/")));
+    });
+    modelLabelLayout->addWidget(modelDocs);
+    modelLayout->addWidget(modelLabelRow);
+
+    auto *modelSelect = new LlmModelSelect(modelGroup);
+    modelLayout->addWidget(modelSelect);
+
+    auto *modelHint = Ui::label(QString(), 11, 400, Theme::Text3, modelGroup);
+    modelHint->setWordWrap(true);
+    modelLayout->addWidget(modelHint);
+    const auto updateModelHint = [modelHint, modelSelect] {
+        if (const LlmModels::ModelInfo *model =
+                LlmModels::find(modelSelect->selectedModelId())) {
+            modelHint->setText(
+                QStringLiteral("%1 · 输入 ¥%2 / 输出 ¥%3（元/百万 token）")
+                    .arg(model->provider, model->priceInput, model->priceOutput));
+            modelHint->setToolTip(
+                QStringLiteral("%1\n%2").arg(model->summary, model->priceDetail));
+        } else {
+            modelHint->setText(
+                QStringLiteral("自动：沿用默认模型 %1，与当前实现一致。")
+                    .arg(LlmModels::defaultModelId()));
+            modelHint->setToolTip(QString());
+        }
+    };
+    connect(modelSelect, &LlmModelSelect::selectionChanged, this,
+            [updateModelHint](const QString &) { updateModelHint(); });
+    updateModelHint();
+    card->contentLayout()->addWidget(modelGroup);
+
     // 成片数量：自动，或按素材时长指定条数。
     // 每 5 分钟素材最多 1 条，避免过度切片导致内容重复；每条最多使用 60 分钟
     // 素材，避免条数过少浪费素材；默认每 30 分钟素材生成 1 条。
@@ -3855,8 +3909,8 @@ void MainWindow::openStartPipeline(qint64 sourceId)
 
     connect(cancel, &QAbstractButton::clicked, this, [this] { m_modalOverlay->closeModal(); });
     connect(start, &QAbstractButton::clicked, this,
-            [this, source, select, countAutoButton, countInput, minClipCount,
-             maxClipCount] {
+            [this, source, select, modelSelect, countAutoButton, countInput,
+             minClipCount, maxClipCount] {
                 int targetClipCount = -1;
                 if (!countAutoButton->isSelected()) {
                     bool ok = false;
@@ -3874,7 +3928,8 @@ void MainWindow::openStartPipeline(qint64 sourceId)
                 const QString promptLabel = select->currentText();
                 m_modalOverlay->closeModal();
                 startClipPipeline(source.id, promptText, promptLabel,
-                                  targetClipCount);
+                                  targetClipCount,
+                                  modelSelect->selectedModelId());
             });
     card->addFooterButton(cancel);
     card->addFooterButton(start);

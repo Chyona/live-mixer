@@ -185,7 +185,10 @@ LiveMix Studio 是直播切片桌面客户端。当前版本以 Qt 6 + C++ Widge
 完整 MP4（`<录制目录>/index.mp4`），已合成则直接复用。之后的音频提取、ASR 与裁剪
 全部按本地 MP4 的处理方式进行。
 
-开始前在「一键成片」弹窗选择提示词与成片数量。数量受素材时长限制：
+开始前在「一键成片」弹窗选择提示词、AI 模型与成片数量。AI 模型默认「自动」，
+沿用 `qwen3.8-flash`（与历史实现一致）；下拉列表支持按模型名称、ID、厂商、特点或价格搜索，
+可选清单同步自 <https://docs.jcaigc.cn/llm/>，所选模型同时用于 AI 选片、字幕翻译与音效选点，
+「再跑一次」沿用上次的模型选择。数量受素材时长限制：
 `[ceil(总时长 / 60 分钟), floor(总时长 / 5 分钟)]`。例如 60 分钟素材可指定 1–12 条；
 默认「自动」按每 30 分钟素材生成 1 条（60 分钟素材默认 2 条）。上限来自每 5 分钟素材至少
 生成 1 条，避免切得过碎导致内容重复、被抖音等平台判违规；下限来自每条最多使用
@@ -544,6 +547,7 @@ cmake --build build --config Release
 │   │   └── ServiceEndpoints.*       # 内置服务地址（剪映小助手，不可配置）
 │   ├── data/
 │   │   ├── ClipTypes.*              # ASR / 切片 / 草稿领域模型与 JSON 编解码
+│   │   ├── LlmModels.*              # 大模型网关模型清单与自动默认解析
 │   │   ├── MediaRepository.*        # SQLite 业务数据（源视频 / ASR 缓存 / 草稿 / 提示词）
 │   │   ├── MediaTypes.h             # 源视频 / 录制会话模型
 │   │   └── PromptTypes.h            # 提示词记录模型
@@ -561,6 +565,7 @@ cmake --build build --config Release
 │   ├── ui/
 │   │   ├── Icons.*                  # SVG 图标绘制
 │   │   ├── Controls.*               # 按钮、卡片、Chip、输入框、进度条等
+│   │   ├── ModelSelect.*            # 一键成片弹窗的可搜索 AI 模型下拉
 │   │   ├── WindowChrome.*           # 标题栏、侧边栏、状态栏、页面基类
 │   │   ├── Overlays.*               # 模态层、全屏编辑器
 │   │   ├── DraftDownloadDialog.*    # 单条草稿下载进度弹窗

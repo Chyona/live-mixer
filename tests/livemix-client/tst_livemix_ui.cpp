@@ -19,6 +19,7 @@
 #include <QGraphicsView>
 #include <QImage>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMediaPlayer>
 #include <QProcess>
 #include <QSlider>
@@ -28,7 +29,9 @@
 #include <QVideoFrame>
 
 #include "media/FfmpegLocator.h"
+#include "data/LlmModels.h"
 #include "ui/Controls.h"
+#include "ui/ModelSelect.h"
 #include "ui/Overlays.h"
 
 #define private public
@@ -69,6 +72,8 @@ private slots:
     void videoPreviewPlaybackErrorShowsMessage();
     void videoPreviewEndedStateAndReplayReset();
     void videoPreviewSeekSliderMapsClickInMilliseconds();
+    void llmModelSelectDefaultsToAutoAndSelectsByKeyboard();
+    void llmModelSelectSearchFiltersAndEscClosesPopup();
 
 private:
     QTemporaryDir *m_dir = nullptr;
@@ -348,6 +353,169 @@ void TestLiveMixUi::videoPreviewSeekSliderMapsClickInMilliseconds()
                                 .arg(knobCenter)
                                 .arg(x)));
     }
+}
+
+namespace {
+
+QWidget *visibleModelPopup()
+{
+    for (QWidget *widget : QApplication::topLevelWidgets()) {
+        if (widget->objectName() == QLatin1String("llmModelPopup")
+            && widget->isVisible()) {
+            return widget;
+        }
+    }
+    return nullptr;
+}
+
+QAbstractButton *findPopupRow(QWidget *popup, const QString &text)
+{
+    for (QAbstractButton *button : popup->findChildren<QAbstractButton *>()) {
+        if (button->text() == text) {
+            return button;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+void TestLiveMixUi::llmModelSelectDefaultsToAutoAndSelectsByKeyboard()
+{
+    LlmModelSelect select;
+    select.resize(404, 35);
+    select.show();
+    QTest::qWait(20);
+    QCOMPARE(select.selectedModelId(), QString());
+    QCOMPARE(select.selectedLabel(), QStringLiteral("自动"));
+    QCOMPARE(select.text(), QStringLiteral("自动"));
+    QSignalSpy spy(&select, &LlmModelSelect::selectionChanged);
+
+    select.openPopup();
+    QTest::qWait(20);
+    QWidget *popup = visibleModelPopup();
+    QVERIFY(popup != nullptr);
+    auto *search = popup->findChild<QLineEdit *>();
+    QVERIFY(search != nullptr);
+    QVERIFY(search->text().isEmpty());
+
+    // 搜索后只保留匹配的模型行，自动选项与其它厂商行隐藏。
+    QTest::keyClicks(search, QStringLiteral("deepseek"));
+    QTest::qWait(10);
+    QAbstractButton *pro = findPopupRow(popup, QStringLiteral("DeepSeek-V4-Pro"));
+    QAbstractButton *flash =
+        findPopupRow(popup, QStringLiteral("DeepSeek-V4.1-Flash"));
+    QAbstractButton *gpt = findPopupRow(popup, QStringLiteral("gpt-6-luna"));
+    QVERIFY(pro != nullptr && flash != nullptr && gpt != nullptr);
+    QVERIFY(!pro->isHidden());
+    QVERIFY(!flash->isHidden());
+    QVERIFY(gpt->isHidden());
+    QVERIFY(findPopupRow(popup, QStringLiteral("自动"))->isHidden());
+
+    // 首项默认高亮；下移到第二项后回车确认。
+    QTest::keyClick(search, Qt::Key_Down);
+    QTest::keyClick(search, Qt::Key_Return);
+    QTest::qWait(10);
+    QCOMPARE(select.selectedModelId(), QStringLiteral("deepseek-flash"));
+    QCOMPARE(select.selectedLabel(), QStringLiteral("DeepSeek-V4.1-Flash"));
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("deepseek-flash"));
+    QVERIFY(visibleModelPopup() == nullptr);
+
+    // 再次打开会清空搜索词；Esc 只关闭下拉，不改变已选模型。
+    select.openPopup();
+    QTest::qWait(20);
+    popup = visibleModelPopup();
+    QVERIFY(popup != nullptr);
+    search = popup->findChild<QLineEdit *>();
+    QVERIFY(search != nullptr);
+    QVERIFY(search->text().isEmpty());
+    QTest::keyClick(search, Qt::Key_Escape);
+    QTest::qWait(10);
+    QVERIFY(visibleModelPopup() == nullptr);
+    QCOMPARE(select.selectedModelId(), QStringLiteral("deepseek-flash"));
+    QCOMPARE(spy.count(), 1);
+
+    // 点击「自动」恢复默认，并发出空字符串选择。
+    select.openPopup();
+    QTest::qWait(20);
+    popup = visibleModelPopup();
+    QVERIFY(popup != nullptr);
+    QAbstractButton *autoRow = findPopupRow(popup, QStringLiteral("自动"));
+    QVERIFY(autoRow != nullptr);
+    autoRow->click();
+    QTest::qWait(10);
+    QCOMPARE(select.selectedModelId(), QString());
+    QCOMPARE(select.selectedLabel(), QStringLiteral("自动"));
+    QCOMPARE(spy.count(), 2);
+    QCOMPARE(spy.at(1).at(0).toString(), QString());
+}
+
+void TestLiveMixUi::llmModelSelectSearchFiltersAndEscClosesPopup()
+{
+    LlmModelSelect select;
+    select.resize(404, 35);
+    select.show();
+    QTest::qWait(20);
+
+    // 程序化设置（不通知）：有效 ID 直接生效，未知 ID 回退为自动。
+    QSignalSpy spy(&select, &LlmModelSelect::selectionChanged);
+    select.setSelectedModelId(QStringLiteral("gemini-3.8-flash"));
+    QCOMPARE(select.selectedModelId(), QStringLiteral("gemini-3.8-flash"));
+    QCOMPARE(select.selectedLabel(), QStringLiteral("gemini-3.8-flash"));
+    QCOMPARE(spy.count(), 0);
+    select.setSelectedModelId(QStringLiteral("unknown-model"));
+    QCOMPARE(select.selectedModelId(), QString());
+    select.setSelectedModelId(QString());
+
+    select.openPopup();
+    QTest::qWait(20);
+    QWidget *popup = visibleModelPopup();
+    QVERIFY(popup != nullptr);
+    auto *search = popup->findChild<QLineEdit *>();
+    QVERIFY(search != nullptr);
+
+    // 中文厂商别名（通义）可检索到阿里百炼的全部 8 个模型。
+    search->setText(QStringLiteral("通义"));
+    QTest::qWait(10);
+    int visibleModels = 0;
+    for (const LlmModels::ModelInfo &model : LlmModels::supported()) {
+        QAbstractButton *row = findPopupRow(popup, model.name);
+        QVERIFY(row != nullptr);
+        if (!row->isHidden()) {
+            ++visibleModels;
+        }
+    }
+    QCOMPARE(visibleModels, 8);
+    QVERIFY(findPopupRow(popup, QStringLiteral("gpt-6-luna"))->isHidden());
+    QVERIFY(!findPopupRow(popup, QStringLiteral("qwen3.8-flash"))->isHidden());
+
+    // 无匹配时展示空状态；清空搜索恢复全部模型。
+    search->setText(QStringLiteral("no-such-model"));
+    QTest::qWait(10);
+    bool emptyVisible = false;
+    for (QLabel *label : popup->findChildren<QLabel *>()) {
+        if (label->text().contains(QStringLiteral("没有找到匹配的模型"))
+            && label->isVisible()) {
+            emptyVisible = true;
+            break;
+        }
+    }
+    QVERIFY(emptyVisible);
+    search->clear();
+    QTest::qWait(10);
+    QVERIFY(!findPopupRow(popup, QStringLiteral("gpt-6-luna"))->isHidden());
+    QVERIFY(!findPopupRow(popup, QStringLiteral("自动"))->isHidden());
+
+    // 点击具体模型行完成选择并关闭下拉。
+    QAbstractButton *qwen = findPopupRow(popup, QStringLiteral("qwen3.8-flash"));
+    QVERIFY(qwen != nullptr);
+    qwen->click();
+    QTest::qWait(10);
+    QCOMPARE(select.selectedModelId(), QStringLiteral("qwen3.8-flash"));
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("qwen3.8-flash"));
+    QVERIFY(visibleModelPopup() == nullptr);
 }
 
 int main(int argc, char **argv)

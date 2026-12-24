@@ -132,6 +132,8 @@ qt_add_executable(LiveMixStudio
     src/data/StudioData.cpp
     src/data/DigitalData.h
     src/data/DigitalData.cpp
+    src/data/LlmModels.h
+    src/data/LlmModels.cpp
     src/data/MediaRepository.h
     src/data/MediaRepository.cpp
     src/data/MediaTypes.h
@@ -254,6 +256,8 @@ qt_add_executable(LiveMixStudio
     src/ui/Icons.cpp
     src/ui/Controls.h
     src/ui/Controls.cpp
+    src/ui/ModelSelect.h
+    src/ui/ModelSelect.cpp
     src/ui/DraftDownloadDialog.h
     src/ui/DraftDownloadDialog.cpp
     src/ui/VideoExportDialog.h

@@ -2095,18 +2095,21 @@ void LiveClipService::run()
         const int targetTotalValue = targetTotal;
         const QString gatewayBaseUrl = m_request.gatewayBaseUrl;
         const QString apiKey = m_request.apiKey;
+        const QString llmModel = m_request.llmModel;
         const QString promptText = m_request.promptText;
         const TranscriptChunk *chunkPtr = &chunk;
 
         QThread *thread = QThread::create(
             [taskIndex, candidateOrdinalValue, chunkIndex,
-             targetTotalValue, chunkPtr, gatewayBaseUrl, apiKey, promptText,
-             &selectAbort, &selectFocus, &postSelectEvent, &postSelectOutcome]() {
+             targetTotalValue, chunkPtr, gatewayBaseUrl, apiKey, llmModel,
+             promptText, &selectAbort, &selectFocus, &postSelectEvent,
+             &postSelectOutcome]() {
                 HttpClient workerHttp;
                 LlmClient workerLlm(&workerHttp);
                 LlmSelectionRequest request;
                 request.baseUrl = gatewayBaseUrl;
                 request.apiKey = apiKey;
+                request.model = llmModel;
                 request.systemPrompt = promptText;
                 request.segments = chunkPtr->segments;
 
@@ -3822,6 +3825,7 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
             LlmSfxRequest sfxRequest;
             sfxRequest.baseUrl = m_request.gatewayBaseUrl;
             sfxRequest.apiKey = m_request.apiKey;
+            sfxRequest.model = m_request.llmModel;
             sfxRequest.segments.reserve(captions.size());
             for (int i = 0; i < captions.size(); ++i) {
                 sfxRequest.segments.append(
@@ -4102,6 +4106,7 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
                 LlmTranslationRequest translationRequest;
                 translationRequest.baseUrl = m_request.gatewayBaseUrl;
                 translationRequest.apiKey = m_request.apiKey;
+                translationRequest.model = m_request.llmModel;
                 translationRequest.texts = pendingTexts;
 
                 QStringList translations;

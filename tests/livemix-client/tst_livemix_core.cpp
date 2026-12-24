@@ -6,10 +6,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QTemporaryDir>
 
 #include "core/MediaUtils.h"
 #include "data/ClipTypes.h"
+#include "data/LlmModels.h"
 #include "mixcut/MixcutEditPlanBuilder.h"
 #include "mixcut/MixcutTypes.h"
 #include "oral/OralTrimPlan.h"
@@ -105,6 +107,7 @@ private slots:
     void asrVerboseJsonFallsBackToWholeText();
     void asrTranscriptCacheRoundTrip();
     void clipTaskStepNames();
+    void llmModelsCatalogAndResolve();
 
     void captionBalancedSplit();
     void captionWordTiming();
@@ -256,6 +259,49 @@ void TestLiveMixCore::clipTaskStepNames()
     QCOMPARE(clipTaskStepName(1), QStringLiteral("AI 选片"));
     QCOMPARE(clipTaskStepName(2), QStringLiteral("生成草稿"));
     QCOMPARE(clipTaskStepName(99), QStringLiteral("处理中"));
+}
+
+void TestLiveMixCore::llmModelsCatalogAndResolve()
+{
+    const QVector<LlmModels::ModelInfo> models = LlmModels::supported();
+    QCOMPARE(models.size(), 20);
+    QSet<QString> ids;
+    for (const LlmModels::ModelInfo &model : models) {
+        QVERIFY(!model.id.isEmpty());
+        QVERIFY(!model.name.isEmpty());
+        QVERIFY(!model.provider.isEmpty());
+        QVERIFY(!model.priceInput.isEmpty());
+        QVERIFY(!model.priceOutput.isEmpty());
+        QVERIFY(!ids.contains(model.id));
+        ids.insert(model.id);
+        QVERIFY(LlmModels::find(model.id) != nullptr);
+        QVERIFY(!LlmModels::searchText(model).isEmpty());
+    }
+    // 文档中的代表性模型与厂商别名都应可被检索到。
+    QVERIFY(ids.contains(QStringLiteral("gpt-6-luna")));
+    QVERIFY(ids.contains(QStringLiteral("qwen3.8-flash")));
+    QVERIFY(ids.contains(QStringLiteral("deepseek-flash")));
+    QVERIFY(ids.contains(QStringLiteral("doubao-seed-evolving")));
+    QVERIFY(ids.contains(QStringLiteral("gemini-3.1-flash-lite")));
+    QVERIFY(LlmModels::find(QStringLiteral("not-a-model")) == nullptr);
+    QVERIFY(LlmModels::find(QString()) == nullptr);
+
+    const LlmModels::ModelInfo *deepseek = LlmModels::find(QStringLiteral("deepseek-flash"));
+    QVERIFY(deepseek != nullptr);
+    const QString deepseekSearch = LlmModels::searchText(*deepseek);
+    QVERIFY(deepseekSearch.contains(QStringLiteral("deepseek-flash")));
+    QVERIFY(deepseekSearch.contains(QStringLiteral("深度求索")));
+    QVERIFY(deepseekSearch.contains(QStringLiteral("轻快")));
+    const LlmModels::ModelInfo *qwen = LlmModels::find(QStringLiteral("qwen3.8-flash"));
+    QVERIFY(qwen != nullptr);
+    QVERIFY(LlmModels::searchText(*qwen).contains(QStringLiteral("通义")));
+
+    // 自动（空字符串）与当前实现默认模型保持一致。
+    QCOMPARE(LlmModels::defaultModelId(), QStringLiteral("qwen3.8-flash"));
+    QCOMPARE(LlmModels::resolve(QString()), QStringLiteral("qwen3.8-flash"));
+    QCOMPARE(LlmModels::resolve(QStringLiteral("   ")), QStringLiteral("qwen3.8-flash"));
+    QCOMPARE(LlmModels::resolve(QStringLiteral(" deepseek-flash ")),
+             QStringLiteral("deepseek-flash"));
 }
 
 void TestLiveMixCore::captionBalancedSplit()

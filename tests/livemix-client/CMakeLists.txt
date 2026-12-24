@@ -37,6 +37,7 @@ endforeach()
 
 set(LIVEMIX_CORE_SOURCES
     ${LIVEMIX_SRC}/data/ClipTypes.cpp
+    ${LIVEMIX_SRC}/data/LlmModels.cpp
     ${LIVEMIX_SRC}/data/StudioData.cpp
     ${LIVEMIX_SRC}/services/CaptionTiming.cpp
     ${LIVEMIX_SRC}/core/MediaUtils.cpp
@@ -58,6 +59,7 @@ add_executable(tst_livemix_api
     ${LIVEMIX_SRC}/api/HttpClient.cpp
     ${LIVEMIX_SRC}/api/AsrClient.cpp
     ${LIVEMIX_SRC}/api/LlmClient.cpp
+    ${LIVEMIX_SRC}/data/LlmModels.cpp
     ${LIVEMIX_SRC}/oral/OralAsrClient.cpp
     ${LIVEMIX_SRC}/data/ClipTypes.cpp
     ${LIVEMIX_SRC}/data/StudioData.cpp
@@ -119,6 +121,7 @@ add_executable(tst_livemix_resilience
     ${LIVEMIX_SRC}/api/AsrClient.cpp
     ${LIVEMIX_SRC}/api/LlmClient.cpp
     ${LIVEMIX_SRC}/data/ClipTypes.cpp
+    ${LIVEMIX_SRC}/data/LlmModels.cpp
     ${LIVEMIX_SRC}/data/StudioData.cpp
     ${LIVEMIX_SRC}/oral/OralAsrClient.cpp
     ${LIVEMIX_SRC}/oral/OralCoverClient.cpp
@@ -222,8 +225,10 @@ add_executable(tst_livemix_ui
     ${LIVEMIX_SRC}/media/MediaProbe.cpp
     ${LIVEMIX_SRC}/services/BackendConnectivity.cpp
     ${LIVEMIX_SRC}/services/TelemetryService.cpp
+    ${LIVEMIX_SRC}/data/LlmModels.cpp
     ${LIVEMIX_SRC}/ui/Controls.cpp
     ${LIVEMIX_SRC}/ui/Icons.cpp
+    ${LIVEMIX_SRC}/ui/ModelSelect.cpp
     ${LIVEMIX_SRC}/ui/Overlays.cpp
     ${LIVEMIX_SRC}/ui/VideoPreview.cpp
     ${LIVEMIX_MOC_BackendConnectivity}
