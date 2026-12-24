@@ -50,14 +50,37 @@ QString outputFormat()
 - 示例：{"indices":[2,5,9,13],"title":"利率上行的真相","description":"用公开数据拆解本轮加息如何影响资产价格与配置思路。","topics":["宏观经济","利率周期","资产配置"]})PROMPT");
 }
 
-// 与后端 formatASRSegmentLine 一致：`[i] (开始秒 - 结束秒) 文本`。
+// ASR 返回的说话人编号（如 "1"）统一成提示词里的「说话人 1」；
+// 已经是展示名（「说话人 2」「主播」「助播」）时保持原样。
+QString promptSpeakerLabel(const QString &raw)
+{
+    const QString speaker = raw.trimmed();
+    if (speaker.isEmpty()) {
+        return QString();
+    }
+    if (speaker.startsWith(QStringLiteral("说话人"))
+        || speaker == QStringLiteral("主播")
+        || speaker == QStringLiteral("助播")) {
+        return speaker;
+    }
+    return QStringLiteral("说话人 %1").arg(speaker);
+}
+
+// 直播切片 ASR 行：`[i] (开始秒 - 结束秒) 文本`（没有说话人信息时与后端
+// formatASRSegmentLine 格式一致）；ASR 返回说话人时写成
+// `[i] (开始秒 - 结束秒) 说话人：文本`。
 QString formatAsrLine(int index, const AsrUtterance &utterance)
 {
-    return QStringLiteral("[%1] (%2 - %3) %4")
-        .arg(index)
-        .arg(utterance.startMs / 1000.0, 0, 'f', 2)
-        .arg(utterance.endMs / 1000.0, 0, 'f', 2)
-        .arg(utterance.text.trimmed());
+    const QString base = QStringLiteral("[%1] (%2 - %3)")
+                             .arg(index)
+                             .arg(utterance.startMs / 1000.0, 0, 'f', 2)
+                             .arg(utterance.endMs / 1000.0, 0, 'f', 2);
+    const QString speaker = promptSpeakerLabel(utterance.speaker);
+    const QString text = utterance.text.trimmed();
+    if (speaker.isEmpty()) {
+        return QStringLiteral("%1 %2").arg(base, text);
+    }
+    return QStringLiteral("%1 %2：%3").arg(base, speaker, text);
 }
 
 QString buildUserPrompt(const LlmSelectionRequest &request)
@@ -70,6 +93,18 @@ QString buildUserPrompt(const LlmSelectionRequest &request)
     }
 
     prompt += QStringLiteral("## 视频ASR\n");
+    bool hasSpeaker = false;
+    for (const AsrUtterance &utterance : request.segments) {
+        if (!utterance.speaker.trimmed().isEmpty()) {
+            hasSpeaker = true;
+            break;
+        }
+    }
+    if (hasSpeaker) {
+        prompt += QStringLiteral(
+            "（每行格式：[索引] (开始秒 - 结束秒) 说话人：文本；没有说话人信息时省略说话人，"
+            "说话人用于区分不同发言者）\n");
+    }
     for (int i = 0; i < request.segments.size(); ++i) {
         prompt += formatAsrLine(i, request.segments.at(i));
         prompt += QLatin1Char('\n');

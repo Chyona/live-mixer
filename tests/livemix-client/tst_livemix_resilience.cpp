@@ -163,6 +163,7 @@ private slots:
     void llmSfxAndTranslationPartial();
     void llmValidationErrors();
     void llmRequestModelOverride();
+    void llmSelectionPromptIncludesSpeaker();
 
     void oralAsrUrlLinkAndServerErrors();
     void oralAsrInputValidation();
@@ -1118,6 +1119,77 @@ void TestLiveMixResilience::llmRequestModelOverride()
         records.last().toObject().value(QStringLiteral("body")).toString().toUtf8())
         .object();
     QCOMPARE(body.value(QStringLiteral("model")).toString(), QStringLiteral("qwen3.8-max"));
+}
+
+void TestLiveMixResilience::llmSelectionPromptIncludesSpeaker()
+{
+    if (mockUrl().isEmpty()) {
+        QSKIP("需要本地 mock service plane（设置 MOCK_URL）");
+    }
+    setConfig(QJsonObject{{QStringLiteral("llm_content"),
+                           QStringLiteral("{\"indices\":[0],\"title\":\"标题\","
+                                          "\"description\":\"描述\",\"topics\":[\"话题\"]}")}});
+    HttpClient http;
+    LlmClient llm(&http);
+
+    const auto userPrompt = [&]() -> QString {
+        const QJsonArray records =
+            ledgerFor(QStringLiteral("POST"), QStringLiteral("/v1/chat/completions"));
+        if (records.isEmpty()) {
+            return QString();
+        }
+        const QJsonObject body = QJsonDocument::fromJson(
+            records.last().toObject().value(QStringLiteral("body")).toString().toUtf8())
+            .object();
+        const QJsonArray messages = body.value(QStringLiteral("messages")).toArray();
+        return messages.size() >= 2
+            ? messages.at(1).toObject().value(QStringLiteral("content")).toString()
+            : QString();
+    };
+
+    AsrUtterance first = makeSegment(QStringLiteral("大家好。"), 0, 1000);
+    first.speaker = QStringLiteral("1");
+    AsrUtterance second = makeSegment(QStringLiteral("欢迎来到直播间。"), 1000, 2000);
+    second.speaker = QStringLiteral("说话人 2");
+    const AsrUtterance third = makeSegment(QStringLiteral("没有标签。"), 2000, 3000);
+    AsrUtterance fourth = makeSegment(QStringLiteral("主播说。"), 3000, 4000);
+    fourth.speaker = QStringLiteral("主播");
+
+    LlmSelectionRequest request;
+    request.baseUrl = mockUrl() + QStringLiteral("/v1");
+    request.apiKey = QStringLiteral("test-key");
+    request.systemPrompt = QStringLiteral("选片");
+    request.segments = {first, second, third, fourth};
+    LlmSelectionResult result;
+    QString error;
+    QVERIFY2(llm.selectProject(request, &result, &error), qPrintable(error));
+
+    QString prompt = userPrompt();
+    QVERIFY(prompt.contains(QStringLiteral("说话人用于区分不同发言者")));
+    QVERIFY2(prompt.contains(
+                 QStringLiteral("[0] (0.00 - 1.00) 说话人 1：大家好。\n")),
+             qPrintable(prompt));
+    QVERIFY2(prompt.contains(
+                 QStringLiteral("[1] (1.00 - 2.00) 说话人 2：欢迎来到直播间。\n")),
+             qPrintable(prompt));
+    QVERIFY2(prompt.contains(
+                 QStringLiteral("[2] (2.00 - 3.00) 没有标签。\n")),
+             qPrintable(prompt));
+    QVERIFY2(!prompt.contains(QStringLiteral("[2] (2.00 - 3.00) 说话人")),
+             qPrintable(prompt));
+    QVERIFY2(prompt.contains(
+                 QStringLiteral("[3] (3.00 - 4.00) 主播：主播说。\n")),
+             qPrintable(prompt));
+
+    // 没有说话人信息时保持原有行格式，不额外插入格式说明。
+    request.segments = {makeSegment(QStringLiteral("你好。"), 0, 1000)};
+    result = LlmSelectionResult();
+    error.clear();
+    QVERIFY2(llm.selectProject(request, &result, &error), qPrintable(error));
+    prompt = userPrompt();
+    QVERIFY(!prompt.contains(QStringLiteral("说话人用于区分不同发言者")));
+    QVERIFY2(prompt.contains(QStringLiteral("[0] (0.00 - 1.00) 你好。\n")),
+             qPrintable(prompt));
 }
 
 void TestLiveMixResilience::oralAsrUrlLinkAndServerErrors()

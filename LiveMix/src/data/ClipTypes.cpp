@@ -7,20 +7,63 @@
 
 namespace {
 
-// 网关若透传说话人字段，字段名可能是 speaker / speaker_id / speaker_label；
-// 数字编号也转成字符串，界面统一按标签展示。
-QString parseSpeaker(const QJsonObject &object)
+QString speakerScalar(const QJsonValue &value)
 {
-    static const char *keys[] = {"speaker", "speaker_id", "speaker_label"};
+    if (value.isString()) {
+        const QString text = value.toString().trimmed();
+        if (!text.isEmpty()) {
+            return text;
+        }
+    } else if (value.isDouble()) {
+        return QString::number(value.toInt());
+    }
+    return QString();
+}
+
+QString parseSpeakerFields(const QJsonObject &object)
+{
+    static const char *keys[] = {"speaker",     "speaker_id", "speakerId",
+                                 "speaker_label", "speaker_name", "spk"};
     for (const char *key : keys) {
         const QJsonValue value = object.value(QLatin1String(key));
-        if (value.isString()) {
-            const QString text = value.toString().trimmed();
-            if (!text.isEmpty()) {
-                return text;
+        QString speaker = speakerScalar(value);
+        if (!speaker.isEmpty()) {
+            return speaker;
+        }
+        if (value.isObject()) {
+            // 少数返回把说话人包成对象，例如 speaker: {id: "1", label: "说话人 1"}。
+            const QJsonObject nested = value.toObject();
+            static const char *innerKeys[] = {"speaker", "speaker_id", "id",
+                                              "label", "name"};
+            for (const char *innerKey : innerKeys) {
+                speaker =
+                    speakerScalar(nested.value(QLatin1String(innerKey)));
+                if (!speaker.isEmpty()) {
+                    return speaker;
+                }
             }
-        } else if (value.isDouble()) {
-            return QString::number(value.toInt());
+        }
+    }
+    return QString();
+}
+
+// 网关若透传说话人字段，字段名可能是 speaker / speaker_id / speaker_label；
+// 火山原始结构把说话人放在 additions.speaker；数字编号也转成字符串，
+// 界面与选片提示词统一按标签展示。
+QString parseSpeaker(const QJsonObject &object)
+{
+    const QString direct = parseSpeakerFields(object);
+    if (!direct.isEmpty()) {
+        return direct;
+    }
+    static const char *nestedKeys[] = {"additions", "speaker_info", "speakerInfo"};
+    for (const char *key : nestedKeys) {
+        const QJsonValue nested = object.value(QLatin1String(key));
+        if (nested.isObject()) {
+            const QString speaker = parseSpeakerFields(nested.toObject());
+            if (!speaker.isEmpty()) {
+                return speaker;
+            }
         }
     }
     return QString();
@@ -93,7 +136,7 @@ AsrTranscript AsrTranscript::fromJson(const QJsonObject &data, QString *error)
         const QJsonObject object = value.toObject();
         AsrUtterance utterance;
         utterance.text = object.value(QStringLiteral("text")).toString();
-        utterance.speaker = object.value(QStringLiteral("speaker")).toString().trimmed();
+        utterance.speaker = parseSpeaker(object);
         // 缓存里保存的已经是 0–100 的百分数，不再做 0–1 归一化。
         utterance.confidence =
             object.value(QStringLiteral("confidence")).toDouble(-1.0);

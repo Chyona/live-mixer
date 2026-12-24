@@ -66,13 +66,13 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 ## 当前测试覆盖
 
 以下“测试函数”不含各套件的 `initTestCase` / `cleanupTestCase`；Qt Test 汇总输出会多 2×套件数。
-全量合计 **160 个测试函数 / 180 passed**（mock、TLS 代理、本机 ffmpeg 均可用时）。
+全量合计 **161 个测试函数 / 181 passed**（mock、TLS 代理、本机 ffmpeg 均可用时）。
 
 ### tst_livemix_core（18 个函数，纯逻辑，无网络）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
-| `data/ClipTypes` | `verbose_json` 分句/逐词时间线/说话人/置信度解析、无分句兜底、空结果、缓存 JSON 往返、旧缓存逐词推导、任务步骤名 |
+| `data/ClipTypes` | `verbose_json` 分句/逐词时间线/说话人（含 `additions.speaker` 与对象包装）/置信度解析、无分句兜底、空结果、缓存 JSON 往返、旧缓存逐词推导、任务步骤名 |
 | `services/CaptionTiming` | 均衡拆条、词级时间对齐、词流对不上时回退、数字/英文不被拆开、Unicode 标点清理 |
 | `oral/OralTrimPlan` | 剪口气：语气词与片尾静音删除、200ms 收尾余量、超 25% 语气词整体拒绝、过短保留兜底、越界词序号忽略 |
 | `mixcut/MixcutEditPlanBuilder` + `MixcutTypes` | 主镜头目标数量边界、字幕预设、字幕条数/字数/时间边界、主镜头无重叠连续覆盖、转场清除、缺失 clip 丢弃与空档补齐、画中画边界 |
@@ -112,13 +112,13 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `oral/OralSfxCatalog`、`mixcut/MixcutSfxCatalog`、`oral/OralCoverPrompts` | 内置目录按资源 ID 对齐、缺货忽略、顺序稳定；封面导演提示词稳定非空 |
 | `media/FfmpegLocator`、`MediaProbe`、`FfmpegUtils`、`AsrAudioChunker` | `LIVEMIX_FFMPEG_DIR` 覆盖与回退；合成视频真实探测/包数/时长/尺寸/提 MP3/裁剪/多区间合并/截帧/流信息/缓存路径；HLS 转封装/完整复用/遗留 `index-*.part.mp4` 转正/不完整 MP4 判定；无音轨视频错误处理与裁剪；中文/空格/Emoji 路径；PCM 分片归属区间连续与上下文窗口、Split 二分、Abort、非法参数、WAV 头校验 |
 
-### tst_livemix_resilience（24 个函数，需本地 mock）
+### tst_livemix_resilience（25 个函数，需本地 mock）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
 | `api/HttpClient` | hang 超时恢复、连续断连失败、截断响应、非 JSON 响应、`Retry-After` 秒/HTTP-date/边界、取消挂起请求、脱敏诊断、8 线程并发、6 线程并发下载、`downloadToFile` 成功/404/截断/取消/不可写 |
 | `api/AsrClient` | 缺 `task_id` 不轮询且不重复提交、200 错误包裹、提交 429 透传 `Retry-After`、等待阶段取消无二次提交、空参数保护 |
-| `api/LlmClient` | Markdown 围栏/裸数组/带解释文字/缺字段选片、429 按 `Retry-After` 重试、SSE 截断与断连重试后失败、请求前取消、音效选点与译文部分缺失/数组格式、参数校验、请求体模型字段（自动默认 / 指定模型覆盖选片、翻译、音效） |
+| `api/LlmClient` | Markdown 围栏/裸数组/带解释文字/缺字段选片、429 按 `Retry-After` 重试、SSE 截断与断连重试后失败、请求前取消、音效选点与译文部分缺失/数组格式、参数校验、请求体模型字段（自动默认 / 指定模型覆盖选片、翻译、音效）、选片提示词携带说话人（编号归一化 / 已有展示名保留 / 无标签回退） |
 | `oral/OralAsrClient` | `file_url` 链路成功与 multipart 字段、500/坏 JSON 失败、缺失文件/空 Key/非法地址保护、回退错误分类 |
 | `oral/OralCoverClient` | 提示词生成、生图请求体（模型/参考图/1K/画幅/seed/水印）、503 重试一次、400 不重试、空 data/坏 base64/坏 JSON/504 不重试、参数校验 |
 
