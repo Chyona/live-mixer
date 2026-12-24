@@ -83,10 +83,11 @@ inline QVector<GarmentPromptVersion> garmentVersions()
 角色仅允许：opening | product | selling | closing。
 
 >> STEP 5 时长控制
+最终成片总时长必须控制在 40～80 秒之间（按选中句段的起止时间累加计算），不得少于 40 秒，也不得超过 80 秒。
 成片要讲完同一商品的四段叙事，同时口播总时长适中：太短则信息不够，太长则完播下降。
 只通过增删、替换已选句段来卡时长，禁止从当前商品叙事之外硬补无关片段。
-时长不够：优先补合规且信息密度高的 product / selling，不要拉长 opening。
-时长超出：从后往前收，优先缩短 closing 或 selling 末段，保住 opening 黄金3秒。
+时长不够（不足 40 秒）：优先补合规且信息密度高的 product / selling，不要拉长 opening。
+时长超出（超过 80 秒）：从后往前收，优先缩短 closing 或 selling 末段，保住 opening 黄金3秒。
 
 ===HOOK_TYPES===
 用示例识别，不要用抽象定义自行发明新类型。下列示例只用于识别话术形态；选入仍须过 STEP 1。
