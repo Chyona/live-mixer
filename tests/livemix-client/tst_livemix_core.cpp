@@ -17,6 +17,7 @@
 #include "oral/OralTrimPlan.h"
 #include "oral/OralTypes.h"
 #include "services/CaptionTiming.h"
+#include "services/SrtExport.h"
 
 namespace {
 
@@ -112,6 +113,8 @@ private slots:
     void captionBalancedSplit();
     void captionWordTiming();
     void captionKeepsNumbersAndWords();
+
+    void srtExportFullTranscript();
 
     void oralTrimRemovesFillersAndSilence();
     void oralTrimRejectsExcessiveFillers();
@@ -419,6 +422,40 @@ void TestLiveMixCore::captionKeepsNumbersAndWords()
     QCOMPARE(sentences.size(), 2);
     QCOMPARE(sentences.at(0).text, QStringLiteral("价格是29.3元"));
     QCOMPARE(sentences.at(1).text, QStringLiteral("100正品"));
+}
+
+void TestLiveMixCore::srtExportFullTranscript()
+{
+    QCOMPARE(SrtExport::formatTimestamp(0), QStringLiteral("00:00:00,000"));
+    QCOMPARE(SrtExport::formatTimestamp(-5), QStringLiteral("00:00:00,000"));
+    QCOMPARE(SrtExport::formatTimestamp(3723004), QStringLiteral("01:02:03,004"));
+    QCOMPARE(SrtExport::formatTimestamp(360000000), QStringLiteral("100:00:00,000"));
+    QVERIFY(SrtExport::buildFullTranscript(AsrTranscript()).isEmpty());
+
+    AsrTranscript transcript;
+    AsrUtterance first = makeAsrUtterance(QStringLiteral("欢迎来到直播间。"), 0, 2500);
+    AsrUtterance blank = makeAsrUtterance(QStringLiteral("   "), 2500, 3000);
+    // 乱序、缺结束时间与多行文本都应被整理为合法 SRT。
+    AsrUtterance third = makeAsrUtterance(QStringLiteral("第三句\r\n第二行"), 6000, 0);
+    AsrUtterance second = makeAsrUtterance(QStringLiteral("今天讲羽绒服。"), 3000, 5000);
+    transcript.utterances = {third, blank, second, first};
+
+    const QString expected =
+        QStringLiteral(
+            "1\n"
+            "00:00:00,000 --> 00:00:02,500\n"
+            "欢迎来到直播间。\n"
+            "\n"
+            "2\n"
+            "00:00:03,000 --> 00:00:05,000\n"
+            "今天讲羽绒服。\n"
+            "\n"
+            "3\n"
+            "00:00:06,000 --> 00:00:07,000\n"
+            "第三句\n"
+            "第二行\n"
+            "\n");
+    QCOMPARE(SrtExport::buildFullTranscript(transcript), expected);
 }
 
 void TestLiveMixCore::oralTrimRemovesFillersAndSilence()

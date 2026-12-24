@@ -1133,6 +1133,12 @@ ResultsPage::ResultsPage(QWidget *parent)
     });
     m_header->addAction(m_batchButton);
 
+    m_srtButton = new Button(QStringLiteral("导出 SRT 字幕"), Button::Default, this);
+    m_srtButton->setLeadingGlyph(Icons::Glyph::Subtitles);
+    connect(m_srtButton, &QAbstractButton::clicked, this,
+            &ResultsPage::srtExportRequested);
+    m_header->addAction(m_srtButton);
+
     auto *back = new Button(QStringLiteral("← 返回视频库"), Button::Default, this);
     connect(back, &QAbstractButton::clicked, this, &ResultsPage::backRequested);
     m_header->addAction(back);
@@ -1285,6 +1291,13 @@ void ResultsPage::setDrafts(const QVector<ClipDraft> &drafts)
     updateHeader();
     updateGenerationTimes();
     updateSelectionBar();
+}
+
+void ResultsPage::setSrtExportState(bool available, const QString &unavailableReason)
+{
+    m_srtAvailable = available;
+    m_srtUnavailableReason = unavailableReason;
+    updateHeader();
 }
 
 void ResultsPage::setDownloadJob(const DraftDownloadJob &job)
@@ -1526,6 +1539,17 @@ void ResultsPage::updateHeader()
 
     if (!m_batchButton) {
         return;
+    }
+
+    if (m_srtButton) {
+        m_srtButton->setEnabled(m_srtAvailable);
+        const QString tooltip =
+            m_srtAvailable
+                ? QStringLiteral("导出当前视频直播全文的 SRT 字幕（含完整时间轴）")
+                : (m_srtUnavailableReason.isEmpty()
+                       ? QStringLiteral("暂无可导出的直播全文转写")
+                       : m_srtUnavailableReason);
+        m_srtButton->setToolTip(tooltip);
     }
 
     if (m_selecting) {

@@ -29,6 +29,8 @@ public:
     explicit ResultsPage(QWidget *parent = nullptr);
 
     void setDrafts(const QVector<ClipDraft> &drafts);
+    // 页头「导出 SRT 字幕」是否可用：需要当前源视频存在 ASR 全文转写。
+    void setSrtExportState(bool available, const QString &unavailableReason = QString());
 
     // 草稿下载状态。
     void setDownloadJob(const DraftDownloadJob &job);
@@ -54,6 +56,8 @@ signals:
     void videoExportConfirmRequested(qint64 draftRowId);
     void openDraftBatchRequested();
     void openVideoBatchRequested();
+    // 导出当前视频直播全文的 SRT 字幕。
+    void srtExportRequested();
     void batchDraftRequested(const QVector<qint64> &draftRowIds);
     void batchVideoRequested(const QVector<qint64> &draftRowIds);
     void toastRequested(const QString &message);
@@ -94,6 +98,9 @@ private:
     QWidget *m_generationBadge = nullptr;
     QLabel *m_generationValue = nullptr;
     Button *m_batchButton = nullptr;
+    Button *m_srtButton = nullptr;
+    bool m_srtAvailable = false;
+    QString m_srtUnavailableReason;
     QWidget *m_gridHost = nullptr;
     QGridLayout *m_grid = nullptr;
     QWidget *m_emptyState = nullptr;

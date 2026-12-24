@@ -53,6 +53,7 @@ set(LIVEMIX_CORE_SOURCES
     ${LIVEMIX_SRC}/data/LlmModels.cpp
     ${LIVEMIX_SRC}/data/StudioData.cpp
     ${LIVEMIX_SRC}/services/CaptionTiming.cpp
+    ${LIVEMIX_SRC}/services/SrtExport.cpp
     ${LIVEMIX_SRC}/core/MediaUtils.cpp
     ${LIVEMIX_SRC}/oral/OralTypes.cpp
     ${LIVEMIX_SRC}/oral/OralTrimPlan.cpp

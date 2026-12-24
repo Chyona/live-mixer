@@ -92,6 +92,8 @@ private:
     void refreshMaterialLibrary(bool preserveScroll = true);
     void openResultsForSource(qint64 sourceId);
     void refreshResults();
+    // 导出结果页对应视频的直播全文 SRT 字幕。
+    void exportResultsSrt();
     void refreshTasks();
     void refreshDashboard();
     void scheduleDashboardRefresh();
@@ -190,6 +192,8 @@ private:
     qint64 m_lastSourceId = -1;
     // 结果页当前展示的源视频；-1 表示展示全部草稿（如从首页进入）。
     qint64 m_resultsSourceId = -1;
+    // 结果页导出的 SRT 字幕对应的源视频；-1 表示当前无法确定唯一视频。
+    qint64 m_resultsSrtSourceId = -1;
     qint64 m_clipTaskId = -1;
     bool m_clipTaskActive = false;
     int m_clipStep = -1;

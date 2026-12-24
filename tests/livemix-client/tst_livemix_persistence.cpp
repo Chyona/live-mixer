@@ -1453,6 +1453,17 @@ void TestLiveMixPersistence::repositoryAsrCacheIsolationAndCorruption()
     error.clear();
     QVERIFY(repo.loadCachedAsr(sourceId, QStringLiteral("fp"), nullptr, &found, &error));
     QVERIFY(!found);
+    found = true;
+    QVERIFY(repo.hasAsrResult(sourceId, &found, &error));
+    QVERIFY(!found);
+    found = true;
+    QVERIFY(repo.hasAsrResult(99999, &found, &error));
+    QVERIFY(!found);
+    found = true;
+    AsrTranscript missingFull;
+    QVERIFY(repo.loadAsrResult(sourceId, &missingFull, &found, &error));
+    QVERIFY(!found);
+    QVERIFY(missingFull.isEmpty());
 
     QVERIFY(repo.saveAsrResult(sourceId, QStringLiteral("fp-size-100"),
                                sampleTranscript(QStringLiteral("第一版转写")), &error));
@@ -1463,6 +1474,17 @@ void TestLiveMixPersistence::repositoryAsrCacheIsolationAndCorruption()
     QCOMPARE(loaded.text, QStringLiteral("第一版转写"));
     QCOMPARE(loaded.utterances.size(), 1);
     QCOMPARE(loaded.utterances.first().endMs, qint64(1200));
+
+    // 直播全文导出不校验源文件指纹，始终读取该源最新保存的完整转写稿。
+    found = false;
+    QVERIFY(repo.hasAsrResult(sourceId, &found, &error));
+    QVERIFY(found);
+    found = false;
+    AsrTranscript full;
+    QVERIFY(repo.loadAsrResult(sourceId, &full, &found, &error));
+    QVERIFY(found);
+    QCOMPARE(full.text, QStringLiteral("第一版转写"));
+    QCOMPARE(full.utterances.size(), 1);
 
     // 源文件指纹变化后缓存失效，不会返回旧结果。
     found = true;
@@ -1495,6 +1517,11 @@ void TestLiveMixPersistence::repositoryAsrCacheIsolationAndCorruption()
     QVERIFY(repo.loadCachedAsr(sourceId, QStringLiteral("fp-size-200"), &loaded, &found, &error));
     QVERIFY(!found);
     QVERIFY(loaded.isEmpty());
+    found = true;
+    full = AsrTranscript();
+    QVERIFY(repo.loadAsrResult(sourceId, &full, &found, &error));
+    QVERIFY(!found);
+    QVERIFY(full.isEmpty());
 }
 
 void TestLiveMixPersistence::repositoryAsrChunkCache()

@@ -41,6 +41,12 @@ public:
     bool saveAsrResult(qint64 sourceId, const QString &fingerprint,
                        const AsrTranscript &transcript, QString *error = nullptr);
 
+    // 读取源视频保存的完整转写稿（直播全文），不校验源文件指纹：
+    // 结果页导出 SRT 时即使源文件已移动或删除也能导出已完成的转写。
+    bool hasAsrResult(qint64 sourceId, bool *found, QString *error = nullptr) const;
+    bool loadAsrResult(qint64 sourceId, AsrTranscript *transcript, bool *found,
+                       QString *error = nullptr) const;
+
     // 分片级 ASR 缓存：长直播按分片识别后逐片缓存，任务重跑/失败恢复时
     // 只重做未完成分片，避免重复计费。cacheKey 含源指纹、样本区间与模型名。
     bool loadCachedAsrChunk(qint64 sourceId, const QString &cacheKey,
