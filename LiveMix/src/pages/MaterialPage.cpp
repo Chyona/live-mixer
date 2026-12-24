@@ -11,12 +11,17 @@
 #include "../ui/StudioWidgets.h"
 
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDragLeaveEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QEnterEvent>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMimeData>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
@@ -24,8 +29,10 @@
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <functional>
@@ -96,6 +103,164 @@ bool matchesFilter(const MediaSource &source, const QString &filter)
         || source.note.contains(filter, Qt::CaseInsensitive);
 }
 
+QStringList localFilePaths(const QMimeData *mimeData)
+{
+    QStringList paths;
+    if (!mimeData || !mimeData->hasUrls()) {
+        return paths;
+    }
+    QSet<QString> seen;
+    for (const QUrl &url : mimeData->urls()) {
+        if (!url.isLocalFile()) {
+            continue;
+        }
+        const QString path = url.toLocalFile();
+        if (path.isEmpty() || seen.contains(path)) {
+            continue;
+        }
+        seen.insert(path);
+        paths.append(path);
+    }
+    return paths;
+}
+
+// 页面级拖放/导入进度遮罩：拖入文件时提示松开以批量导入，导入过程中显示进度。
+class MaterialDropOverlay : public QWidget
+{
+public:
+    explicit MaterialDropOverlay(QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setFocusPolicy(Qt::NoFocus);
+        hide();
+    }
+
+    void showDropPrompt(int videoCount, int ignoredCount)
+    {
+        m_mode = Mode::DropPrompt;
+        m_videoCount = videoCount;
+        m_ignoredCount = ignoredCount;
+        show();
+        raise();
+        update();
+    }
+
+    void showImportProgress(int finished, int total)
+    {
+        m_mode = Mode::Progress;
+        m_finished = finished;
+        m_total = total;
+        show();
+        raise();
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.fillRect(rect(), Theme::alpha(Theme::Bg0, 0.86));
+
+        const int panelW = qMin(width() - 48, 480);
+        const int panelH = 204;
+        const QRectF panel((width() - panelW) / 2.0, (height() - panelH) / 2.0,
+                           panelW, panelH);
+        painter.setBrush(Theme::alpha(Theme::Surface1, 0.98));
+        if (m_mode == Mode::DropPrompt) {
+            QPen pen(Theme::alpha(Theme::Primary, 0.85), 1.5, Qt::DashLine);
+            pen.setDashPattern({5, 4});
+            painter.setPen(pen);
+        } else {
+            painter.setPen(QPen(Theme::BorderStrong, 1.0));
+        }
+        painter.drawRoundedRect(panel.adjusted(0.75, 0.75, -0.75, -0.75), 14, 14);
+
+        const QRectF iconRect(panel.center().x() - 16, panel.top() + 26, 32, 32);
+        if (m_mode == Mode::DropPrompt) {
+            Icons::paint(&painter, iconRect, Icons::Glyph::Upload, Theme::Primary, 2.0);
+        } else {
+            Icons::paint(&painter, iconRect, Icons::Glyph::Video, Theme::Primary, 2.0);
+        }
+
+        const QRectF titleRect(panel.left() + 24, panel.top() + 70,
+                               panel.width() - 48, 28);
+        painter.setFont(Theme::font(16, 600));
+        painter.setPen(Theme::Text1);
+        QString title;
+        if (m_mode == Mode::DropPrompt) {
+            title = m_videoCount > 0
+                ? QStringLiteral("松开以导入 %1 个视频").arg(m_videoCount)
+                : QStringLiteral("仅支持视频文件");
+        } else {
+            title = QStringLiteral("正在导入 %1 / %2").arg(m_finished).arg(m_total);
+        }
+        painter.drawText(titleRect, Qt::AlignHCenter | Qt::AlignVCenter, title);
+
+        painter.setFont(Theme::font(12));
+        painter.setPen(Theme::Text2);
+        if (m_mode == Mode::DropPrompt) {
+            QString hint;
+            if (m_videoCount > 0) {
+                hint = m_ignoredCount > 0
+                    ? QStringLiteral("另有 %1 个文件将被忽略（仅支持 %2，单文件 ≤ 10 GB）")
+                          .arg(m_ignoredCount)
+                          .arg(MediaUtils::videoFormatHint())
+                    : QStringLiteral("仅支持 %1，单文件 ≤ 10 GB")
+                          .arg(MediaUtils::videoFormatHint());
+            } else {
+                hint = QStringLiteral("请拖入本地视频文件：%1，单文件 ≤ 10 GB")
+                           .arg(MediaUtils::videoFormatHint());
+            }
+            painter.drawText(QRectF(panel.left() + 24, panel.top() + 104,
+                                    panel.width() - 48, 44),
+                             Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, hint);
+            painter.setPen(Theme::Text3);
+            painter.drawText(QRectF(panel.left() + 24, panel.bottom() - 44,
+                                    panel.width() - 48, 22),
+                             Qt::AlignHCenter | Qt::AlignVCenter,
+                             QStringLiteral("将添加到「我的视频」并自动生成封面"));
+            return;
+        }
+
+        painter.drawText(QRectF(panel.left() + 24, panel.top() + 102,
+                                panel.width() - 48, 22),
+                         Qt::AlignHCenter | Qt::AlignVCenter,
+                         QStringLiteral("正在读取视频信息，完成后会自动添加到视频库"));
+        const QRectF track(panel.center().x() - panelW * 0.32, panel.top() + 144,
+                           panelW * 0.64, 5);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(Theme::Surface3);
+        painter.drawRoundedRect(track, 2.5, 2.5);
+        const qreal ratio =
+            m_total > 0 ? qBound<qreal>(0.0, qreal(m_finished) / m_total, 1.0) : 0.0;
+        if (ratio > 0.0) {
+            const qreal fillW = qMin(track.width(), qMax<qreal>(5.0, track.width() * ratio));
+            painter.setBrush(Theme::Primary);
+            painter.drawRoundedRect(QRectF(track.left(), track.top(), fillW,
+                                           track.height()),
+                                    2.5, 2.5);
+        }
+        painter.setFont(Theme::font(11));
+        painter.setPen(Theme::Text3);
+        painter.drawText(QRectF(panel.left() + 24, panel.bottom() - 40,
+                                panel.width() - 48, 22),
+                         Qt::AlignHCenter | Qt::AlignVCenter,
+                         QStringLiteral("请稍候，导入过程中可随时切换到其他页面"));
+    }
+
+private:
+    enum class Mode { DropPrompt, Progress };
+
+    Mode m_mode = Mode::DropPrompt;
+    int m_videoCount = 0;
+    int m_ignoredCount = 0;
+    int m_finished = 0;
+    int m_total = 0;
+};
+
 // 异步生成视频库卡片封面：命中缓存直接回调，否则后台调用 ffmpeg 截帧。
 class PosterLoader : public QObject
 {
@@ -107,6 +272,7 @@ public:
                  QObject *parent)
         : QObject(parent)
         , m_videoPath(videoPath)
+        , m_positionMs(positionMs)
         , m_onReady(std::move(onReady))
         , m_onError(std::move(onError))
     {
@@ -122,22 +288,83 @@ public:
                 return;
             }
         }
-        start(positionMs);
+        requestSlot();
     }
 
     ~PosterLoader() override
     {
+        waitingQueue().removeAll(this);
+        m_slotRequested = false;
         if (m_process) {
-            m_process->disconnect(this);
-            if (m_process->state() != QProcess::NotRunning) {
-                m_process->kill();
-                m_process->waitForFinished(1000);
+            QProcess *process = m_process;
+            m_process = nullptr;
+            process->disconnect(this);
+            if (process->state() != QProcess::NotRunning) {
+                process->kill();
+                process->waitForFinished(1000);
             }
         }
+        releaseSlot();
     }
 
 private:
-    void start(qint64 positionMs)
+    // 批量导入几十个视频后网格会一次性创建大量卡片：限制同时运行的 ffmpeg 截帧数量。
+    static constexpr int kMaxConcurrentLoads = 3;
+
+    static QList<PosterLoader *> &waitingQueue()
+    {
+        static QList<PosterLoader *> queue;
+        return queue;
+    }
+
+    static int &activeLoads()
+    {
+        static int count = 0;
+        return count;
+    }
+
+    void requestSlot()
+    {
+        if (activeLoads() < kMaxConcurrentLoads) {
+            ++activeLoads();
+            m_holdingSlot = true;
+            start();
+            return;
+        }
+        m_slotRequested = true;
+        waitingQueue().append(this);
+    }
+
+    void releaseSlot()
+    {
+        if (!m_holdingSlot) {
+            return;
+        }
+        m_holdingSlot = false;
+        if (activeLoads() > 0) {
+            --activeLoads();
+        }
+        scheduleNext();
+    }
+
+    static void scheduleNext()
+    {
+        auto &queue = waitingQueue();
+        while (!queue.isEmpty() && activeLoads() < kMaxConcurrentLoads) {
+            PosterLoader *next = queue.takeFirst();
+            next->m_slotRequested = false;
+            ++activeLoads();
+            next->m_holdingSlot = true;
+            // 延迟到下一轮事件循环启动，避免连续失败时递归启动下一张封面。
+            QTimer::singleShot(0, next, [next] {
+                if (next->m_holdingSlot) {
+                    next->start();
+                }
+            });
+        }
+    }
+
+    void start()
     {
         const QString ffmpeg = FfmpegLocator::ffmpegPath();
         if (ffmpeg.isEmpty() || !QDir().mkpath(QFileInfo(m_cachePath).absolutePath())) {
@@ -146,6 +373,7 @@ private:
                 QStringLiteral("video=%1; cache=%2; ffmpeg=%3")
                     .arg(m_videoPath, m_cachePath, ffmpeg),
                 QString(), QStringLiteral("poster"));
+            releaseSlot();
             return;
         }
 
@@ -185,6 +413,28 @@ private:
                         }
                     }
                     process->deleteLater();
+                    if (m_process == process) {
+                        m_process = nullptr;
+                    }
+                    releaseSlot();
+                });
+        connect(process, &QProcess::errorOccurred, this,
+                [this, process](QProcess::ProcessError error) {
+                    if (error != QProcess::FailedToStart) {
+                        return;
+                    }
+                    qWarning() << "[preview] poster ffmpeg failed to start:" << m_videoPath
+                               << process->errorString();
+                    Telemetry::reportDegraded(
+                        QStringLiteral("preview"), QStringLiteral("素材封面生成失败"),
+                        QStringLiteral("video=%1; cache=%2; error=%3")
+                            .arg(m_videoPath, m_cachePath, process->errorString()),
+                        QString(), QStringLiteral("poster"));
+                    process->deleteLater();
+                    if (m_process == process) {
+                        m_process = nullptr;
+                    }
+                    releaseSlot();
                 });
 #ifdef Q_OS_WIN
         process->setCreateProcessArgumentsModifier(
@@ -192,7 +442,7 @@ private:
                 args->flags |= CREATE_NO_WINDOW;
             });
 #endif
-        const double seconds = qMax<qint64>(0, positionMs) / 1000.0;
+        const double seconds = qMax<qint64>(0, m_positionMs) / 1000.0;
         const QStringList args = {
             QStringLiteral("-y"),
             QStringLiteral("-nostdin"),
@@ -214,10 +464,13 @@ private:
 
     QString m_videoPath;
     QString m_cachePath;
+    qint64 m_positionMs = 0;
     QByteArray m_errorOutput;
     std::function<void(const QImage &)> m_onReady;
     ErrorCallback m_onError;
     QPointer<QProcess> m_process;
+    bool m_holdingSlot = false;
+    bool m_slotRequested = false;
 };
 
 class MaterialCard : public Card
@@ -563,6 +816,8 @@ MaterialPage::MaterialPage(QWidget *parent)
 
     auto *search = new SearchBox(this);
     m_searchEdit = search->lineEdit();
+    // 搜索框默认接收文本拖放，会拦住文件拖入；关闭后拖放事件交给页面统一处理。
+    m_searchEdit->setAcceptDrops(false);
     header->addAction(search);
 
     auto *record = new Button(QStringLiteral("录制直播"), Button::DangerSoft, this);
@@ -590,7 +845,8 @@ MaterialPage::MaterialPage(QWidget *parent)
     emptyTitle->setAlignment(Qt::AlignCenter);
     emptyLayout->addWidget(emptyTitle);
     auto *emptyHint = Ui::label(
-        QStringLiteral("点击右上角「录制直播」或「导入本地视频」开始。"),
+        QStringLiteral("点击右上角「录制直播」或「导入本地视频」开始，"
+                       "也可以把本地视频直接拖到这里。"),
         12, 400, Theme::Text3, m_emptyState);
     emptyHint->setAlignment(Qt::AlignCenter);
     emptyHint->setWordWrap(true);
@@ -610,6 +866,105 @@ MaterialPage::MaterialPage(QWidget *parent)
         m_filter = text.trimmed();
         applyFilter();
     });
+
+    // 页面级拖放：卡片、页头和空白区域都不接收拖放，事件会冒泡到这里。
+    setAcceptDrops(true);
+    m_dropOverlay = new MaterialDropOverlay(this);
+    m_dropOverlay->setGeometry(rect());
+    m_dropOverlay->hide();
+}
+
+void MaterialPage::resizeEvent(QResizeEvent *event)
+{
+    Page::resizeEvent(event);
+    if (m_dropOverlay) {
+        m_dropOverlay->setGeometry(rect());
+        if (m_dropOverlay->isVisible()) {
+            m_dropOverlay->raise();
+        }
+    }
+}
+
+void MaterialPage::dragEnterEvent(QDragEnterEvent *event)
+{
+    const QStringList paths = localFilePaths(event->mimeData());
+    if (paths.isEmpty() || m_importInProgress) {
+        event->ignore();
+        return;
+    }
+    updateDropPrompt(paths);
+    event->acceptProposedAction();
+}
+
+void MaterialPage::dragMoveEvent(QDragMoveEvent *event)
+{
+    const QStringList paths = localFilePaths(event->mimeData());
+    if (paths.isEmpty() || m_importInProgress) {
+        event->ignore();
+        return;
+    }
+    if (m_dropOverlay && !m_dropOverlay->isVisible()) {
+        updateDropPrompt(paths);
+    }
+    event->acceptProposedAction();
+}
+
+void MaterialPage::dragLeaveEvent(QDragLeaveEvent *event)
+{
+    if (!m_importInProgress && m_dropOverlay) {
+        m_dropOverlay->hide();
+    }
+    QWidget::dragLeaveEvent(event);
+}
+
+void MaterialPage::dropEvent(QDropEvent *event)
+{
+    if (m_importInProgress) {
+        event->ignore();
+        return;
+    }
+    if (m_dropOverlay) {
+        m_dropOverlay->hide();
+    }
+    const QStringList paths = localFilePaths(event->mimeData());
+    if (paths.isEmpty()) {
+        event->ignore();
+        return;
+    }
+    event->acceptProposedAction();
+    emit localVideosDropped(paths);
+}
+
+void MaterialPage::setImportProgress(int finished, int total)
+{
+    if (!m_dropOverlay) {
+        return;
+    }
+    if (total <= 0) {
+        m_importInProgress = false;
+        m_dropOverlay->hide();
+        return;
+    }
+    m_importInProgress = true;
+    auto *overlay = static_cast<MaterialDropOverlay *>(m_dropOverlay);
+    overlay->showImportProgress(qBound(0, finished, total), total);
+    overlay->setGeometry(rect());
+}
+
+void MaterialPage::updateDropPrompt(const QStringList &paths)
+{
+    if (!m_dropOverlay || m_importInProgress) {
+        return;
+    }
+    int supported = 0;
+    for (const QString &path : paths) {
+        if (MediaUtils::checkLocalVideoFile(path) == MediaUtils::LocalVideoCheck::Ok) {
+            ++supported;
+        }
+    }
+    auto *overlay = static_cast<MaterialDropOverlay *>(m_dropOverlay);
+    overlay->showDropPrompt(supported, paths.size() - supported);
+    overlay->setGeometry(rect());
 }
 
 void MaterialPage::setSources(const QVector<MediaSource> &sources, bool preserveScroll)

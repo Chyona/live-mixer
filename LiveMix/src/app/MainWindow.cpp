@@ -89,8 +89,6 @@
 
 namespace {
 
-constexpr qint64 kMaxLocalVideoBytes = 10LL * 1024 * 1024 * 1024;
-
 QString formatFileSize(qint64 bytes)
 {
     constexpr double kMb = 1024.0 * 1024.0;
@@ -104,42 +102,11 @@ QString formatFileSize(qint64 bytes)
     return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 0);
 }
 
-const QStringList &videoExtensions()
-{
-    static const QStringList extensions = {
-        QStringLiteral("mp4"),  QStringLiteral("mov"),  QStringLiteral("mkv"),
-        QStringLiteral("flv"),  QStringLiteral("ts"),   QStringLiteral("m2ts"),
-        QStringLiteral("avi"),  QStringLiteral("webm"), QStringLiteral("m4v"),
-        QStringLiteral("mpg"),  QStringLiteral("mpeg"), QStringLiteral("wmv"),
-        QStringLiteral("3gp"),  QStringLiteral("m3u8"),
-    };
-    return extensions;
-}
-
-bool isSupportedVideoFile(const QString &path)
-{
-    const QFileInfo info(path);
-    return info.isFile() && info.isReadable()
-        && videoExtensions().contains(info.suffix().toLower());
-}
-
 bool isInsideOtherAppContainer(const QString &path)
 {
     const QString home = QDir::homePath();
     return path.startsWith(home + QStringLiteral("/Library/Containers/"))
         || path.startsWith(home + QStringLiteral("/Library/Group Containers/"));
-}
-
-QString videoFormatHint()
-{
-    return QStringLiteral("mp4 / mov / mkv / flv / ts / m3u8");
-}
-
-QString videoFileFilter()
-{
-    return QStringLiteral(
-        "视频文件 (*.mp4 *.mov *.mkv *.flv *.ts *.m2ts *.avi *.webm *.m4v "
-        "*.mpg *.mpeg *.wmv *.3gp *.m3u8)");
 }
 
 bool isDouyinRoomNumber(const QString &text)
@@ -221,23 +188,38 @@ public:
 
     void setFilePath(const QString &path)
     {
-        m_filePath = QFileInfo(path).absoluteFilePath();
+        setFilePaths(path.isEmpty() ? QStringList() : QStringList{path});
+    }
+
+    void setFilePaths(const QStringList &paths)
+    {
+        QStringList normalized;
+        QSet<QString> seen;
+        for (const QString &path : paths) {
+            const QString absolute = QFileInfo(path).absoluteFilePath();
+            if (absolute.isEmpty() || seen.contains(absolute)) {
+                continue;
+            }
+            seen.insert(absolute);
+            normalized.append(absolute);
+        }
+        m_filePaths = normalized;
         update();
-        if (m_onFileSelected) {
-            m_onFileSelected(m_filePath);
+        if (m_onFilesSelected) {
+            m_onFilesSelected(m_filePaths);
         }
     }
 
-    QString filePath() const { return m_filePath; }
+    QStringList filePaths() const { return m_filePaths; }
 
     void setRejectHandler(std::function<void(const QString &)> handler)
     {
         m_onReject = std::move(handler);
     }
 
-    void setFileSelectedHandler(std::function<void(const QString &)> handler)
+    void setFilesSelectedHandler(std::function<void(const QStringList &)> handler)
     {
-        m_onFileSelected = std::move(handler);
+        m_onFilesSelected = std::move(handler);
     }
 
 protected:
@@ -276,10 +258,10 @@ protected:
     void dropEvent(QDropEvent *event) override
     {
         const QMimeData *mimeData = event->mimeData();
-        const QString path = firstSupportedPath(mimeData);
+        const QStringList paths = supportedPaths(mimeData);
         m_dropActive = false;
-        if (!path.isEmpty()) {
-            setFilePath(path);
+        if (!paths.isEmpty()) {
+            setFilePaths(paths);
             event->acceptProposedAction();
         } else if (mimeData && mimeData->hasUrls()) {
             bool hasLocalFile = false;
@@ -292,7 +274,7 @@ protected:
             if (m_onReject) {
                 m_onReject(hasLocalFile
                                ? QStringLiteral("仅支持视频文件：%1")
-                                     .arg(videoFormatHint())
+                                     .arg(MediaUtils::videoFormatHint())
                                : QStringLiteral("请拖入本地视频文件"));
             }
             event->ignore();
@@ -316,48 +298,69 @@ protected:
         penSelected(&painter);
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.75, 0.75, -0.75, -0.75), 10, 10);
 
-        if (!m_filePath.isEmpty()) {
+        if (!m_filePaths.isEmpty()) {
+            const bool multiple = m_filePaths.size() > 1;
+            const QString title = multiple
+                ? QStringLiteral("已选择 %1 个视频文件").arg(m_filePaths.size())
+                : QFileInfo(m_filePaths.first()).fileName();
             const QFontMetrics metrics(Theme::font(13, 500));
-            const QString name = metrics.elidedText(QFileInfo(m_filePath).fileName(),
-                                                    Qt::ElideMiddle, width() - 32);
+            const QString name = metrics.elidedText(title, Qt::ElideMiddle, width() - 32);
             painter.setFont(Theme::font(13, 500));
             painter.setPen(m_hovered ? Theme::Primary : Theme::Text1);
             painter.drawText(QRect(16, height() / 2 - 26, width() - 32, 24),
                              Qt::AlignCenter, name);
             painter.setFont(Theme::font(11));
             painter.setPen(Theme::Text3);
+            QString hint = QStringLiteral("点击重新选择文件");
+            if (multiple) {
+                const QFontMetrics smallMetrics(Theme::font(11));
+                const QString first = QFileInfo(m_filePaths.first()).fileName();
+                hint = smallMetrics.elidedText(
+                    QStringLiteral("包含 %1 等 · 点击重新选择").arg(first),
+                    Qt::ElideMiddle, width() - 32);
+            }
             painter.drawText(QRect(16, height() / 2 + 2, width() - 32, 20),
-                             Qt::AlignCenter, QStringLiteral("点击重新选择文件"));
+                             Qt::AlignCenter, hint);
             return;
         }
 
         painter.setFont(Theme::font(13));
         painter.setPen(m_hovered ? Theme::Text2 : Theme::Text3);
         painter.drawText(QRect(16, height() / 2 - 26, width() - 32, 24),
-                         Qt::AlignCenter, QStringLiteral("拖拽本地视频文件到此处，或点击选择"));
+                         Qt::AlignCenter,
+                         QStringLiteral("拖拽一个或多个本地视频到此处，或点击选择"));
         painter.setFont(Theme::font(11));
         painter.setPen(Theme::Text3);
         painter.drawText(
             QRect(16, height() / 2 + 2, width() - 32, 20), Qt::AlignCenter,
-            QStringLiteral("仅支持视频文件：%1，单文件 ≤ 10 GB").arg(videoFormatHint()));
+            QStringLiteral("仅支持视频文件：%1，单文件 ≤ 10 GB")
+                .arg(MediaUtils::videoFormatHint()));
     }
 
 private:
-    static QString firstSupportedPath(const QMimeData *mimeData)
+    static QStringList supportedPaths(const QMimeData *mimeData)
     {
+        QStringList paths;
         if (!mimeData || !mimeData->hasUrls()) {
-            return QString();
+            return paths;
         }
+        QSet<QString> seen;
         for (const QUrl &url : mimeData->urls()) {
             if (!url.isLocalFile()) {
                 continue;
             }
             const QString path = url.toLocalFile();
-            if (isSupportedVideoFile(path)) {
-                return path;
+            if (!MediaUtils::isSupportedVideoFile(path)) {
+                continue;
             }
+            const QString absolute = QFileInfo(path).absoluteFilePath();
+            if (absolute.isEmpty() || seen.contains(absolute)) {
+                continue;
+            }
+            seen.insert(absolute);
+            paths.append(path);
         }
-        return QString();
+        return paths;
     }
 
     void chooseFile()
@@ -366,10 +369,22 @@ private:
         if (start.isEmpty()) {
             start = QDir::homePath();
         }
-        const QString path = QFileDialog::getOpenFileName(
-            this, QStringLiteral("选择本地视频"), start, videoFileFilter());
-        if (!path.isEmpty()) {
-            setFilePath(path);
+        const QStringList selected = QFileDialog::getOpenFileNames(
+            this, QStringLiteral("选择本地视频"), start, MediaUtils::videoFileFilter());
+        if (selected.isEmpty()) {
+            return;
+        }
+        QStringList supported;
+        for (const QString &path : selected) {
+            if (MediaUtils::isSupportedVideoFile(path)) {
+                supported.append(path);
+            }
+        }
+        if (!supported.isEmpty()) {
+            setFilePaths(supported);
+        } else if (m_onReject) {
+            m_onReject(QStringLiteral("仅支持视频文件：%1")
+                           .arg(MediaUtils::videoFormatHint()));
         }
     }
 
@@ -382,11 +397,11 @@ private:
         painter->setBrush(Qt::NoBrush);
     }
 
-    QString m_filePath;
+    QStringList m_filePaths;
     bool m_hovered = false;
     bool m_dropActive = false;
     std::function<void(const QString &)> m_onReject;
-    std::function<void(const QString &)> m_onFileSelected;
+    std::function<void(const QStringList &)> m_onFilesSelected;
 };
 
 // 本地视频预览缩略图：按控件尺寸等比裁剪绘制，保持圆角。
@@ -505,6 +520,7 @@ public:
 
         auto *hint = Ui::label(QStringLiteral("点击缩略图打开视频预览"), 11, 400,
                                Theme::Text3, info);
+        m_hint = hint;
         layout->addWidget(hint);
         layout->addStretch(1);
 
@@ -512,11 +528,34 @@ public:
         contentLayout()->addLayout(row);
     }
 
+    void setFiles(const QStringList &paths)
+    {
+        if (paths.isEmpty()) {
+            return;
+        }
+        if (paths.size() == 1) {
+            setFile(paths.first());
+            return;
+        }
+        // 多选时不逐个阻塞探测/截帧，只给汇总信息，导入阶段再异步读取每个文件。
+        qint64 totalBytes = 0;
+        for (const QString &path : paths) {
+            totalBytes += qMax<qint64>(0, QFileInfo(path).size());
+        }
+        m_name->setText(QStringLiteral("已选择 %1 个视频文件").arg(paths.size()));
+        m_meta->setText(QStringLiteral("共 %1 · 将按选择顺序依次导入")
+                            .arg(MediaUtils::formatByteSize(totalBytes)));
+        m_thumbnail->setMessage(QStringLiteral("%1 个视频").arg(paths.size()));
+        m_thumbnail->clicked = nullptr;
+        m_hint->setText(QStringLiteral("点击「添加」开始批量导入"));
+    }
+
     void setFile(const QString &path)
     {
         m_name->setText(QFileInfo(path).fileName());
         m_meta->setText(QStringLiteral("正在读取视频信息…"));
         m_thumbnail->setMessage(QStringLiteral("正在生成预览…"));
+        m_hint->setText(QStringLiteral("点击缩略图打开视频预览"));
         // 缩略图只是截帧；点击后交给系统播放器做完整预览。
         m_thumbnail->clicked = [path] {
             QDesktopServices::openUrl(QUrl::fromLocalFile(path));
@@ -603,7 +642,218 @@ private:
     PreviewThumbnail *m_thumbnail = nullptr;
     ElidedLabel *m_name = nullptr;
     ElidedLabel *m_meta = nullptr;
+    QLabel *m_hint = nullptr;
 };
+
+// 本地视频批量导入队列：同步校验后在后台异步探测，限制并发并逐个入库，
+// 全部完成后一次性回传统计，由主窗口统一刷新素材库。
+class LocalVideoImportQueue : public QObject
+{
+public:
+    struct Summary
+    {
+        int total = 0;
+        int imported = 0;
+        int unsupported = 0;
+        int tooLarge = 0;
+        int failed = 0;
+        QString firstError;
+    };
+
+    using ProgressCallback = std::function<void(int finished, int total)>;
+    using FinishedCallback = std::function<void(const Summary &)>;
+
+    LocalVideoImportQueue(MediaRepository *repository, const QStringList &filePaths,
+                          const QString &note, ProgressCallback onProgress,
+                          FinishedCallback onFinished, QObject *parent = nullptr)
+        : QObject(parent)
+        , m_repository(repository)
+        , m_note(note)
+        , m_onProgress(std::move(onProgress))
+        , m_onFinished(std::move(onFinished))
+    {
+        QSet<QString> seen;
+        for (const QString &filePath : filePaths) {
+            if (filePath.trimmed().isEmpty()) {
+                continue;
+            }
+            const QString path =
+                QDir::cleanPath(QFileInfo(filePath).absoluteFilePath());
+            if (path.isEmpty() || seen.contains(path)) {
+                continue;
+            }
+            seen.insert(path);
+            m_candidates.append(path);
+        }
+        m_summary.total = m_candidates.size();
+    }
+
+    void start()
+    {
+        if (m_started) {
+            return;
+        }
+        m_started = true;
+        if (m_candidates.isEmpty()) {
+            finish();
+            return;
+        }
+        for (const QString &path : m_candidates) {
+            const MediaUtils::LocalVideoCheck check =
+                MediaUtils::checkLocalVideoFile(path);
+            if (check == MediaUtils::LocalVideoCheck::Unsupported) {
+                ++m_summary.unsupported;
+                ++m_resolved;
+            } else if (check == MediaUtils::LocalVideoCheck::TooLarge) {
+                ++m_summary.tooLarge;
+                ++m_resolved;
+            } else {
+                m_pending.append(path);
+            }
+        }
+        if (m_onProgress) {
+            m_progressTotal = m_pending.size();
+            if (m_progressTotal > 0) {
+                m_onProgress(0, m_progressTotal);
+            }
+        }
+        pump();
+        if (m_resolved >= m_summary.total) {
+            finish();
+        }
+    }
+
+private:
+    static constexpr int kMaxConcurrentProbes = 2;
+
+    void pump()
+    {
+        while (m_active < kMaxConcurrentProbes && !m_pending.isEmpty()) {
+            const QString path = m_pending.takeFirst();
+            ++m_active;
+            auto *task = new MediaProbe::ProbeTask(
+                path, 15000,
+                [this, path](const ProbeInfo &probe) { onProbeFinished(path, probe); },
+                this);
+            task->start();
+        }
+    }
+
+    void onProbeFinished(const QString &path, const ProbeInfo &probe)
+    {
+        --m_active;
+        if (!probe.ok) {
+            ++m_summary.failed;
+            if (m_summary.firstError.isEmpty()) {
+                m_summary.firstError = probe.error;
+            }
+            Telemetry::reportRuntimeError(
+                QStringLiteral("import"),
+                QStringLiteral("导入本地视频失败：无法读取视频信息"),
+                QStringLiteral("path=%1; error=%2").arg(path, probe.error), QString(),
+                QStringLiteral("probe"));
+        } else if (!m_repository || !m_repository->isOpen()) {
+            ++m_summary.failed;
+            if (m_summary.firstError.isEmpty()) {
+                m_summary.firstError = QStringLiteral("本地数据库不可用，无法导入视频");
+            }
+            Telemetry::reportRuntimeError(
+                QStringLiteral("import"),
+                QStringLiteral("本地数据库不可用，无法导入视频"),
+                QStringLiteral("path=%1").arg(path), QString(),
+                QStringLiteral("import_local"));
+        } else {
+            const QString title = QFileInfo(path).fileName();
+            QString error;
+            const qint64 sourceId =
+                m_repository->importLocalSource(title, path, m_note, probe, &error);
+            if (sourceId < 0) {
+                ++m_summary.failed;
+                if (m_summary.firstError.isEmpty()) {
+                    m_summary.firstError = error;
+                }
+                Telemetry::reportRuntimeError(
+                    QStringLiteral("import"),
+                    QStringLiteral("导入本地视频失败：写入素材库失败"),
+                    QStringLiteral("path=%1; error=%2").arg(path, error), QString(),
+                    QStringLiteral("import_local"));
+            } else {
+                ++m_summary.imported;
+            }
+        }
+        ++m_resolved;
+        ++m_progressFinished;
+        if (m_onProgress) {
+            m_onProgress(m_progressFinished, m_progressTotal);
+        }
+        pump();
+        if (m_resolved >= m_summary.total) {
+            finish();
+        }
+    }
+
+    void finish()
+    {
+        if (m_finished) {
+            return;
+        }
+        m_finished = true;
+        if (m_onFinished) {
+            m_onFinished(m_summary);
+        }
+        deleteLater();
+    }
+
+    MediaRepository *m_repository = nullptr;
+    QString m_note;
+    ProgressCallback m_onProgress;
+    FinishedCallback m_onFinished;
+    QStringList m_candidates;
+    QStringList m_pending;
+    Summary m_summary;
+    int m_resolved = 0;
+    int m_progressFinished = 0;
+    int m_progressTotal = 0;
+    int m_active = 0;
+    bool m_started = false;
+    bool m_finished = false;
+};
+
+QString localImportSummaryMessage(const LocalVideoImportQueue::Summary &summary)
+{
+    if (summary.total <= 0) {
+        return QString();
+    }
+    QStringList reasons;
+    if (summary.unsupported > 0) {
+        reasons << QStringLiteral("格式不支持 %1 个").arg(summary.unsupported);
+    }
+    if (summary.tooLarge > 0) {
+        reasons << QStringLiteral("超过 10 GB %1 个").arg(summary.tooLarge);
+    }
+    if (summary.failed > 0) {
+        reasons << QStringLiteral("读取失败 %1 个").arg(summary.failed);
+    }
+    if (summary.imported > 0) {
+        if (reasons.isEmpty()) {
+            return QStringLiteral("已导入 %1 个视频").arg(summary.imported);
+        }
+        return QStringLiteral("已导入 %1 个视频，跳过 %2 个（%3）")
+            .arg(summary.imported)
+            .arg(summary.total - summary.imported)
+            .arg(reasons.join(QStringLiteral("、")));
+    }
+    if (summary.failed > 0 && !summary.firstError.isEmpty()) {
+        return QStringLiteral("导入失败：%1").arg(summary.firstError);
+    }
+    if (summary.unsupported == summary.total) {
+        return QStringLiteral("仅支持视频文件：%1").arg(MediaUtils::videoFormatHint());
+    }
+    if (summary.tooLarge == summary.total) {
+        return QStringLiteral("单个本地视频不能超过 10 GB。");
+    }
+    return QStringLiteral("未导入视频（%1）").arg(reasons.join(QStringLiteral("、")));
+}
 
 QWidget *makeNotice(const QString &text, QWidget *parent)
 {
@@ -1411,6 +1661,8 @@ void MainWindow::wireSignals()
 
     connect(m_material, &MaterialPage::addSourceRequested, this,
             [this](const QString &tab) { openAddSource(tab); });
+    connect(m_material, &MaterialPage::localVideosDropped, this,
+            [this](const QStringList &paths) { importLocalVideos(paths); });
     connect(m_material, &MaterialPage::openResultsRequested, this,
             &MainWindow::openResultsForSource);
     connect(m_material, &MaterialPage::startPipelineRequested, this,
@@ -1820,9 +2072,9 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
     auto *preview = new LocalVideoPreview(localPane);
     preview->setVisible(false);
     localLayout->addWidget(preview);
-    dropZone->setFileSelectedHandler([this, preview](const QString &path) {
-        preview->setFile(path);
-        preview->setVisible(true);
+    dropZone->setFilesSelectedHandler([this, preview](const QStringList &paths) {
+        preview->setFiles(paths);
+        preview->setVisible(!paths.isEmpty());
         // 弹窗已经显示时，预览出现后需要重新计算高度并居中，避免内容重叠。
         if (m_modalOverlay) {
             m_modalOverlay->relayout();
@@ -1868,14 +2120,20 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
                         m_modalOverlay->closeModal();
                     }
                 } else {
-                    const QString path = dropZone->filePath();
-                    if (path.isEmpty()) {
+                    const QStringList paths = dropZone->filePaths();
+                    if (paths.isEmpty()) {
                         showToast(QStringLiteral("请选择本地视频文件"));
                         return;
                     }
-                    if (importLocalVideo(path, noteInput->text().trimmed())) {
-                        m_modalOverlay->closeModal();
+                    const QString note = noteInput->text().trimmed();
+                    if (paths.size() == 1) {
+                        if (importLocalVideo(paths.first(), note)) {
+                            m_modalOverlay->closeModal();
+                        }
+                        return;
                     }
+                    m_modalOverlay->closeModal();
+                    importLocalVideos(paths, note);
                 }
             });
     card->addFooterButton(cancel);
@@ -1931,8 +2189,10 @@ bool MainWindow::startOnlineRecording(const QString &uri, const QString &title)
 
 bool MainWindow::importLocalVideo(const QString &filePath, const QString &note)
 {
-    if (!isSupportedVideoFile(filePath)) {
-        const QString message = QStringLiteral("仅支持视频文件：%1").arg(videoFormatHint());
+    const MediaUtils::LocalVideoCheck check = MediaUtils::checkLocalVideoFile(filePath);
+    if (check == MediaUtils::LocalVideoCheck::Unsupported) {
+        const QString message =
+            QStringLiteral("仅支持视频文件：%1").arg(MediaUtils::videoFormatHint());
         Telemetry::reportRuntimeError(
             QStringLiteral("import"), QStringLiteral("导入本地视频失败：格式不支持"),
             QStringLiteral("path=%1; %2").arg(filePath, message), QString(),
@@ -1940,7 +2200,7 @@ bool MainWindow::importLocalVideo(const QString &filePath, const QString &note)
         showToast(message);
         return false;
     }
-    if (QFileInfo(filePath).size() > kMaxLocalVideoBytes) {
+    if (check == MediaUtils::LocalVideoCheck::TooLarge) {
         Telemetry::reportRuntimeError(
             QStringLiteral("import"), QStringLiteral("导入本地视频失败：文件过大"),
             QStringLiteral("path=%1; size=%2").arg(filePath).arg(QFileInfo(filePath).size()),
@@ -1985,6 +2245,53 @@ bool MainWindow::importLocalVideo(const QString &filePath, const QString &note)
     refreshMaterialLibrary();
     showToast(QStringLiteral("已导入 %1").arg(title));
     return true;
+}
+
+void MainWindow::importLocalVideos(const QStringList &filePaths, const QString &note)
+{
+    if (filePaths.isEmpty()) {
+        return;
+    }
+    if (m_localImportQueue) {
+        showToast(QStringLiteral("正在导入视频，请稍候…"));
+        return;
+    }
+    if (!m_repository || !m_repository->isOpen()) {
+        Telemetry::reportRuntimeError(
+            QStringLiteral("import"), QStringLiteral("本地数据库不可用，无法导入视频"),
+            QStringLiteral("count=%1").arg(filePaths.size()), QString(),
+            QStringLiteral("import_local"));
+        showToast(QStringLiteral("本地数据库不可用，无法导入视频。"));
+        return;
+    }
+    // 从首页等页面拖入/多选导入时切到视频库，便于看到进度与新卡片。
+    if (m_stack && m_material && m_stack->currentWidget() != m_material) {
+        navigateTo(QStringLiteral("material"));
+    }
+
+    auto *queue = new LocalVideoImportQueue(
+        m_repository.get(), filePaths, note,
+        [this](int finished, int total) {
+            if (m_material) {
+                m_material->setImportProgress(finished, total);
+            }
+        },
+        [this](const LocalVideoImportQueue::Summary &summary) {
+            m_localImportQueue = nullptr;
+            if (m_material) {
+                m_material->setImportProgress(0, 0);
+            }
+            if (summary.imported > 0) {
+                refreshMaterialLibrary(true);
+            }
+            const QString message = localImportSummaryMessage(summary);
+            if (!message.isEmpty()) {
+                showToast(message);
+            }
+        },
+        this);
+    m_localImportQueue = queue;
+    queue->start();
 }
 
 void MainWindow::refreshMaterialLibrary(bool preserveScroll)
@@ -3573,7 +3880,7 @@ void MainWindow::showMediaAccessDialog(const QString &title, const QString &file
         // 必须使用系统原生文件选择框：用户在其中确认选择后，macOS 才会为本应用
         // 重新授予该文件的访问权限（重建 com.apple.macl）。
         QFileDialog dialog(this, QStringLiteral("选择视频文件以授权"),
-                           info.absolutePath(), videoFileFilter());
+                           info.absolutePath(), MediaUtils::videoFileFilter());
         dialog.setFileMode(QFileDialog::ExistingFile);
         dialog.setAcceptMode(QFileDialog::AcceptOpen);
         dialog.selectFile(info.fileName());

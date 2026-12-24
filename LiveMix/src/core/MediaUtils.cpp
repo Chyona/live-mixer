@@ -14,6 +14,50 @@
 
 namespace MediaUtils {
 
+const QStringList &videoExtensions()
+{
+    static const QStringList extensions = {
+        QStringLiteral("mp4"),  QStringLiteral("mov"),  QStringLiteral("mkv"),
+        QStringLiteral("flv"),  QStringLiteral("ts"),   QStringLiteral("m2ts"),
+        QStringLiteral("avi"),  QStringLiteral("webm"), QStringLiteral("m4v"),
+        QStringLiteral("mpg"),  QStringLiteral("mpeg"), QStringLiteral("wmv"),
+        QStringLiteral("3gp"),  QStringLiteral("m3u8"),
+    };
+    return extensions;
+}
+
+bool isSupportedVideoFile(const QString &path)
+{
+    const QFileInfo info(path);
+    return info.isFile() && info.isReadable()
+        && videoExtensions().contains(info.suffix().toLower());
+}
+
+QString videoFormatHint()
+{
+    return QStringLiteral("mp4 / mov / mkv / flv / ts / m3u8");
+}
+
+QString videoFileFilter()
+{
+    return QStringLiteral(
+        "视频文件 (*.mp4 *.mov *.mkv *.flv *.ts *.m2ts *.avi *.webm *.m4v "
+        "*.mpg *.mpeg *.wmv *.3gp *.m3u8)");
+}
+
+LocalVideoCheck checkLocalVideoFile(const QString &path)
+{
+    const QFileInfo info(path);
+    if (!info.isFile() || !info.isReadable()
+        || !videoExtensions().contains(info.suffix().toLower())) {
+        return LocalVideoCheck::Unsupported;
+    }
+    if (info.size() > kMaxLocalVideoBytes) {
+        return LocalVideoCheck::TooLarge;
+    }
+    return LocalVideoCheck::Ok;
+}
+
 QString formatDuration(qint64 milliseconds)
 {
     const qint64 totalSeconds = qMax<qint64>(0, milliseconds) / 1000;

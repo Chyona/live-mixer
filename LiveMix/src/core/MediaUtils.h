@@ -1,9 +1,29 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 #include <QtGlobal>
 
 namespace MediaUtils {
+
+// 本地视频导入（源视频库页面、添加弹窗与批量导入共用）。
+constexpr qint64 kMaxLocalVideoBytes = 10LL * 1024 * 1024 * 1024;
+
+const QStringList &videoExtensions();
+bool isSupportedVideoFile(const QString &path);
+QString videoFormatHint();
+QString videoFileFilter();
+
+enum class LocalVideoCheck
+{
+    Ok,
+    // 不存在、不是普通文件、不可读或扩展名不受支持。
+    Unsupported,
+    // 格式受支持，但超过单文件体积上限。
+    TooLarge,
+};
+
+LocalVideoCheck checkLocalVideoFile(const QString &path);
 
 // Formats milliseconds as MM:SS, or H:MM:SS when the duration reaches an hour.
 QString formatDuration(qint64 milliseconds);

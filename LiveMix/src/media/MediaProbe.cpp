@@ -9,6 +9,7 @@
 #include <QJsonParseError>
 #include <QProcess>
 #include <QStringList>
+#include <QTimer>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -49,55 +50,30 @@ qint64 packetCountValue(const QJsonObject &stream, bool *ok)
     return 0;
 }
 
-} // namespace
-
-ProbeInfo MediaProbe::probe(const QString &filePath, int timeoutMs)
+void configureNoWindow(QProcess &process)
 {
-    ProbeInfo result;
-
-    const QFileInfo fileInfo(filePath);
-    if (!fileInfo.exists() || !fileInfo.isFile()) {
-        result.error = QStringLiteral("文件不存在：%1").arg(filePath);
-        return result;
-    }
-
-    const QString ffprobe = FfmpegLocator::ffprobePath();
-    if (ffprobe.isEmpty()) {
-        result.error = QStringLiteral(
-            "未找到 ffprobe。请重新安装应用，或设置 LIVEMIX_FFMPEG_DIR 指向包含 ffprobe 的目录。");
-        return result;
-    }
-
-    QProcess process;
-    process.setProgram(ffprobe);
-    process.setArguments({QStringLiteral("-v"), QStringLiteral("error"),
-                          QStringLiteral("-print_format"), QStringLiteral("json"),
-                          QStringLiteral("-show_format"), QStringLiteral("-show_streams"),
-                          filePath});
 #ifdef Q_OS_WIN
     process.setCreateProcessArgumentsModifier(
         [](QProcess::CreateProcessArguments *arguments) {
             arguments->flags |= CREATE_NO_WINDOW;
         });
+#else
+    Q_UNUSED(process);
 #endif
-    process.start();
-    if (!process.waitForStarted(3000)) {
-        result.error = QStringLiteral("无法启动 ffprobe：%1").arg(process.errorString());
-        return result;
-    }
-    if (!process.waitForFinished(timeoutMs)) {
-        process.kill();
-        process.waitForFinished(1000);
-        result.error = QStringLiteral("读取媒体信息超时。");
-        return result;
-    }
+}
 
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
-        result.error = trimmedError(QString::fromLocal8Bit(process.readAllStandardError()));
-        return result;
-    }
+QStringList probeArguments(const QString &filePath)
+{
+    return {QStringLiteral("-v"), QStringLiteral("error"),
+            QStringLiteral("-print_format"), QStringLiteral("json"),
+            QStringLiteral("-show_format"), QStringLiteral("-show_streams"),
+            filePath};
+}
 
-    const QByteArray payload = process.readAllStandardOutput();
+ProbeInfo parseProbeOutput(const QString &filePath, const QByteArray &payload)
+{
+    ProbeInfo result;
+
     QJsonParseError parseError;
     const QJsonDocument document = QJsonDocument::fromJson(payload, &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
@@ -147,10 +123,202 @@ ProbeInfo MediaProbe::probe(const QString &filePath, int timeoutMs)
     if (durationOk && durationSeconds > 0.0) {
         result.durationMs = static_cast<qint64>(durationSeconds * 1000.0 + 0.5);
     }
-    result.sizeBytes = fileInfo.size();
+    result.sizeBytes = QFileInfo(filePath).size();
     result.json = QString::fromUtf8(payload);
     result.ok = true;
     return result;
+}
+
+} // namespace
+
+ProbeInfo MediaProbe::probe(const QString &filePath, int timeoutMs)
+{
+    ProbeInfo result;
+
+    const QFileInfo fileInfo(filePath);
+    if (!fileInfo.exists() || !fileInfo.isFile()) {
+        result.error = QStringLiteral("文件不存在：%1").arg(filePath);
+        return result;
+    }
+
+    const QString ffprobe = FfmpegLocator::ffprobePath();
+    if (ffprobe.isEmpty()) {
+        result.error = QStringLiteral(
+            "未找到 ffprobe。请重新安装应用，或设置 LIVEMIX_FFMPEG_DIR 指向包含 ffprobe 的目录。");
+        return result;
+    }
+
+    QProcess process;
+    process.setProgram(ffprobe);
+    process.setArguments(probeArguments(filePath));
+    configureNoWindow(process);
+    process.start();
+    if (!process.waitForStarted(3000)) {
+        result.error = QStringLiteral("无法启动 ffprobe：%1").arg(process.errorString());
+        return result;
+    }
+    if (!process.waitForFinished(timeoutMs)) {
+        process.kill();
+        process.waitForFinished(1000);
+        result.error = QStringLiteral("读取媒体信息超时。");
+        return result;
+    }
+
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        result.error = trimmedError(QString::fromLocal8Bit(process.readAllStandardError()));
+        return result;
+    }
+
+    return parseProbeOutput(filePath, process.readAllStandardOutput());
+}
+
+MediaProbe::ProbeTask::ProbeTask(const QString &filePath, int timeoutMs,
+                                 Callback onFinished, QObject *parent)
+    : QObject(parent)
+    , m_filePath(filePath)
+    , m_timeoutMs(timeoutMs)
+    , m_onFinished(std::move(onFinished))
+{
+}
+
+MediaProbe::ProbeTask::~ProbeTask()
+{
+    cancel();
+}
+
+void MediaProbe::ProbeTask::start()
+{
+    if (m_started || m_done) {
+        return;
+    }
+    m_started = true;
+
+    const QFileInfo fileInfo(m_filePath);
+    if (!fileInfo.exists() || !fileInfo.isFile()) {
+        ProbeInfo result;
+        result.error = QStringLiteral("文件不存在：%1").arg(m_filePath);
+        QTimer::singleShot(0, this, [this, result] { finish(result); });
+        return;
+    }
+
+    const QString ffprobe = FfmpegLocator::ffprobePath();
+    if (ffprobe.isEmpty()) {
+        ProbeInfo result;
+        result.error = QStringLiteral(
+            "未找到 ffprobe。请重新安装应用，或设置 LIVEMIX_FFMPEG_DIR 指向包含 ffprobe 的目录。");
+        QTimer::singleShot(0, this, [this, result] { finish(result); });
+        return;
+    }
+
+    auto *process = new QProcess(this);
+    m_process = process;
+    process->setProgram(ffprobe);
+    process->setArguments(probeArguments(m_filePath));
+    configureNoWindow(*process);
+
+    m_timer = new QTimer(this);
+    m_timer->setSingleShot(true);
+    connect(m_timer, &QTimer::timeout, this, [this] {
+        if (m_done) {
+            return;
+        }
+        ProbeInfo result;
+        result.error = QStringLiteral("读取媒体信息超时。");
+        if (m_process) {
+            QProcess *process = m_process;
+            m_process = nullptr;
+            process->disconnect(this);
+            if (process->state() != QProcess::NotRunning) {
+                process->kill();
+                process->waitForFinished(1000);
+            }
+            process->deleteLater();
+        }
+        finish(result);
+    });
+
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process](int exitCode, QProcess::ExitStatus status) {
+                if (m_done) {
+                    return;
+                }
+                if (m_timer) {
+                    m_timer->stop();
+                }
+                ProbeInfo result;
+                if (status != QProcess::NormalExit || exitCode != 0) {
+                    result.error = trimmedError(
+                        QString::fromLocal8Bit(process->readAllStandardError()));
+                } else {
+                    result = parseProbeOutput(m_filePath,
+                                              process->readAllStandardOutput());
+                }
+                if (m_process == process) {
+                    m_process = nullptr;
+                }
+                process->deleteLater();
+                finish(result);
+            });
+
+    connect(process, &QProcess::errorOccurred, this,
+            [this, process](QProcess::ProcessError error) {
+                if (error != QProcess::FailedToStart || m_done) {
+                    return;
+                }
+                if (m_timer) {
+                    m_timer->stop();
+                }
+                ProbeInfo result;
+                result.error =
+                    QStringLiteral("无法启动 ffprobe：%1").arg(process->errorString());
+                if (m_process == process) {
+                    m_process = nullptr;
+                }
+                process->deleteLater();
+                finish(result);
+            });
+
+    m_timer->start(qMax(1, m_timeoutMs));
+    process->start();
+}
+
+void MediaProbe::ProbeTask::cancel()
+{
+    m_done = true;
+    if (m_timer) {
+        m_timer->stop();
+        m_timer->deleteLater();
+        m_timer = nullptr;
+    }
+    if (m_process) {
+        QProcess *process = m_process;
+        m_process = nullptr;
+        process->disconnect(this);
+        if (process->state() != QProcess::NotRunning) {
+            process->kill();
+            process->waitForFinished(500);
+        }
+        process->deleteLater();
+    }
+}
+
+void MediaProbe::ProbeTask::finish(const ProbeInfo &result)
+{
+    if (m_done) {
+        return;
+    }
+    m_done = true;
+    if (m_timer) {
+        m_timer->stop();
+        m_timer->deleteLater();
+        m_timer = nullptr;
+    }
+    deleteLater();
+    Callback callback = std::move(m_onFinished);
+    m_onFinished = nullptr;
+    if (callback) {
+        callback(result);
+    }
 }
 
 MediaProbe::PacketCounts MediaProbe::packetCounts(const QString &filePath, int timeoutMs)

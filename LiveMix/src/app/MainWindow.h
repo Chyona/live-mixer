@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QPointer>
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
 
@@ -84,6 +85,9 @@ private:
                        const QString &localFilePath = QString());
     bool startOnlineRecording(const QString &uri, const QString &title);
     bool importLocalVideo(const QString &filePath, const QString &note);
+    // 批量导入本地视频（页面拖放与弹窗多选）：异步探测并逐个入库，结束后统一刷新。
+    void importLocalVideos(const QStringList &filePaths,
+                           const QString &note = QString());
     // preserveScroll：刷新后恢复视频库滚动位置；进入页面时传 false 回到顶部。
     void refreshMaterialLibrary(bool preserveScroll = true);
     void openResultsForSource(qint64 sourceId);
@@ -179,6 +183,8 @@ private:
     QPointer<DraftDownloadDialog> m_downloadDialog;
     QPointer<VideoExportDialog> m_videoDialog;
     QPointer<BatchExportDialog> m_batchDialog;
+    // 本地视频批量导入队列；非空表示正在导入。
+    QPointer<QObject> m_localImportQueue;
     qint64 m_downloadDialogDraftId = -1;
     qint64 m_videoDialogDraftId = -1;
     qint64 m_lastSourceId = -1;

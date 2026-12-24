@@ -6,8 +6,13 @@
 #include <QHash>
 #include <QVector>
 
+class QDragEnterEvent;
+class QDragLeaveEvent;
+class QDragMoveEvent;
+class QDropEvent;
 class QGridLayout;
 class QLineEdit;
+class QResizeEvent;
 class QWidget;
 
 class MaterialPage : public Page
@@ -28,6 +33,9 @@ public:
     void updateDownloadStatus(qint64 sourceId, const QString &text);
     // 把视频库滚动到指定素材卡片，便于用户查看刚开始的录制/下载。
     void revealSource(qint64 sourceId);
+    // 批量导入进度：total <= 0 表示隐藏；导入期间页面暂不接受新的拖放。
+    void setImportProgress(int finished, int total);
+    bool importInProgress() const { return m_importInProgress; }
 
 signals:
     void addSourceRequested(const QString &initialTab);
@@ -37,6 +45,15 @@ signals:
     void stopRecordingRequested(qint64 sourceId);
     void deleteSourceRequested(qint64 sourceId);
     void toastRequested(const QString &message);
+    // 页面级拖放：一次拖入多个本地文件时批量导入。
+    void localVideosDropped(const QStringList &paths);
+
+protected:
+    void resizeEvent(QResizeEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dragMoveEvent(QDragMoveEvent *event) override;
+    void dragLeaveEvent(QDragLeaveEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private:
     struct PendingSource
@@ -49,14 +66,17 @@ private:
     // 重建后布局尚未生效，延迟到下一轮事件循环再恢复滚动条数值。
     void scheduleScrollRestore(int scrollValue);
     void applyFilter();
+    void updateDropPrompt(const QStringList &paths);
 
     QGridLayout *m_grid = nullptr;
     QWidget *m_gridHost = nullptr;
     QWidget *m_emptyState = nullptr;
     QLineEdit *m_searchEdit = nullptr;
+    QWidget *m_dropOverlay = nullptr;
     QVector<MediaSource> m_sources;
     QVector<PendingSource> m_pendingSources;
     QHash<qint64, QWidget *> m_cards;
     QString m_filter;
     int m_scrollRestoreGeneration = 0;
+    bool m_importInProgress = false;
 };
