@@ -1083,17 +1083,27 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
         }
     }
 
-    QTemporaryFile tempOutput(playlistInfo.absolutePath()
-                              + QStringLiteral("/index-XXXXXX.part.mp4"));
-    if (!tempOutput.open()) {
+    // Qt 6 在 Windows 上 QTemporaryFile::close() 后仍会持有文件句柄直到对象析构，
+    // 导致后续 promoteFile 的 MoveFileEx 报 ERROR_SHARING_VIOLATION。这里用内层
+    // 作用域让临时文件对象在转封装和转正前析构，同时关闭自动删除以保留 part 文件。
+    QString tempPath;
+    QString tempCreateError;
+    {
+        QTemporaryFile tempOutput(playlistInfo.absolutePath()
+                                  + QStringLiteral("/index-XXXXXX.part.mp4"));
+        if (!tempOutput.open()) {
+            tempCreateError = tempOutput.errorString();
+        } else {
+            tempPath = tempOutput.fileName();
+            tempOutput.setAutoRemove(false);
+        }
+    } // 内层作用域结束：临时文件对象析构并释放 Windows 句柄。
+    if (tempPath.isEmpty()) {
         if (error) {
-            *error = QStringLiteral("无法创建 MP4 临时文件：%1")
-                         .arg(tempOutput.errorString());
+            *error = QStringLiteral("无法创建 MP4 临时文件：%1").arg(tempCreateError);
         }
         return false;
     }
-    const QString tempPath = tempOutput.fileName();
-    tempOutput.close();
 
     const QStringList args = {
         QStringLiteral("-y"),          QStringLiteral("-nostdin"),
@@ -1154,11 +1164,10 @@ bool FfmpegUtils::ensureRecordingMp4(const QString &playlistPath, QString *mp4Pa
         }
     }
 
-    // 校验通过：关闭 QTemporaryFile 的自动删除。改名只是转正，part 本身已是
+    // 校验通过：临时文件早前已关闭自动删除。改名只是转正，part 本身已是
     // 完整可用的 MP4：改名失败时本次直接用 part 文件继续切片（ASR 缓存指纹
     // 仍绑定 m3u8，不受文件名影响），part 保留在录制目录，下次任务会走遗留
     // part 分支只重试改名，不必重新转封装整段录像。
-    tempOutput.setAutoRemove(false);
     QString promoteError;
     if (!promoteFile(tempPath, outputPath, &promoteError)) {
         qWarning() << "Unable to save complete MP4, using validated part directly:"

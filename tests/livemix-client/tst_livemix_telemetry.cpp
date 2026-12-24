@@ -16,6 +16,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 
@@ -34,6 +35,17 @@ namespace {
 QString mockUrl()
 {
     return qEnvironmentVariable("MOCK_URL").trimmed();
+}
+
+QString expectedPlatform()
+{
+#if defined(Q_OS_WIN)
+    return QStringLiteral("windows");
+#elif defined(Q_OS_MACOS)
+    return QStringLiteral("macos");
+#else
+    return QSysInfo::productType().toLower();
+#endif
 }
 
 struct AdminResponse
@@ -420,7 +432,7 @@ void TestLiveMixTelemetry::telemetryDedupeAndRedaction()
         const QJsonObject payload = QJsonDocument::fromJson(bodyText.toUtf8()).object();
         QVERIFY(!payload.value(QStringLiteral("reportId")).toString().isEmpty());
         QVERIFY(!payload.value(QStringLiteral("fingerprint")).toString().isEmpty());
-        QCOMPARE(payload.value(QStringLiteral("platform")).toString(), QStringLiteral("macos"));
+        QCOMPARE(payload.value(QStringLiteral("platform")).toString(), expectedPlatform());
         QCOMPARE(payload.value(QStringLiteral("appVersion")).toString(), QStringLiteral("v2.1.7"));
         QVERIFY(!payload.value(QStringLiteral("osName")).toString().isEmpty());
         QVERIFY(!payload.value(QStringLiteral("occurredAt")).toString().isEmpty());
@@ -633,7 +645,7 @@ void TestLiveMixTelemetry::telemetryHeartbeatPayloadAndFailureStates()
     const QJsonObject payload = QJsonDocument::fromJson(
         record.value(QStringLiteral("body")).toString().toUtf8()).object();
     QVERIFY(!payload.value(QStringLiteral("fingerprint")).toString().isEmpty());
-    QCOMPARE(payload.value(QStringLiteral("platform")).toString(), QStringLiteral("macos"));
+    QCOMPARE(payload.value(QStringLiteral("platform")).toString(), expectedPlatform());
     QCOMPARE(payload.value(QStringLiteral("appVersion")).toString(), QStringLiteral("v2.1.7"));
     QCOMPARE(payload.value(QStringLiteral("apiKey")).toString(),
              QStringLiteral("test-heartbeat-key"));

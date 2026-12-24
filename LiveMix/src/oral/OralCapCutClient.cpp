@@ -878,7 +878,7 @@ bool CapCutClient::downloadDraft(const QString &draftId,
     const QString stagingRoot =
         QDir(targetRoot).filePath(QStringLiteral(".livemix-oral-staging"));
     const QString stagingDir = QDir(stagingRoot).filePath(folderName);
-    if (!QDir().mkpath(stagingDir)) {
+    if (!MediaUtils::ensureDirectory(stagingDir)) {
         if (error) {
             *error = QStringLiteral("无法创建草稿暂存目录：%1").arg(stagingDir);
         }
@@ -1054,7 +1054,7 @@ bool CapCutClient::downloadDraft(const QString &draftId,
             localizeDraftMeta(&object, finalDir, folderName);
         }
         const QString jsonPath = QDir(stagingDir).filePath(json.relative);
-        if (!QDir().mkpath(QFileInfo(jsonPath).absolutePath())) {
+        if (!MediaUtils::ensureDirectory(QFileInfo(jsonPath).absolutePath())) {
             if (error) {
                 *error = QStringLiteral("无法创建目录：%1")
                              .arg(QFileInfo(jsonPath).absolutePath());

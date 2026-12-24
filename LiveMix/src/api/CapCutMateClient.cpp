@@ -1124,7 +1124,7 @@ bool CapCutMateClient::downloadDraft(const QString &draftId, const QString &draf
     const QString stagingRoot =
         QDir(targetRoot).filePath(QStringLiteral(".livemix-staging"));
     const QString stagingDir = QDir(stagingRoot).filePath(folderName);
-    if (!QDir().mkpath(stagingDir)) {
+    if (!MediaUtils::ensureDirectory(stagingDir)) {
         setError(QStringLiteral("无法创建草稿暂存目录：%1").arg(stagingDir));
         return false;
     }
@@ -1378,7 +1378,7 @@ bool CapCutMateClient::downloadDraft(const QString &draftId, const QString &draf
 
         const QString jsonPath = QDir(stagingDir).filePath(json.relative);
         const QFileInfo info(jsonPath);
-        if (!QDir().mkpath(info.absolutePath())) {
+        if (!MediaUtils::ensureDirectory(info.absolutePath())) {
             setError(QStringLiteral("无法创建目录：%1").arg(info.absolutePath()));
             return false;
         }

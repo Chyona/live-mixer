@@ -5,6 +5,7 @@
 #include "../core/MediaUtils.h"
 
 #include <QDebug>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QSet>
 #include <QThread>
@@ -170,6 +171,10 @@ void DraftDownloadManager::startBatch(const QVector<ClipDraft> &drafts,
     m_batchFinishedItems.clear();
     m_batchDatabasePath = databasePath;
     m_batchDraftRoot = draftRoot;
+    // 主线程提前创建共享根目录与暂存根目录，避免所有下载线程同时抢占创建同一父目录。
+    MediaUtils::ensureDirectory(m_batchDraftRoot);
+    MediaUtils::ensureDirectory(
+        QDir(m_batchDraftRoot).filePath(QStringLiteral(".livemix-staging")));
     m_batchCancelling = false;
     m_batchRunning = true;
     m_batchClock->start();

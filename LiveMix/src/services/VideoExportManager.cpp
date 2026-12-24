@@ -196,6 +196,8 @@ void VideoExportManager::startBatch(const QVector<ClipDraft> &drafts,
     m_batchCancelIds.clear();
     m_batchApiKey = apiKey;
     m_batchExportDir = exportDir;
+    // 主线程提前创建共享导出目录，避免并发导出线程同时 mkpath 同一目录。
+    MediaUtils::ensureDirectory(m_batchExportDir);
     m_batchCancelling = false;
     m_batchRunning = true;
     m_batchClock->start();

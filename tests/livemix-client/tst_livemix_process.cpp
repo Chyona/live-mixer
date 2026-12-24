@@ -52,8 +52,12 @@ bool writeFile(const QString &path, const QByteArray &data)
 
 QString probePath()
 {
-    return QDir(QCoreApplication::applicationDirPath())
-        .filePath(QStringLiteral("livemix_probe"));
+#ifdef Q_OS_WIN
+    const QString name = QStringLiteral("livemix_probe.exe");
+#else
+    const QString name = QStringLiteral("livemix_probe");
+#endif
+    return QDir(QCoreApplication::applicationDirPath()).filePath(name);
 }
 
 ProbeResult runProbe(const QString &mode, const QMap<QString, QString> &extraEnv = {},

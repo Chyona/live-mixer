@@ -36,7 +36,8 @@ tests/livemix-client/run-tests.sh
 ```
 
 依赖：CMake ≥ 3.21、Qt 6（Core / Gui / Network / Sql / Widgets / Test）、Go ≥ 1.22、python3、curl。
-macOS 上脚本会自动通过 `brew --prefix qt` 查找 Qt，也可显式设置：
+macOS 上脚本会自动通过 `brew --prefix qt` 查找 Qt；Windows（Git Bash + MSVC）上会自动查找
+`C:\Qt\<version>\msvc*_64` 并使用 Visual Studio 生成器的 `Debug` 配置；也可显式设置：
 
 ```bash
 CMAKE_PREFIX_PATH=/path/to/qt tests/livemix-client/run-tests.sh
@@ -65,8 +66,9 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ## 当前测试覆盖
 
-以下“测试函数”不含各套件的 `initTestCase` / `cleanupTestCase`；Qt Test 汇总输出会多 2×套件数。
-全量合计 **162 个测试函数 / 182 passed**（mock、TLS 代理、本机 ffmpeg 均可用时）。
+以下“测试函数”不含各套件的 `initTestCase` / `cleanupTestCase` 等 Qt Test 生命周期钩子；
+全量合计 **163 个测试函数 / 184 passed**（mock、TLS 代理、本机 ffmpeg 均可用时；Windows 上若
+本机正在运行 `LiveMixStudio.exe`，更新套件 1 条待安装校验用例会按设计跳过）。
 
 ### tst_livemix_core（19 个函数，纯逻辑，无网络）
 
@@ -100,10 +102,11 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `data/MediaRepository` | 新库 schema 与高版本库拒绝、关闭状态安全失败、素材导入/更新/删除、外键级联、录制/下载中断恢复（HLS 时长、MP4 临时文件、幂等）、草稿与导出路径、任务进度钳制与中断恢复、提示词 CRUD、ASR 整段/分片缓存隔离与损坏、不校验指纹的直播全文读取、旧 schema 迁移、8 线程并发打开读取、4 写 + 4 读线程并发读写 |
 | `model/PromptCatalog` | 内置+用户提示词顺序、摘要截断、数据库不可用回退内置 |
 
-### tst_livemix_logic（29 个函数，ffmpeg 缺失时媒体用例自动跳过）
+### tst_livemix_logic（30 个函数，ffmpeg 缺失时媒体用例自动跳过）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
+| `core/MediaUtils` | 6 线程并发 `ensureDirectory` 创建共享父目录下子目录 50 轮全部成功（Windows `mkpath` 竞态回归） |
 | `media/AudioDenoiser` | 非法输入/参数拒绝、静音保持、原地与异地一致、噪声抑制与语音保留、随机长度/声道数值稳定、30 秒长音频性能 |
 | `services/CaptionTiming` | 200 轮随机文本/词时间线不变量（单调、不越界、长度上限）、空/零时长退化 |
 | `oral/OralEditPlanBuilder` + `OralTypes` | 字幕 120 轮随机规划不变量、标题截断、关键词高亮、B-Roll 60 轮随机规划边界/重叠/素材校验、空素材与短口播、枚举 key 往返、实例 JSON 往返与旧历史默认值 |

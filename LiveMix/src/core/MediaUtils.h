@@ -37,6 +37,10 @@ bool isWithinDirectory(const QString &root, const QString &path);
 // Sums regular files recursively. Returns 0 when the path is missing.
 qint64 directorySize(const QString &path);
 
+// 并发安全地递归创建目录。Windows 上多个线程同时对同一尚未创建的共享父目录
+// 调用 QDir::mkpath 可能竞争失败（返回 false），这里在进程内串行化并做短重试。
+bool ensureDirectory(const QString &path);
+
 // Sums #EXTINF durations in an HLS playlist. Returns 0 when unavailable.
 qint64 hlsPlaylistDurationMs(const QString &playlistPath);
 
