@@ -17,6 +17,7 @@
 #include "../model/PromptCatalog.h"
 #include "../services/DraftDownloadManager.h"
 #include "../services/LiveClipService.h"
+#include "../services/SrtExport.h"
 #include "../services/TelemetryService.h"
 #include "../services/UpdateService.h"
 #include "../services/VideoExportManager.h"
@@ -72,6 +73,7 @@
 #include <QPainterPath>
 #include <QPolygonF>
 #include <QResizeEvent>
+#include <QSaveFile>
 #include <QScreen>
 #include <QSet>
 #include <QShortcut>
@@ -1752,6 +1754,8 @@ void MainWindow::wireSignals()
             &MainWindow::showDraftBatchDialog);
     connect(m_results, &ResultsPage::openVideoBatchRequested, this,
             &MainWindow::showVideoBatchDialog);
+    connect(m_results, &ResultsPage::srtExportRequested, this,
+            &MainWindow::exportResultsSrt);
     connect(m_results, &ResultsPage::batchDraftRequested, this,
             &MainWindow::requestDraftBatch);
     connect(m_results, &ResultsPage::batchVideoRequested, this,
@@ -2341,8 +2345,125 @@ void MainWindow::refreshResults()
                                       QString::number(m_resultsSourceId),
                                       QStringLiteral("refresh_drafts"));
     }
+    // SRT 字幕导出针对单个源视频的直播全文：从视频库进入结果页时直接用该视频；
+    // 从首页进入（展示全部草稿）时，只有全部草稿属于同一视频才可导出。
+    qint64 srtSourceId = -1;
+    if (m_resultsSourceId >= 0) {
+        srtSourceId = m_resultsSourceId;
+    } else if (!drafts.isEmpty()) {
+        const qint64 sharedSourceId = drafts.first().sourceId;
+        bool shared = sharedSourceId >= 0;
+        for (const ClipDraft &draft : drafts) {
+            if (draft.sourceId != sharedSourceId) {
+                shared = false;
+                break;
+            }
+        }
+        if (shared) {
+            srtSourceId = sharedSourceId;
+        }
+    }
+    m_resultsSrtSourceId = srtSourceId;
+
+    bool srtAvailable = false;
+    QString srtUnavailableReason;
+    if (srtSourceId < 0) {
+        srtUnavailableReason =
+            drafts.isEmpty()
+                ? QStringLiteral("暂无可导出的直播全文转写")
+                : QStringLiteral(
+                      "当前展示多个视频的草稿，请从视频库进入单个视频的结果页后导出 SRT 字幕");
+    } else {
+        bool found = false;
+        QString srtError;
+        if (!m_repository->hasAsrResult(srtSourceId, &found, &srtError)) {
+            qWarning() << "Failed to check ASR transcript:" << srtError;
+            srtUnavailableReason = QStringLiteral("读取直播全文转写失败，无法导出 SRT 字幕");
+        } else if (!found) {
+            srtUnavailableReason =
+                QStringLiteral("该视频暂无直播全文转写，请先完成一次一键成片");
+        } else {
+            srtAvailable = true;
+        }
+    }
+    m_results->setSrtExportState(srtAvailable, srtUnavailableReason);
     m_results->setDrafts(drafts);
     scheduleDashboardRefresh();
+}
+
+void MainWindow::exportResultsSrt()
+{
+    if (!m_repository || !m_repository->isOpen()) {
+        showToast(QStringLiteral("本地数据库不可用，无法导出 SRT 字幕。"));
+        return;
+    }
+    const qint64 sourceId = m_resultsSrtSourceId;
+    if (sourceId < 0) {
+        showToast(QStringLiteral("请从视频库进入单个视频的结果页后再导出 SRT 字幕。"));
+        return;
+    }
+
+    QString error;
+    const MediaSource source = m_repository->source(sourceId, &error);
+    if (source.id < 0) {
+        showToast(error.isEmpty() ? QStringLiteral("未找到对应的源视频。") : error);
+        return;
+    }
+
+    AsrTranscript transcript;
+    bool found = false;
+    error.clear();
+    if (!m_repository->loadAsrResult(sourceId, &transcript, &found, &error)) {
+        showToast(error);
+        return;
+    }
+    if (!found) {
+        showToast(QStringLiteral("该视频暂无直播全文转写，请先完成一次一键成片。"));
+        return;
+    }
+    const QString srtText = SrtExport::buildFullTranscript(transcript);
+    if (srtText.isEmpty()) {
+        showToast(QStringLiteral("转写内容为空，无法导出 SRT 字幕。"));
+        return;
+    }
+
+    const AppConfig config = m_configStore ? m_configStore->config() : AppConfig();
+    QString startDir = config.storage.exportDir.trimmed();
+    if (!startDir.isEmpty() && !QDir(startDir).exists()) {
+        QDir().mkpath(startDir);
+    }
+    if (startDir.isEmpty() || !QDir(startDir).exists()) {
+        startDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        if (startDir.isEmpty()) {
+            startDir = QDir::homePath();
+        }
+    }
+    QString baseName = source.title.trimmed().isEmpty()
+        ? QStringLiteral("直播全文")
+        : MediaUtils::sanitizeFileComponent(source.title, 48);
+    const QString defaultPath =
+        QDir(startDir).filePath(baseName + QStringLiteral(".srt"));
+    QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出 SRT 字幕"), defaultPath,
+        QStringLiteral("SRT 字幕文件 (*.srt)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    if (!path.endsWith(QStringLiteral(".srt"), Qt::CaseInsensitive)) {
+        path += QStringLiteral(".srt");
+    }
+
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        showToast(QStringLiteral("导出 SRT 字幕失败：%1").arg(file.errorString()));
+        return;
+    }
+    file.write(srtText.toUtf8());
+    if (!file.commit()) {
+        showToast(QStringLiteral("导出 SRT 字幕失败：%1").arg(file.errorString()));
+        return;
+    }
+    showToast(QStringLiteral("SRT 字幕已导出：%1").arg(QFileInfo(path).fileName()));
 }
 
 void MainWindow::refreshTasks()

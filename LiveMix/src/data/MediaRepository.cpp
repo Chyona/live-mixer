@@ -1059,6 +1059,76 @@ bool MediaRepository::saveAsrResult(qint64 sourceId, const QString &fingerprint,
     return true;
 }
 
+bool MediaRepository::hasAsrResult(qint64 sourceId, bool *found, QString *error) const
+{
+    if (found) {
+        *found = false;
+    }
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral("SELECT 1 FROM asr_results WHERE source_id = ?"));
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("读取 ASR 缓存失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (found) {
+        *found = query.next();
+    }
+    return true;
+}
+
+bool MediaRepository::loadAsrResult(qint64 sourceId, AsrTranscript *transcript,
+                                    bool *found, QString *error) const
+{
+    if (found) {
+        *found = false;
+    }
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "SELECT data_json FROM asr_results WHERE source_id = ?"));
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("读取 ASR 缓存失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (!query.next()) {
+        return true;
+    }
+    const QJsonObject data =
+        QJsonDocument::fromJson(query.value(0).toString().toUtf8()).object();
+    if (data.isEmpty()) {
+        return true;
+    }
+    if (transcript) {
+        *transcript = AsrTranscript::fromJson(data, nullptr);
+        if (transcript->isEmpty()) {
+            return true;
+        }
+    }
+    if (found) {
+        *found = true;
+    }
+    return true;
+}
+
 bool MediaRepository::loadCachedAsrChunk(qint64 sourceId, const QString &cacheKey,
                                          AsrTranscript *transcript, bool *found,
                                          QString *error) const

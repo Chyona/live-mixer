@@ -168,6 +168,8 @@ qt_add_executable(LiveMixStudio
     src/services/UpdateService.cpp
     src/services/CaptionTiming.h
     src/services/CaptionTiming.cpp
+    src/services/SrtExport.h
+    src/services/SrtExport.cpp
     src/services/VideoExportJob.h
     src/services/VideoExporter.h
     src/services/VideoExporter.cpp

@@ -66,14 +66,15 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 ## 当前测试覆盖
 
 以下“测试函数”不含各套件的 `initTestCase` / `cleanupTestCase`；Qt Test 汇总输出会多 2×套件数。
-全量合计 **161 个测试函数 / 181 passed**（mock、TLS 代理、本机 ffmpeg 均可用时）。
+全量合计 **162 个测试函数 / 182 passed**（mock、TLS 代理、本机 ffmpeg 均可用时）。
 
-### tst_livemix_core（18 个函数，纯逻辑，无网络）
+### tst_livemix_core（19 个函数，纯逻辑，无网络）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
 | `data/ClipTypes` | `verbose_json` 分句/逐词时间线/说话人（含 `additions.speaker` 与对象包装）/置信度解析、无分句兜底、空结果、缓存 JSON 往返、旧缓存逐词推导、任务步骤名 |
 | `services/CaptionTiming` | 均衡拆条、词级时间对齐、词流对不上时回退、数字/英文不被拆开、Unicode 标点清理 |
+| `services/SrtExport` | 直播全文导出 SRT：时间码格式、乱序/空句段整理、缺结束时间补齐、多行文本规范化、空转写返回空 |
 | `oral/OralTrimPlan` | 剪口气：语气词与片尾静音删除、200ms 收尾余量、超 25% 语气词整体拒绝、过短保留兜底、越界词序号忽略 |
 | `mixcut/MixcutEditPlanBuilder` + `MixcutTypes` | 主镜头目标数量边界、字幕预设、字幕条数/字数/时间边界、主镜头无重叠连续覆盖、转场清除、缺失 clip 丢弃与空档补齐、画中画边界 |
 | `core/MediaUtils` | 时长/字节格式、目录包含判断、递归目录大小、HLS `#EXTINF` 总时长、文件名清理、权限错误文案识别 |
@@ -96,7 +97,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `core/ServiceEndpoints` | 内置地址拼接、`LIVEMIX_BACKEND_URL` 覆盖与末尾斜杠清理、`backendApiUrl` 前导斜杠 |
 | `core/DraftDirectory` | `root_meta_info.json` / `.recycle_bin` 标记、只读目录拒绝、选中根/上级/多级子目录解析、非法输入 |
 | `core/CacheCleaner` | 上限 ≤0 不清理、未超限不删除、按最旧优先删除并保留 10 分钟保护期、仅清理 24 小时未变更任务目录并移除空目录 |
-| `data/MediaRepository` | 新库 schema 与高版本库拒绝、关闭状态安全失败、素材导入/更新/删除、外键级联、录制/下载中断恢复（HLS 时长、MP4 临时文件、幂等）、草稿与导出路径、任务进度钳制与中断恢复、提示词 CRUD、ASR 整段/分片缓存隔离与损坏、旧 schema 迁移、8 线程并发打开读取、4 写 + 4 读线程并发读写 |
+| `data/MediaRepository` | 新库 schema 与高版本库拒绝、关闭状态安全失败、素材导入/更新/删除、外键级联、录制/下载中断恢复（HLS 时长、MP4 临时文件、幂等）、草稿与导出路径、任务进度钳制与中断恢复、提示词 CRUD、ASR 整段/分片缓存隔离与损坏、不校验指纹的直播全文读取、旧 schema 迁移、8 线程并发打开读取、4 写 + 4 读线程并发读写 |
 | `model/PromptCatalog` | 内置+用户提示词顺序、摘要截断、数据库不可用回退内置 |
 
 ### tst_livemix_logic（29 个函数，ffmpeg 缺失时媒体用例自动跳过）
