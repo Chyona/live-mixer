@@ -7,13 +7,19 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
+if(MSVC)
+    # 测试源码包含中文字符串字面量，与 LiveMix 主工程保持一致按 UTF-8 解析。
+    add_compile_options(/utf-8)
+endif()
+
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Svg Test Widgets
                                       OpenGLWidgets Multimedia MultimediaWidgets)
 
 set(LIVEMIX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../LiveMix/src")
 
-# BackendConnectivity.h 含 Q_OBJECT。AUTOMOC 对源码树外的绝对路径会生成不可用的
-# 相对 include（构建目录含符号链接时路径层级不一致），因此手动用 moc 生成一次。
+# 含 Q_OBJECT 的服务头文件手动用 moc 生成：AUTOMOC 对源码树外的绝对路径会生成
+# 不可用的相对 include。每个目标输出到独立的 moc 文件名，避免多个目标并行构建
+# 时同时写同一个 moc 文件（Windows MSBuild 并行构建下会出现 Permission denied）。
 set(LIVEMIX_MOC_SERVICES
     BackendConnectivity
     DraftDownloader
@@ -26,27 +32,34 @@ foreach(_moc_service IN LISTS LIVEMIX_MOC_SERVICES)
     if(EXISTS "${_moc_src}")
         set_source_files_properties("${_moc_src}" PROPERTIES SKIP_AUTOMOC TRUE)
     endif()
-    set(_moc_header "${LIVEMIX_SRC}/services/${_moc_service}.h")
-    set(_moc_out "${CMAKE_CURRENT_BINARY_DIR}/moc_${_moc_service}.cpp")
-    add_custom_command(
-        OUTPUT "${_moc_out}"
-        COMMAND Qt6::moc -I "${LIVEMIX_SRC}" -o "${_moc_out}" "${_moc_header}"
-        DEPENDS "${_moc_header}" Qt6::moc)
-    set(LIVEMIX_MOC_${_moc_service} "${_moc_out}")
 endforeach()
-
-# RecordingService.h 含 Q_OBJECT，沿用同样的手动 moc 方式。
 set_source_files_properties(
     "${LIVEMIX_SRC}/media/RecordingService.cpp"
     PROPERTIES SKIP_AUTOMOC TRUE)
-add_custom_command(
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/moc_RecordingService.cpp"
-    COMMAND Qt6::moc -I "${LIVEMIX_SRC}"
-            -o "${CMAKE_CURRENT_BINARY_DIR}/moc_RecordingService.cpp"
-            "${LIVEMIX_SRC}/media/RecordingService.h"
-    DEPENDS "${LIVEMIX_SRC}/media/RecordingService.h" Qt6::moc)
-set(LIVEMIX_MOC_RecordingService
-    "${CMAKE_CURRENT_BINARY_DIR}/moc_RecordingService.cpp")
+
+function(livemix_add_service_moc target)
+    foreach(_service IN LISTS ARGN)
+        set(_moc_header "${LIVEMIX_SRC}/services/${_service}.h")
+        set(_moc_out "${CMAKE_CURRENT_BINARY_DIR}/moc_${target}_${_service}.cpp")
+        add_custom_command(
+            OUTPUT "${_moc_out}"
+            COMMAND Qt6::moc -I "${LIVEMIX_SRC}" -o "${_moc_out}" "${_moc_header}"
+            DEPENDS "${_moc_header}" Qt6::moc
+            VERBATIM)
+        target_sources(${target} PRIVATE "${_moc_out}")
+    endforeach()
+endfunction()
+
+function(livemix_add_recording_service_moc target)
+    set(_moc_header "${LIVEMIX_SRC}/media/RecordingService.h")
+    set(_moc_out "${CMAKE_CURRENT_BINARY_DIR}/moc_${target}_RecordingService.cpp")
+    add_custom_command(
+        OUTPUT "${_moc_out}"
+        COMMAND Qt6::moc -I "${LIVEMIX_SRC}" -o "${_moc_out}" "${_moc_header}"
+        DEPENDS "${_moc_header}" Qt6::moc
+        VERBATIM)
+    target_sources(${target} PRIVATE "${_moc_out}")
+endfunction()
 
 set(LIVEMIX_CORE_SOURCES
     ${LIVEMIX_SRC}/data/ClipTypes.cpp
@@ -82,6 +95,10 @@ add_executable(tst_livemix_api
 target_include_directories(tst_livemix_api PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_api PRIVATE Qt6::Core Qt6::Gui Qt6::Network Qt6::Test)
 
+add_executable(fake_ffmpeg
+    fake_ffmpeg.cpp
+)
+
 add_executable(tst_livemix_persistence
     tst_livemix_persistence.cpp
     ${LIVEMIX_SRC}/core/AppConfig.cpp
@@ -100,12 +117,13 @@ add_executable(tst_livemix_persistence
     ${LIVEMIX_SRC}/media/MediaProbe.cpp
     ${LIVEMIX_SRC}/media/RecordingService.cpp
     ${LIVEMIX_SRC}/model/PromptCatalog.cpp
-    ${LIVEMIX_MOC_BackendConnectivity}
-    ${LIVEMIX_MOC_RecordingService}
 )
 target_include_directories(tst_livemix_persistence PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_persistence PRIVATE
     Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+add_dependencies(tst_livemix_persistence fake_ffmpeg)
+livemix_add_service_moc(tst_livemix_persistence BackendConnectivity)
+livemix_add_recording_service_moc(tst_livemix_persistence)
 
 add_executable(tst_livemix_logic
     tst_livemix_logic.cpp
@@ -132,6 +150,10 @@ add_executable(tst_livemix_logic
 target_include_directories(tst_livemix_logic PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_logic PRIVATE
     Qt6::Core Qt6::Gui Qt6::Network Qt6::Test)
+if(WIN32)
+    # FfmpegUtils 在 Windows 上通过 Restart Manager 查询占用文件的进程。
+    target_link_libraries(tst_livemix_logic PRIVATE Rstrtmgr)
+endif()
 
 add_executable(tst_livemix_resilience
     tst_livemix_resilience.cpp
@@ -160,11 +182,11 @@ add_executable(tst_livemix_telemetry
     ${LIVEMIX_SRC}/core/ServiceEndpoints.cpp
     ${LIVEMIX_SRC}/services/BackendConnectivity.cpp
     ${LIVEMIX_SRC}/services/TelemetryService.cpp
-    ${LIVEMIX_MOC_BackendConnectivity}
 )
 target_include_directories(tst_livemix_telemetry PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_telemetry PRIVATE
     Qt6::Core Qt6::Network Qt6::Test)
+livemix_add_service_moc(tst_livemix_telemetry BackendConnectivity)
 
 add_executable(livemix_probe
     livemix_probe.cpp
@@ -192,11 +214,11 @@ add_executable(tst_livemix_update
     ${LIVEMIX_SRC}/services/BackendConnectivity.cpp
     ${LIVEMIX_SRC}/services/TelemetryService.cpp
     ${LIVEMIX_SRC}/services/UpdateService.cpp
-    ${LIVEMIX_MOC_BackendConnectivity}
 )
 target_include_directories(tst_livemix_update PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_update PRIVATE
     Qt6::Core Qt6::Gui Qt6::Network Qt6::Widgets Qt6::Test)
+livemix_add_service_moc(tst_livemix_update BackendConnectivity)
 
 add_executable(tst_livemix_remote_services
     tst_livemix_remote_services.cpp
@@ -218,15 +240,16 @@ add_executable(tst_livemix_remote_services
     ${LIVEMIX_SRC}/services/TelemetryService.cpp
     ${LIVEMIX_SRC}/services/VideoExporter.cpp
     ${LIVEMIX_SRC}/services/VideoExportManager.cpp
-    ${LIVEMIX_MOC_BackendConnectivity}
-    ${LIVEMIX_MOC_DraftDownloader}
-    ${LIVEMIX_MOC_DraftDownloadManager}
-    ${LIVEMIX_MOC_VideoExporter}
-    ${LIVEMIX_MOC_VideoExportManager}
 )
 target_include_directories(tst_livemix_remote_services PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_remote_services PRIVATE
     Qt6::Core Qt6::Gui Qt6::Network Qt6::Sql Qt6::Test)
+livemix_add_service_moc(tst_livemix_remote_services
+    BackendConnectivity
+    DraftDownloader
+    DraftDownloadManager
+    VideoExporter
+    VideoExportManager)
 
 add_executable(tst_livemix_ui
     tst_livemix_ui.cpp
@@ -249,12 +272,15 @@ add_executable(tst_livemix_ui
     ${LIVEMIX_SRC}/ui/ModelSelect.cpp
     ${LIVEMIX_SRC}/ui/Overlays.cpp
     ${LIVEMIX_SRC}/ui/VideoPreview.cpp
-    ${LIVEMIX_MOC_BackendConnectivity}
 )
 target_include_directories(tst_livemix_ui PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_ui PRIVATE
     Qt6::Core Qt6::Gui Qt6::Network Qt6::Svg Qt6::Test Qt6::Widgets
     Qt6::OpenGLWidgets Qt6::Multimedia Qt6::MultimediaWidgets)
+livemix_add_service_moc(tst_livemix_ui BackendConnectivity)
+if(WIN32)
+    target_link_libraries(tst_livemix_ui PRIVATE Rstrtmgr)
+endif()
 
 enable_testing()
 add_test(NAME tst_livemix_core COMMAND tst_livemix_core)

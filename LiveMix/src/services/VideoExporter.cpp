@@ -235,7 +235,7 @@ void VideoExporter::run()
         fail(QStringLiteral("尚未配置成片导出目录，请到「设置 → 存储与输出」填写。"));
         return;
     }
-    if (!QDir().mkpath(m_exportDir)) {
+    if (!MediaUtils::ensureDirectory(m_exportDir)) {
         fail(QStringLiteral("无法创建成片导出目录：%1").arg(m_exportDir));
         return;
     }

@@ -4,7 +4,10 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QTextStream>
+#include <QThread>
 
 #ifndef Q_OS_WIN
 #include <cerrno>
@@ -177,6 +180,26 @@ QString sanitizeFileComponent(const QString &value, int maxLength)
         result = QStringLiteral("recording");
     }
     return result.left(qMax(1, maxLength));
+}
+
+bool ensureDirectory(const QString &path)
+{
+    if (path.trimmed().isEmpty()) {
+        return false;
+    }
+    // QDir::mkpath 并发创建共享父目录时在 Windows 上存在竞态：失败可能发生在
+    // 中间父目录，此时叶子目录尚未创建，仅检查叶子 isDir() 不足以恢复。
+    // 进程内用互斥锁串行化所有目录创建，并保留短重试兜底跨进程竞争。
+    static QMutex mutex;
+    QMutexLocker locker(&mutex);
+    const QString clean = QDir::cleanPath(path);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (QDir().mkpath(clean) || QFileInfo(clean).isDir()) {
+            return true;
+        }
+        QThread::msleep(10);
+    }
+    return false;
 }
 
 ReadAccess probeReadAccess(const QString &path)

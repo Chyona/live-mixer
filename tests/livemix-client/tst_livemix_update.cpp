@@ -663,9 +663,22 @@ void TestLiveMixUpdate::pendingInstallRejectsTamperedOrMissingPackage()
 
     // 已有旧版本实例运行时 Windows 安装器会等待其退出，实现会延迟安装；
     // 这种情况下跳过会走到安装前校验的用例，避免依赖本机是否开着应用。
+#ifdef Q_OS_WIN
+    bool otherInstance = false;
+    QProcess probe;
+    probe.start(QStringLiteral("tasklist"),
+                {QStringLiteral("/FI"), QStringLiteral("IMAGENAME eq LiveMixStudio.exe"),
+                 QStringLiteral("/NH")});
+    if (probe.waitForFinished(3000)) {
+        otherInstance = QString::fromLocal8Bit(probe.readAllStandardOutput())
+                            .contains(QStringLiteral("LiveMixStudio.exe"),
+                                      Qt::CaseInsensitive);
+    }
+#else
     const bool otherInstance =
         QProcess::execute(QStringLiteral("/usr/bin/pgrep"),
                           {QStringLiteral("-x"), QStringLiteral("LiveMixStudio")}) == 0;
+#endif
     if (otherInstance) {
         QSKIP("本机正在运行 LiveMixStudio，跳过待安装校验用例");
     }

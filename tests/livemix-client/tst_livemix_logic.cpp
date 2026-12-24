@@ -16,7 +16,9 @@
 #include <QProcess>
 #include <QRandomGenerator>
 #include <QTemporaryDir>
+#include <QThread>
 
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -182,6 +184,7 @@ private slots:
     void oralTypesJsonRoundTrip();
     void oralResultJsonRoundTrip();
     void ttsTextSplittingAndValidation();
+    void mediaUtilsEnsureDirectoryConcurrent();
 
     // ffmpeg based media tests
     void ffmpegLocatorOverride();
@@ -1389,11 +1392,69 @@ void TestLiveMixLogic::ttsTextSplittingAndValidation()
     QVERIFY(error.contains(QStringLiteral("无效")));
 }
 
+void TestLiveMixLogic::mediaUtilsEnsureDirectoryConcurrent()
+{
+    // 回归：多个线程同时创建共享父目录下各自的子目录时，ensureDirectory 必须全部成功。
+    // 修复前 Windows 上 QDir::mkpath 并发创建同一尚不存在的父目录会大量竞争失败。
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    constexpr int kThreads = 6;
+    constexpr int kIterations = 50;
+    for (int iteration = 0; iteration < kIterations; ++iteration) {
+        const QString base =
+            QDir(dir.path()).filePath(QStringLiteral("ensure-%1").arg(iteration));
+        QVERIFY2(QDir().mkpath(base), qPrintable(base));
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        QVector<int> failed(kThreads, 0);
+        QVector<QString> targets(kThreads);
+        std::vector<QThread *> threads;
+        threads.reserve(kThreads);
+        for (int i = 0; i < kThreads; ++i) {
+            const QString target = QDir(base).filePath(
+                QStringLiteral(".livemix-staging/条目%1_草稿%1").arg(i));
+            targets[i] = target;
+            threads.push_back(QThread::create([&, i, target] {
+                ready.fetch_add(1);
+                while (!go.load()) {
+                    QThread::yieldCurrentThread();
+                }
+                if (!MediaUtils::ensureDirectory(target)
+                    || !QFileInfo(target).isDir()) {
+                    failed[i] = 1;
+                }
+            }));
+        }
+        for (QThread *thread : threads) {
+            thread->start();
+        }
+        while (ready.load() < kThreads) {
+            QThread::yieldCurrentThread();
+        }
+        go.store(true);
+        for (QThread *thread : threads) {
+            QVERIFY(thread->wait(10000));
+            delete thread;
+        }
+        for (int i = 0; i < kThreads; ++i) {
+            QVERIFY2(failed.at(i) == 0,
+                     qPrintable(QStringLiteral("并发创建目录失败：iteration=%1 thread=%2 %3")
+                                    .arg(iteration)
+                                    .arg(i)
+                                    .arg(targets.at(i))));
+        }
+    }
+}
+
 void TestLiveMixLogic::ffmpegLocatorOverride()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
+#ifdef Q_OS_WIN
+    const QString fake = dir.filePath(QStringLiteral("ffmpeg.exe"));
+#else
     const QString fake = dir.filePath(QStringLiteral("ffmpeg"));
+#endif
     QVERIFY(writeFile(fake, "#!/bin/sh\nexit 0\n"));
     QVERIFY(QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
 
@@ -1529,10 +1590,14 @@ void TestLiveMixLogic::mediaProbeAndFfmpegUtils()
     QVERIFY(FfmpegUtils::hlsPreviewCachePath(m_videoPath).contains(QStringLiteral("full")));
     QVERIFY(FfmpegUtils::hlsPreviewHeadCachePath(m_videoPath).contains(QStringLiteral("head60")));
 
-    QCOMPARE(FfmpegUtils::recordingMp4Path(QStringLiteral("/a/b/index.m3u8")),
-             QStringLiteral("/a/b/index.mp4"));
-    QCOMPARE(FfmpegUtils::recordingMp4Path(QStringLiteral("/a/b/index.mp4")),
-             QStringLiteral("/a/b/index.mp4"));
+    // 使用平台真实路径，避免 Windows 下 "/a/b" 被解析为当前盘符根目录。
+    const QString recordingDir = m_dir->filePath(QStringLiteral("recording-path"));
+    const QString recordingPlaylist =
+        QDir(recordingDir).filePath(QStringLiteral("index.m3u8"));
+    const QString recordingMp4 =
+        QDir(recordingDir).filePath(QStringLiteral("index.mp4"));
+    QCOMPARE(FfmpegUtils::recordingMp4Path(recordingPlaylist), recordingMp4);
+    QCOMPARE(FfmpegUtils::recordingMp4Path(recordingMp4), recordingMp4);
 }
 
 void TestLiveMixLogic::asrAudioChunkerSlicesAndSplit()

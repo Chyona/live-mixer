@@ -16,6 +16,7 @@
 #include <QGraphicsItem>
 #include <QGraphicsPixmapItem>
 #include <QGraphicsScene>
+#include <QGraphicsSceneMouseEvent>
 #include <QGraphicsView>
 #include <QImage>
 #include <QLabel>
@@ -242,9 +243,15 @@ void TestLiveMixUi::videoPreviewPermissionErrorShowsHint()
 
 void TestLiveMixUi::videoPreviewPlaybackErrorShowsMessage()
 {
-    const QString missing = m_dir->filePath(QStringLiteral("broken-video.mp4"));
-    VideoPreviewCard card(QStringLiteral("失败"), missing);
+    // 使用真实可加载的视频并等待初始加载完成，避免异步的 LoadingMedia /
+    // InvalidMedia 状态在注入错误后覆盖播放失败文案（Windows FFmpeg 后端较易触发）。
+    VideoPreviewCard card(QStringLiteral("失败"), m_videoPath);
     QVERIFY(card.m_player != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        card.m_player->mediaStatus() == QMediaPlayer::LoadedMedia
+            || card.m_player->mediaStatus() == QMediaPlayer::BufferedMedia
+            || card.m_player->mediaStatus() == QMediaPlayer::EndOfMedia,
+        5000);
     const bool invoked = QMetaObject::invokeMethod(
         card.m_player, "errorOccurred", Qt::DirectConnection,
         Q_ARG(QMediaPlayer::Error, QMediaPlayer::FormatError),
@@ -288,8 +295,26 @@ void TestLiveMixUi::videoPreviewEndedStateAndReplayReset()
     QVERIFY(card.m_replayOverlay->isVisible());
 
     // 重播：清除结束态、隐藏蒙层并回到从头播放意图。
+    // 通过真实点击重播图元触发；MSVC 的成员函数符号修饰包含访问级别，
+    // 无法像 Itanium ABI 那样通过 `#define private public` 直接调用私有方法。
     card.m_playIntent = false;
-    card.replayFromStart();
+    card.resize(820, 660);
+    QCoreApplication::processEvents();
+    const QRectF overlayArea = card.m_replayOverlay->boundingRect();
+    QVERIFY(!overlayArea.isEmpty());
+    const QPointF clickPos = overlayArea.center();
+    QGraphicsSceneMouseEvent press(QEvent::GraphicsSceneMousePress);
+    press.setButton(Qt::LeftButton);
+    press.setButtons(Qt::LeftButton);
+    press.setPos(clickPos);
+    press.setScenePos(clickPos);
+    QVERIFY(card.m_scene->sendEvent(card.m_replayOverlay, &press));
+    QGraphicsSceneMouseEvent release(QEvent::GraphicsSceneMouseRelease);
+    release.setButton(Qt::LeftButton);
+    release.setButtons(Qt::NoButton);
+    release.setPos(clickPos);
+    release.setScenePos(clickPos);
+    QVERIFY(card.m_scene->sendEvent(card.m_replayOverlay, &release));
     QVERIFY(!card.m_ended);
     QVERIFY(!card.m_replayOverlay->isVisible());
     QVERIFY(card.m_playIntent);

@@ -19,6 +19,10 @@
 #include <stdexcept>
 #include <vector>
 
+#ifdef Q_OS_WIN
+#include <crtdbg.h>
+#endif
+
 #include "core/ClientIdentity.h"
 #include "core/CrashHandler.h"
 #include "core/Logger.h"
@@ -44,6 +48,18 @@ void installLoggingAndCrash()
 
 int main(int argc, char **argv)
 {
+#ifdef Q_OS_WIN
+    // 测试探针在 Windows Debug CRT 下调用 abort() 时默认会弹出调试对话框
+    // 阻塞进程；关闭提示仅影响探针进程，避免 crash-abort 用例长时间挂起。
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    // qFatal 在 Debug 版 Qt 中会进入 CRT 报告弹窗；重定向到 stderr 以正常退出。
+    _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
     QCoreApplication app(argc, argv);
     app.setOrganizationName(livemixTestOrg());
     app.setApplicationName(livemixTestApp());

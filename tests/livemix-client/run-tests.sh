@@ -17,6 +17,29 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 MOCK_SRC="$HERE/mock-service-plane"
 GUARD="$HERE/guard-no-billing.sh"
 
+IS_WINDOWS=0
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+HAVE_CYGPATH=0
+if [ "$IS_WINDOWS" -eq 1 ] && command -v cygpath >/dev/null 2>&1; then
+  HAVE_CYGPATH=1
+fi
+win_path() {
+  if [ "$HAVE_CYGPATH" -eq 1 ]; then
+    cygpath -m "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+unix_path() {
+  if [ "$HAVE_CYGPATH" -eq 1 ]; then
+    cygpath -u "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 # 并行/隔离执行命名空间：设置后测试使用 LiveMixTests_<NS> / LiveMixClientTests_<NS>
 # 专属 Qt 标准路径与独立临时目录前缀，多个 worker 可同时运行互不干扰。
 TEST_NS="${LIVEMIX_TEST_NAMESPACE:-}"
@@ -62,6 +85,29 @@ clean_test_paths() {
       rm -rf "$p"
     fi
   done
+  if [ "$IS_WINDOWS" -eq 1 ]; then
+    local la="" ra=""
+    if [ -n "${LOCALAPPDATA:-}" ]; then
+      la="$(unix_path "$LOCALAPPDATA")"
+    fi
+    if [ -n "${APPDATA:-}" ]; then
+      ra="$(unix_path "$APPDATA")"
+    fi
+    for p in ${la:+"$la/$TEST_ORG"} ${ra:+"$ra/$TEST_ORG"}; do
+      if [ -e "$p" ]; then
+        rm -rf "$p"
+      fi
+    done
+    # 测试进程使用 QTemporaryDir 创建的目录（Logger 在进程存活期间持有日志文件句柄，
+    # 进程退出后由运行脚本统一清理，避免 Windows 上残留）。
+    local test_app="LiveMixClientTests${TEST_NS:+_$TEST_NS}"
+    local tmp_base="${TMPDIR:-/tmp}"
+    for p in "$tmp_base/$test_app-"*; do
+      if [ -d "$p" ]; then
+        rm -rf "$p" || true
+      fi
+    done
+  fi
 }
 
 # 1. 先确认环境里没有真实密钥，再启动任何测试。
@@ -115,14 +161,23 @@ MOCK_HTTPS_PROXY="127.0.0.1:$PROXY_PORT"
 MOCK_CA_CERT="$HERE/fixtures/ca.crt"
 TLS_CERT="$HERE/fixtures/server.crt"
 TLS_KEY="$HERE/fixtures/server.key"
+if [ "$IS_WINDOWS" -eq 1 ]; then
+  MOCK_CA_CERT="$(win_path "$MOCK_CA_CERT")"
+  TLS_CERT="$(win_path "$TLS_CERT")"
+  TLS_KEY="$(win_path "$TLS_KEY")"
+fi
 
 echo "==> 构建并启动 mock-service-plane（${MOCK_URL}，TLS 代理 ${MOCK_HTTPS_PROXY}）"
-( cd "$MOCK_SRC" && go build -o "$WORKDIR/mock-service-plane" . )
+MOCK_BIN="$WORKDIR/mock-service-plane"
+if [ "$IS_WINDOWS" -eq 1 ]; then
+  MOCK_BIN="$MOCK_BIN.exe"
+fi
+( cd "$MOCK_SRC" && go build -o "$(win_path "$MOCK_BIN")" . )
 MOCK_PROXY_ARGS=()
 if [ -f "$TLS_CERT" ] && [ -f "$TLS_KEY" ]; then
   MOCK_PROXY_ARGS=(-proxy-listen "$MOCK_HTTPS_PROXY" -tls-cert "$TLS_CERT" -tls-key "$TLS_KEY")
 fi
-"$WORKDIR/mock-service-plane" \
+"$MOCK_BIN" \
   -listen "127.0.0.1:$PORT" \
   -asr-polls 0 \
   "${MOCK_PROXY_ARGS[@]}" \
@@ -146,13 +201,35 @@ if [ -n "${LIVEMIX_TEST_BUILD_DIR:-}" ]; then
 else
   BUILD_DIR="$WORKDIR/build"
 fi
-CMAKE_ARGS=(-S "$HERE" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Debug)
+BUILD_DIR_CMAKE="$BUILD_DIR"
+HERE_CMAKE="$HERE"
+if [ "$IS_WINDOWS" -eq 1 ]; then
+  BUILD_DIR_CMAKE="$(win_path "$BUILD_DIR")"
+  HERE_CMAKE="$(win_path "$HERE")"
+fi
+CMAKE_ARGS=(-S "$HERE_CMAKE" -B "$BUILD_DIR_CMAKE" -DCMAKE_BUILD_TYPE=Debug)
+QT_PREFIX="${QT_PREFIX:-}"
 if [ -z "${CMAKE_PREFIX_PATH:-}" ]; then
   if command -v brew >/dev/null 2>&1; then
     QT_PREFIX="$(brew --prefix qt 2>/dev/null || true)"
     if [ -n "$QT_PREFIX" ]; then
       CMAKE_ARGS+=(-DCMAKE_PREFIX_PATH="$QT_PREFIX")
     fi
+  elif [ "$IS_WINDOWS" -eq 1 ]; then
+    for _qt_dir in /c/Qt/*/msvc*_64; do
+      if [ -d "$_qt_dir" ]; then
+        QT_PREFIX="$_qt_dir"
+      fi
+    done
+    if [ -n "$QT_PREFIX" ]; then
+      CMAKE_ARGS+=(-DCMAKE_PREFIX_PATH="$(win_path "$QT_PREFIX")")
+    fi
+  fi
+fi
+if [ "$IS_WINDOWS" -eq 1 ] && [ -n "$QT_PREFIX" ]; then
+  QT_BIN="$(unix_path "$QT_PREFIX")/bin"
+  if [ -d "$QT_BIN" ]; then
+    export PATH="$QT_BIN:$PATH"
   fi
 fi
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
@@ -160,7 +237,19 @@ JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 echo "==> 配置 Qt Test 工程"
 cmake "${CMAKE_ARGS[@]}"
 echo "==> 编译测试（-j ${JOBS}）"
-cmake --build "$BUILD_DIR" -j "$JOBS"
+if [ "$IS_WINDOWS" -eq 1 ]; then
+  cmake --build "$BUILD_DIR_CMAKE" --config Debug -j "$JOBS"
+else
+  cmake --build "$BUILD_DIR" -j "$JOBS"
+fi
+SUITE_DIR="$BUILD_DIR"
+SUITE_SUFFIX=""
+if [ "$IS_WINDOWS" -eq 1 ]; then
+  if [ -d "$BUILD_DIR/Debug" ]; then
+    SUITE_DIR="$BUILD_DIR/Debug"
+  fi
+  SUITE_SUFFIX=".exe"
+fi
 
 # 4. 运行客户端测试。所有网络请求固定指向本地 mock 网关。
 export MOCK_URL
@@ -171,29 +260,41 @@ run_suite() {
   local name="$1"
   shift
   echo "==> ${name}"
-  "$@"
+  if [ "$IS_WINDOWS" -eq 1 ]; then
+    # Windows 上 Qt Test 的 "-o -,txt" 在重定向/管道输出时不会写到 stdout；
+    # 改为写入临时结果文件后再输出到日志。
+    local out="$WORKDIR/suite-output.txt"
+    local status=0
+    rm -f "$out"
+    "$@" -o "$(win_path "$out"),txt" || status=$?
+    if [ -f "$out" ]; then
+      cat "$out"
+    fi
+    return "$status"
+  fi
+  "$@" -o -,txt
 }
 
 run_suite "tst_livemix_core（纯逻辑单元测试）" \
-  "$BUILD_DIR/tst_livemix_core" -o -,txt
+  "$SUITE_DIR/tst_livemix_core$SUITE_SUFFIX"
 run_suite "tst_livemix_api（API 客户端 + 本地 mock 集成测试）" \
-  "$BUILD_DIR/tst_livemix_api" -o -,txt
+  "$SUITE_DIR/tst_livemix_api$SUITE_SUFFIX"
 run_suite "tst_livemix_persistence（配置 / SQLite / 缓存 / 恢复）" \
-  "$BUILD_DIR/tst_livemix_persistence" -o -,txt
+  "$SUITE_DIR/tst_livemix_persistence$SUITE_SUFFIX"
 run_suite "tst_livemix_logic（算法 / 规划 / 本地媒体工具）" \
-  "$BUILD_DIR/tst_livemix_logic" -o -,txt
+  "$SUITE_DIR/tst_livemix_logic$SUITE_SUFFIX"
 run_suite "tst_livemix_resilience（网络故障注入与容错）" \
-  "$BUILD_DIR/tst_livemix_resilience" -o -,txt
+  "$SUITE_DIR/tst_livemix_resilience$SUITE_SUFFIX"
 run_suite "tst_livemix_telemetry（心跳 / 上报 / 崩溃记录 / 连通性）" \
-  "$BUILD_DIR/tst_livemix_telemetry" -o -,txt
+  "$SUITE_DIR/tst_livemix_telemetry$SUITE_SUFFIX"
 run_suite "tst_livemix_process（日志 / 真实崩溃信号 / 设备指纹）" \
-  "$BUILD_DIR/tst_livemix_process" -o -,txt
+  "$SUITE_DIR/tst_livemix_process$SUITE_SUFFIX"
 run_suite "tst_livemix_update（自动升级下载与校验）" \
-  "$BUILD_DIR/tst_livemix_update" -o -,txt
+  "$SUITE_DIR/tst_livemix_update$SUITE_SUFFIX"
 run_suite "tst_livemix_remote_services（固定域名服务 / 草稿下载 / 成片导出）" \
-  "$BUILD_DIR/tst_livemix_remote_services" -o -,txt
+  "$SUITE_DIR/tst_livemix_remote_services$SUITE_SUFFIX"
 run_suite "tst_livemix_ui（offscreen 弹窗与视频预览状态）" \
-  "$BUILD_DIR/tst_livemix_ui" -o -,txt
+  "$SUITE_DIR/tst_livemix_ui$SUITE_SUFFIX"
 
 # 5. 防扣费 postcheck：累计账本里不允许未模拟路由或非回环 Host。
 "$GUARD" postcheck --mock-url "$MOCK_URL"

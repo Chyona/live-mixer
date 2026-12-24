@@ -122,7 +122,7 @@ void DraftDownloader::download()
 
             // 优先整体移动，保留用户可能在剪映里做过的修改；跨磁盘移动失败时
             // 再走下面的重新下载流程。
-            if (QDir().mkpath(m_draftRoot)
+            if (MediaUtils::ensureDirectory(m_draftRoot)
                 && QDir().rename(existingPath, targetPath)) {
                 if (!repository.markDraftDownloaded(draft.id, targetPath, &error)) {
                     qWarning() << "Failed to persist migrated draft path:" << error;
@@ -149,7 +149,7 @@ void DraftDownloader::download()
         fail(QStringLiteral("草稿记录缺少 draft_id。"));
         return;
     }
-    if (!QDir().mkpath(m_draftRoot)) {
+    if (!MediaUtils::ensureDirectory(m_draftRoot)) {
         fail(QStringLiteral("无法创建剪映草稿目录：%1").arg(m_draftRoot));
         return;
     }

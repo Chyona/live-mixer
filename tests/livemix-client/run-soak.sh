@@ -15,6 +15,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ITERATIONS=3
 PARALLEL=1
 KEEP_LOGS=""
+IS_WINDOWS=0
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -127,13 +131,26 @@ if [ "$failed" -ne 0 ]; then
 fi
 
 # 所有 worker 结束后做全局残留检查（并行运行时不会误伤其它 worker）。
-if pgrep -x livemix_probe >/dev/null 2>&1; then
-  echo "run-soak: 检测到残留的 livemix_probe 子进程" >&2
-  exit 1
-fi
-if pgrep -f 'mock-service-plane -listen' >/dev/null 2>&1; then
-  echo "run-soak: 检测到残留的 mock-service-plane 进程" >&2
-  exit 1
+if [ "$IS_WINDOWS" -eq 1 ]; then
+  if tasklist //FI "IMAGENAME eq livemix_probe.exe" //NH 2>/dev/null \
+      | grep -qi "livemix_probe.exe"; then
+    echo "run-soak: 检测到残留的 livemix_probe 子进程" >&2
+    exit 1
+  fi
+  if tasklist //FI "IMAGENAME eq mock-service-plane.exe" //NH 2>/dev/null \
+      | grep -qi "mock-service-plane.exe"; then
+    echo "run-soak: 检测到残留的 mock-service-plane 进程" >&2
+    exit 1
+  fi
+else
+  if pgrep -x livemix_probe >/dev/null 2>&1; then
+    echo "run-soak: 检测到残留的 livemix_probe 子进程" >&2
+    exit 1
+  fi
+  if pgrep -f 'mock-service-plane -listen' >/dev/null 2>&1; then
+    echo "run-soak: 检测到残留的 mock-service-plane 进程" >&2
+    exit 1
+  fi
 fi
 leftover=0
 for worker in $(seq 1 "$WORKERS"); do

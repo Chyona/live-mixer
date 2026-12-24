@@ -22,6 +22,14 @@
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
 #include <sys/stat.h>
+#elif defined(Q_OS_WIN)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include "core/AppConfig.h"
@@ -112,10 +120,26 @@ void setFileAge(const QString &path, int minutesAgo)
     times[0] = { when.toSecsSinceEpoch(), 0 };
     times[1] = { when.toSecsSinceEpoch(), 0 };
     ::utimensat(AT_FDCWD, encoded.constData(), times, 0);
+#elif defined(Q_OS_WIN)
+    // Windows 上 QFile 不能打开目录，目录时间需要用 FILE_FLAG_BACKUP_SEMANTICS 设置。
+    const QString native = QDir::toNativeSeparators(path);
+    HANDLE handle = ::CreateFileW(
+        reinterpret_cast<LPCWSTR>(native.utf16()), FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        ULARGE_INTEGER ticks;
+        ticks.QuadPart =
+            static_cast<ULONGLONG>(when.toSecsSinceEpoch() + 11644473600LL) * 10000000ULL;
+        FILETIME fileTime{ ticks.LowPart, ticks.HighPart };
+        ::SetFileTime(handle, nullptr, &fileTime, &fileTime);
+        ::CloseHandle(handle);
+    }
 #else
     QFile file(path);
     if (file.open(QIODevice::ReadWrite)) {
-        file.setFileTime(when);
+        file.setFileTime(when, QFileDevice::FileModificationTime);
+        file.setFileTime(when, QFileDevice::FileAccessTime);
     }
 #endif
 }
@@ -1799,19 +1823,29 @@ void TestLiveMixPersistence::repositoryConcurrentReadWrite()
 
 void TestLiveMixPersistence::recordingServiceRejectsDuplicateUri()
 {
-#ifdef Q_OS_WIN
-    QSKIP("依赖 POSIX shell 脚本模拟 ffmpeg");
-#endif
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     const QString binDir = dir.filePath(QStringLiteral("bin"));
     QVERIFY(QDir().mkpath(binDir));
+#ifdef Q_OS_WIN
+    // Windows 无法直接执行 POSIX shell 脚本，使用测试工程编译的最小替身程序。
+    const QString helper = QDir(QCoreApplication::applicationDirPath())
+                               .filePath(QStringLiteral("fake_ffmpeg.exe"));
+    QVERIFY2(QFileInfo::exists(helper), qPrintable(helper));
+    for (const QString &name : { QStringLiteral("ffmpeg.exe"), QStringLiteral("ffprobe.exe") }) {
+        const QString path = QDir(binDir).filePath(name);
+        QVERIFY2(QFile::copy(helper, path), qPrintable(path));
+        QVERIFY(QFile::setPermissions(
+            path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+#else
     for (const QString &name : { QStringLiteral("ffmpeg"), QStringLiteral("ffprobe") }) {
         const QString path = QDir(binDir).filePath(name);
         QVERIFY(writeFile(path, "#!/bin/sh\nexit 0\n"));
         QVERIFY(QFile::setPermissions(
             path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
     }
+#endif
     EnvGuard guard("LIVEMIX_FFMPEG_DIR");
     guard.set(binDir.toUtf8());
 

@@ -155,6 +155,37 @@ void signalHandler(int sig, siginfo_t *info, void * /*context*/)
 }
 #endif
 
+#if defined(Q_OS_WIN)
+const char *windowsSignalName(int sig)
+{
+    switch (sig) {
+    case SIGSEGV:
+        return "SIGSEGV";
+    case SIGABRT:
+        return "SIGABRT";
+    case SIGILL:
+        return "SIGILL";
+    case SIGFPE:
+        return "SIGFPE";
+    default:
+        return "SIGNAL";
+    }
+}
+
+// Windows 硬件访问违例由 SEH 过滤器捕获；这里覆盖 MSVC CRT 的 raise()/abort()
+// 等信号路径（如 crash-abort、qFatal 的 abort），与 POSIX 信号报告保持一致。
+void crtSignalHandler(int sig)
+{
+    if (g_handled == 0) {
+        g_handled = 1;
+        writeLowLevelCrash("crash", "signal", sig, windowsSignalName(sig), nullptr,
+                           "process terminated by signal");
+    }
+    std::signal(sig, SIG_DFL);
+    _exit(128 + sig);
+}
+#endif
+
 void terminateHandler()
 {
     if (g_handled == 0) {
@@ -176,10 +207,18 @@ LONG WINAPI unhandledExceptionFilter(EXCEPTION_POINTERS *info)
         const void *address = info && info->ExceptionRecord
             ? info->ExceptionRecord->ExceptionAddress
             : nullptr;
-        char message[128];
-        std::snprintf(message, sizeof(message), "exceptionCode=0x%08lX",
-                      static_cast<unsigned long>(code));
-        writeLowLevelCrash("crash", "exception", 0, "", address, message);
+        // MSVC 未捕获 C++ 异常以 SEH 异常码 0xE06D7363 进入过滤器，语义上等价于
+        // std::terminate，与 POSIX terminateHandler 保持同一崩溃报告格式。
+        constexpr DWORD kMsvcCppException = 0xE06D7363UL;
+        if (code == kMsvcCppException) {
+            writeLowLevelCrash("crash", "terminate", 0, "", address,
+                               "std::terminate called (uncaught exception)");
+        } else {
+            char message[128];
+            std::snprintf(message, sizeof(message), "exceptionCode=0x%08lX",
+                          static_cast<unsigned long>(code));
+            writeLowLevelCrash("crash", "exception", 0, "", address, message);
+        }
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -218,6 +257,10 @@ void install()
     Logger::setFatalHook(&CrashHandler::handleFatal);
 
 #if defined(Q_OS_WIN)
+    std::signal(SIGSEGV, crtSignalHandler);
+    std::signal(SIGABRT, crtSignalHandler);
+    std::signal(SIGILL, crtSignalHandler);
+    std::signal(SIGFPE, crtSignalHandler);
     SetUnhandledExceptionFilter(unhandledExceptionFilter);
 #else
     struct sigaction action {};
