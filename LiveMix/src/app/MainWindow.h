@@ -18,7 +18,7 @@ class DigitalPage;
 class DraftDownloadDialog;
 class DraftDownloadManager;
 class FullscreenEditor;
-class LiveClipService;
+class ClipTaskManager;
 class MaterialPage;
 class OralPage;
 class MixcutPage;
@@ -31,7 +31,6 @@ class QCloseEvent;
 class QMenu;
 class QStackedWidget;
 class QSystemTrayIcon;
-class QThread;
 class RecordingService;
 class ResultsPage;
 class SettingsPage;
@@ -95,11 +94,13 @@ private:
     // 导出结果页对应视频的直播全文 SRT 字幕。
     void exportResultsSrt();
     void refreshTasks();
+    void scheduleTasksRefresh();
     void refreshDashboard();
     void scheduleDashboardRefresh();
     void updateServiceStatus();
     void openTask(qint64 taskId);
     void retryTask(qint64 taskId);
+    void cancelTask(qint64 taskId);
     void deleteSource(qint64 sourceId);
     void applySettings();
     void enforceCacheLimit();
@@ -175,9 +176,7 @@ private:
     QSystemTrayIcon *m_tray = nullptr;
     QMenu *m_trayMenu = nullptr;
 
-    // 一键成片任务与草稿下载任务各自运行在独立线程，避免阻塞界面。
-    QThread *m_clipThread = nullptr;
-    LiveClipService *m_clipService = nullptr;
+    // 一键成片任务队列与调度器；草稿下载任务各自运行在独立线程，避免阻塞界面。
     // 草稿下载任务注册表；下载弹窗关闭后任务继续运行。
     DraftDownloadManager *m_downloads = nullptr;
     // 成片导出任务注册表；导出弹窗关闭后任务继续运行。
@@ -192,13 +191,13 @@ private:
     qint64 m_lastSourceId = -1;
     // 结果页当前展示的源视频；-1 表示展示全部草稿（如从首页进入）。
     qint64 m_resultsSourceId = -1;
+    // 结果页按任务筛选；-1 表示按源视频/全部草稿展示（旧任务兼容）。
+    qint64 m_resultsTaskId = -1;
     // 结果页导出的 SRT 字幕对应的源视频；-1 表示当前无法确定唯一视频。
     qint64 m_resultsSrtSourceId = -1;
-    qint64 m_clipTaskId = -1;
-    bool m_clipTaskActive = false;
-    int m_clipStep = -1;
-    QString m_clipStepText;
-    int m_clipPercent = -1;
+    // 过程页当前绑定的任务；用于路由细粒度事件与从过程页进入结果页。
+    qint64 m_pipelineTaskId = -1;
+    bool m_tasksRefreshPending = false;
     // 最近一次一键成片的源视频与提示词，用于过程页的「再跑一次」。
     QString m_lastPromptText;
     QString m_lastPromptLabel;
@@ -218,4 +217,6 @@ private:
     std::unique_ptr<ConfigStore> m_configStore;
     std::unique_ptr<MediaRepository> m_repository;
     std::unique_ptr<RecordingService> m_recording;
+    // 必须在 repository / configStore 之后销毁，析构时先 run shutdown 落库。
+    std::unique_ptr<ClipTaskManager> m_clipTasks;
 };

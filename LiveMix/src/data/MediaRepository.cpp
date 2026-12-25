@@ -16,7 +16,7 @@
 
 namespace {
 
-constexpr int kSchemaVersion = 7;
+constexpr int kSchemaVersion = 8;
 
 // SQLite NOT NULL TEXT columns reject a null QString, but Qt's default
 // constructed QString is null. Normalize empty user-facing text to "".
@@ -132,11 +132,30 @@ ClipDraft draftFromQuery(const QSqlQuery &query)
     draft.createdAtMs = query.value(10).toLongLong();
     draft.downloadedPath = query.value(11).toString();
     draft.exportedPath = query.value(12).toString();
+    draft.taskId = query.value(13).toLongLong();
     return draft;
+}
+
+QString taskStatusToDb(ClipTaskStatus status)
+{
+    switch (status) {
+    case ClipTaskStatus::Queued:
+        return QStringLiteral("queued");
+    case ClipTaskStatus::Running:
+        return QStringLiteral("running");
+    case ClipTaskStatus::Completed:
+        return QStringLiteral("completed");
+    case ClipTaskStatus::Failed:
+        return QStringLiteral("failed");
+    }
+    return QStringLiteral("failed");
 }
 
 ClipTaskStatus taskStatusFromDb(const QString &value)
 {
+    if (value == QLatin1String("queued")) {
+        return ClipTaskStatus::Queued;
+    }
     if (value == QLatin1String("running")) {
         return ClipTaskStatus::Running;
     }
@@ -160,6 +179,7 @@ ClipTask taskFromQuery(const QSqlQuery &query)
     task.createdAtMs = query.value(8).toLongLong();
     task.updatedAtMs = query.value(9).toLongLong();
     task.finishedAtMs = query.value(10).toLongLong();
+    task.optionsJson = query.value(11).toString();
     return task;
 }
 
@@ -182,6 +202,7 @@ bool execSchema(QSqlDatabase &db, const QString &sql, QString *error)
 {
     QSqlQuery query(db);
     if (query.exec(sql)) {
+        query.finish();
         return true;
     }
     if (error) {
@@ -384,7 +405,8 @@ bool MediaRepository::ensureSchema(QString *error)
             "duration_ms INTEGER NOT NULL DEFAULT 0,"
             "created_at_ms INTEGER NOT NULL,"
             "downloaded_path TEXT NOT NULL DEFAULT '',"
-            "exported_path TEXT NOT NULL DEFAULT ''"
+            "exported_path TEXT NOT NULL DEFAULT '',"
+            "task_id INTEGER NOT NULL DEFAULT -1"
             ")"),
         QStringLiteral(
             "CREATE INDEX IF NOT EXISTS idx_clip_drafts_source "
@@ -395,14 +417,15 @@ bool MediaRepository::ensureSchema(QString *error)
             "id INTEGER PRIMARY KEY AUTOINCREMENT,"
             "source_id INTEGER NOT NULL REFERENCES media_sources(id) ON DELETE CASCADE,"
             "title TEXT NOT NULL DEFAULT '',"
-            "status TEXT NOT NULL CHECK (status IN ('running','completed','failed')),"
+            "status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed')),"
             "step INTEGER NOT NULL DEFAULT 0,"
             "progress INTEGER NOT NULL DEFAULT 0,"
             "message TEXT NOT NULL DEFAULT '',"
             "draft_count INTEGER NOT NULL DEFAULT 0,"
             "created_at_ms INTEGER NOT NULL,"
             "updated_at_ms INTEGER NOT NULL,"
-            "finished_at_ms INTEGER NOT NULL DEFAULT 0"
+            "finished_at_ms INTEGER NOT NULL DEFAULT 0,"
+            "options_json TEXT NOT NULL DEFAULT ''"
             ")"),
         QStringLiteral(
             "CREATE INDEX IF NOT EXISTS idx_clip_tasks_created "
@@ -434,17 +457,27 @@ bool MediaRepository::ensureSchema(QString *error)
         }
     }
 
-    // v2 → v3：补上成片实际总时长字段；旧版草稿都是单段视频，用区间长度回填。
-    bool hasDurationColumn = false;
-    QSqlQuery columnQuery(m_db);
-    if (columnQuery.exec(QStringLiteral("PRAGMA table_info(clip_drafts)"))) {
-        while (columnQuery.next()) {
-            if (columnQuery.value(1).toString() == QLatin1String("duration_ms")) {
-                hasDurationColumn = true;
+    // PRAGMA 查询必须在独立作用域内完全释放，避免重建表时 SQLite 报
+    // “database table is locked”。
+    const auto tableHasColumn = [this](const QString &table, const QString &column) {
+        QSqlQuery query(m_db);
+        if (!query.exec(QStringLiteral("PRAGMA table_info(%1)").arg(table))) {
+            return false;
+        }
+        bool found = false;
+        while (query.next()) {
+            if (query.value(1).toString() == column) {
+                found = true;
                 break;
             }
         }
-    }
+        query.finish();
+        return found;
+    };
+
+    // v2 → v3：补上成片实际总时长字段；旧版草稿都是单段视频，用区间长度回填。
+    const bool hasDurationColumn = tableHasColumn(QStringLiteral("clip_drafts"),
+                                                  QStringLiteral("duration_ms"));
     if (!hasDurationColumn) {
         QString alterError;
         if (!execSchema(m_db,
@@ -465,17 +498,8 @@ bool MediaRepository::ensureSchema(QString *error)
     }
 
     // v6 → v7：记录最近一次导出成片的本地路径，重启后仍可显示首帧并预览。
-    bool hasExportedPathColumn = false;
-    QSqlQuery exportedColumnQuery(m_db);
-    if (exportedColumnQuery.exec(QStringLiteral("PRAGMA table_info(clip_drafts)"))) {
-        while (exportedColumnQuery.next()) {
-            if (exportedColumnQuery.value(1).toString()
-                == QLatin1String("exported_path")) {
-                hasExportedPathColumn = true;
-                break;
-            }
-        }
-    }
+    const bool hasExportedPathColumn = tableHasColumn(
+        QStringLiteral("clip_drafts"), QStringLiteral("exported_path"));
     if (!hasExportedPathColumn) {
         QString alterError;
         if (!execSchema(m_db,
@@ -490,8 +514,82 @@ bool MediaRepository::ensureSchema(QString *error)
         }
     }
 
+    // v7 → v8：草稿记录归属任务（旧草稿为 -1），任务表支持排队状态与参数快照。
+    const bool hasTaskIdColumn = tableHasColumn(QStringLiteral("clip_drafts"),
+                                                QStringLiteral("task_id"));
+    if (!hasTaskIdColumn) {
+        QString alterError;
+        if (!execSchema(m_db,
+                        QStringLiteral("ALTER TABLE clip_drafts ADD COLUMN "
+                                       "task_id INTEGER NOT NULL DEFAULT -1"),
+                        &alterError)) {
+            m_db.rollback();
+            if (error) {
+                *error = QStringLiteral("升级草稿表失败：%1").arg(alterError);
+            }
+            return false;
+        }
+    }
+    QString indexError;
+    if (!execSchema(m_db,
+                    QStringLiteral("CREATE INDEX IF NOT EXISTS idx_clip_drafts_task "
+                                   "ON clip_drafts(task_id, created_at_ms)"),
+                    &indexError)) {
+        m_db.rollback();
+        if (error) {
+            *error = QStringLiteral("升级草稿表索引失败：%1").arg(indexError);
+        }
+        return false;
+    }
+
+    // 旧版 clip_tasks 的 status CHECK 不含 queued 且缺少 options_json。
+    // SQLite 无法直接修改 CHECK 约束，需要按官方推荐流程重建表并保留历史数据。
+    const bool hasTaskOptionsColumn = tableHasColumn(
+        QStringLiteral("clip_tasks"), QStringLiteral("options_json"));
+    if (!hasTaskOptionsColumn) {
+        const QStringList rebuildStatements = {
+            QStringLiteral(
+                "CREATE TABLE clip_tasks_v8 ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "source_id INTEGER NOT NULL REFERENCES media_sources(id) ON DELETE CASCADE,"
+                "title TEXT NOT NULL DEFAULT '',"
+                "status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed')),"
+                "step INTEGER NOT NULL DEFAULT 0,"
+                "progress INTEGER NOT NULL DEFAULT 0,"
+                "message TEXT NOT NULL DEFAULT '',"
+                "draft_count INTEGER NOT NULL DEFAULT 0,"
+                "created_at_ms INTEGER NOT NULL,"
+                "updated_at_ms INTEGER NOT NULL,"
+                "finished_at_ms INTEGER NOT NULL DEFAULT 0,"
+                "options_json TEXT NOT NULL DEFAULT ''"
+                ")"),
+            QStringLiteral(
+                "INSERT INTO clip_tasks_v8"
+                " (id, source_id, title, status, step, progress, message, draft_count,"
+                "  created_at_ms, updated_at_ms, finished_at_ms, options_json)"
+                " SELECT id, source_id, title, status, step, progress, message, draft_count,"
+                "        created_at_ms, updated_at_ms, finished_at_ms, ''"
+                " FROM clip_tasks"),
+            QStringLiteral("DROP TABLE clip_tasks"),
+            QStringLiteral("ALTER TABLE clip_tasks_v8 RENAME TO clip_tasks"),
+            QStringLiteral(
+                "CREATE INDEX IF NOT EXISTS idx_clip_tasks_created "
+                "ON clip_tasks(created_at_ms DESC)"),
+        };
+        for (const QString &statement : rebuildStatements) {
+            QString rebuildError;
+            if (!execSchema(m_db, statement, &rebuildError)) {
+                m_db.rollback();
+                if (error) {
+                    *error = QStringLiteral("升级任务表失败：%1").arg(rebuildError);
+                }
+                return false;
+            }
+        }
+    }
+
     QString versionError;
-    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 7"), &versionError)) {
+    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 8"), &versionError)) {
         m_db.rollback();
         if (error) {
             *error = QStringLiteral("写入数据库版本失败：%1").arg(versionError);
@@ -1214,8 +1312,8 @@ qint64 MediaRepository::addClipDraft(const ClipDraft &draft, QString *error)
         "INSERT INTO clip_drafts"
         " (source_id, draft_id, draft_url, title, description, tags_json,"
         "  source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path,"
-        "  exported_path)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
+        "  exported_path, task_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"));
     query.addBindValue(draft.sourceId);
     query.addBindValue(textOrEmpty(draft.draftId));
     query.addBindValue(textOrEmpty(draft.draftUrl));
@@ -1229,6 +1327,7 @@ qint64 MediaRepository::addClipDraft(const ClipDraft &draft, QString *error)
                                              : QDateTime::currentMSecsSinceEpoch());
     query.addBindValue(textOrEmpty(draft.downloadedPath));
     query.addBindValue(textOrEmpty(draft.exportedPath));
+    query.addBindValue(draft.taskId);
     if (!query.exec()) {
         if (error) {
             *error = QStringLiteral("保存草稿记录失败：%1").arg(query.lastError().text());
@@ -1253,7 +1352,7 @@ QVector<ClipDraft> MediaRepository::clipDrafts(qint64 sourceId, QString *error) 
     QString sql = QStringLiteral(
         "SELECT id, source_id, draft_id, draft_url, title, description, tags_json,"
         " source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path,"
-        " exported_path"
+        " exported_path, task_id"
         " FROM clip_drafts");
     if (sourceId >= 0) {
         sql += QStringLiteral(" WHERE source_id = ?");
@@ -1276,6 +1375,45 @@ QVector<ClipDraft> MediaRepository::clipDrafts(qint64 sourceId, QString *error) 
     return result;
 }
 
+QVector<ClipDraft> MediaRepository::clipDraftsForTask(qint64 taskId,
+                                                      QString *error) const
+{
+    QVector<ClipDraft> result;
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return result;
+    }
+    if (taskId < 0) {
+        if (error) {
+            *error = QStringLiteral("任务 ID 无效。");
+        }
+        return result;
+    }
+
+    QSqlQuery query(m_db);
+    query.setForwardOnly(true);
+    query.prepare(QStringLiteral(
+        "SELECT id, source_id, draft_id, draft_url, title, description, tags_json,"
+        " source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path,"
+        " exported_path, task_id"
+        " FROM clip_drafts WHERE task_id = ?"
+        " ORDER BY created_at_ms DESC, id DESC"));
+    query.addBindValue(taskId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("读取任务草稿列表失败：%1")
+                         .arg(query.lastError().text());
+        }
+        return result;
+    }
+    while (query.next()) {
+        result.append(draftFromQuery(query));
+    }
+    return result;
+}
+
 ClipDraft MediaRepository::clipDraft(qint64 id, QString *error) const
 {
     if (!m_db.isOpen()) {
@@ -1289,7 +1427,7 @@ ClipDraft MediaRepository::clipDraft(qint64 id, QString *error) const
     query.prepare(QStringLiteral(
         "SELECT id, source_id, draft_id, draft_url, title, description, tags_json,"
         " source_start_ms, source_end_ms, duration_ms, created_at_ms, downloaded_path,"
-        " exported_path"
+        " exported_path, task_id"
         " FROM clip_drafts WHERE id = ?"));
     query.addBindValue(id);
     if (!query.exec()) {
@@ -1360,9 +1498,25 @@ bool MediaRepository::markDraftExported(qint64 draftId, const QString &videoPath
 qint64 MediaRepository::createClipTask(qint64 sourceId, const QString &title,
                                        QString *error)
 {
+    return createClipTaskWithOptions(sourceId, title, QString(),
+                                     ClipTaskStatus::Running, error);
+}
+
+qint64 MediaRepository::createClipTaskWithOptions(qint64 sourceId,
+                                                  const QString &title,
+                                                  const QString &optionsJson,
+                                                  ClipTaskStatus status,
+                                                  QString *error)
+{
     if (!m_db.isOpen()) {
         if (error) {
             *error = QStringLiteral("数据库尚未打开。");
+        }
+        return -1;
+    }
+    if (status != ClipTaskStatus::Queued && status != ClipTaskStatus::Running) {
+        if (error) {
+            *error = QStringLiteral("无效的任务初始状态。");
         }
         return -1;
     }
@@ -1372,13 +1526,17 @@ qint64 MediaRepository::createClipTask(qint64 sourceId, const QString &title,
     query.prepare(QStringLiteral(
         "INSERT INTO clip_tasks"
         " (source_id, title, status, step, progress, message, draft_count,"
-        "  created_at_ms, updated_at_ms, finished_at_ms)"
-        " VALUES (?, ?, 'running', 0, 0, ?, 0, ?, ?, 0)"));
+        "  created_at_ms, updated_at_ms, finished_at_ms, options_json)"
+        " VALUES (?, ?, ?, 0, 0, ?, 0, ?, ?, 0, ?)"));
     query.addBindValue(sourceId);
     query.addBindValue(textOrEmpty(title));
-    query.addBindValue(QStringLiteral("正在准备任务…"));
+    query.addBindValue(taskStatusToDb(status));
+    query.addBindValue(status == ClipTaskStatus::Queued
+                           ? QStringLiteral("排队中，等待前面的任务完成…")
+                           : QStringLiteral("正在准备任务…"));
     query.addBindValue(now);
     query.addBindValue(now);
+    query.addBindValue(textOrEmpty(optionsJson));
     if (!query.exec()) {
         if (error) {
             *error = QStringLiteral("创建任务记录失败：%1").arg(query.lastError().text());
@@ -1386,6 +1544,92 @@ qint64 MediaRepository::createClipTask(qint64 sourceId, const QString &title,
         return -1;
     }
     return query.lastInsertId().toLongLong();
+}
+
+bool MediaRepository::markClipTaskRunning(qint64 taskId, QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "UPDATE clip_tasks"
+        " SET status = 'running', step = 0, progress = 0, message = ?,"
+        "     updated_at_ms = ?"
+        " WHERE id = ? AND status = 'queued'"));
+    query.addBindValue(QStringLiteral("正在准备任务…"));
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    query.addBindValue(taskId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("启动排队任务失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (query.numRowsAffected() <= 0) {
+        if (error) {
+            *error = QStringLiteral("任务不在排队状态。");
+        }
+        return false;
+    }
+    return true;
+}
+
+QVector<ClipTask> MediaRepository::queuedClipTasks(QString *error) const
+{
+    QVector<ClipTask> result;
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return result;
+    }
+    QSqlQuery query(m_db);
+    query.setForwardOnly(true);
+    if (!query.exec(QStringLiteral(
+            "SELECT id, source_id, title, status, step, progress, message,"
+            " draft_count, created_at_ms, updated_at_ms, finished_at_ms, options_json"
+            " FROM clip_tasks WHERE status = 'queued'"
+            " ORDER BY created_at_ms ASC, id ASC"))) {
+        if (error) {
+            *error = QStringLiteral("读取排队任务失败：%1").arg(query.lastError().text());
+        }
+        return result;
+    }
+    while (query.next()) {
+        result.append(taskFromQuery(query));
+    }
+    return result;
+}
+
+bool MediaRepository::removeQueuedClipTask(qint64 taskId, QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "DELETE FROM clip_tasks WHERE id = ? AND status = 'queued'"));
+    query.addBindValue(taskId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("取消排队任务失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (query.numRowsAffected() <= 0) {
+        if (error) {
+            *error = QStringLiteral("只能取消排队中的任务。");
+        }
+        return false;
+    }
+    return true;
 }
 
 bool MediaRepository::updateClipTask(qint64 taskId, int step, int progress,
@@ -1493,10 +1737,13 @@ QVector<ClipTask> MediaRepository::clipTasks(QString *error) const
     query.setForwardOnly(true);
     if (!query.exec(QStringLiteral(
             "SELECT id, source_id, title, status, step, progress, message,"
-            " draft_count, created_at_ms, updated_at_ms, finished_at_ms"
+            " draft_count, created_at_ms, updated_at_ms, finished_at_ms, options_json"
             " FROM clip_tasks"
-            " ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,"
-            " created_at_ms DESC"))) {
+            " ORDER BY CASE status"
+            "   WHEN 'running' THEN 0 WHEN 'queued' THEN 1"
+            "   WHEN 'failed' THEN 2 ELSE 3 END,"
+            " CASE WHEN status = 'queued' THEN created_at_ms ELSE -created_at_ms END ASC,"
+            " id ASC"))) {
         if (error) {
             *error = QStringLiteral("读取任务列表失败：%1").arg(query.lastError().text());
         }
@@ -1520,7 +1767,7 @@ ClipTask MediaRepository::clipTask(qint64 id, QString *error) const
     QSqlQuery query(m_db);
     query.prepare(QStringLiteral(
         "SELECT id, source_id, title, status, step, progress, message,"
-        " draft_count, created_at_ms, updated_at_ms, finished_at_ms"
+        " draft_count, created_at_ms, updated_at_ms, finished_at_ms, options_json"
         " FROM clip_tasks WHERE id = ?"));
     query.addBindValue(id);
     if (!query.exec()) {
@@ -1548,18 +1795,32 @@ bool MediaRepository::recoverInterruptedClipTasks(QString *error)
     }
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    QSqlQuery query(m_db);
-    query.prepare(QStringLiteral(
-        "UPDATE clip_tasks"
-        " SET status = 'failed', message = ?, finished_at_ms = ?, updated_at_ms = ?"
-        " WHERE status = 'running'"));
-    query.addBindValue(QStringLiteral("应用退出时任务未完成。"));
-    query.addBindValue(now);
-    query.addBindValue(now);
-    if (!query.exec()) {
-        if (error) {
-            *error = QStringLiteral("恢复中断任务失败：%1").arg(query.lastError().text());
+    const auto markFailed = [this, now, error](const QString &status,
+                                               const QString &message) {
+        QSqlQuery query(m_db);
+        query.prepare(QStringLiteral(
+            "UPDATE clip_tasks"
+            " SET status = 'failed', message = ?, finished_at_ms = ?, updated_at_ms = ?"
+            " WHERE status = ?"));
+        query.addBindValue(message);
+        query.addBindValue(now);
+        query.addBindValue(now);
+        query.addBindValue(status);
+        if (!query.exec()) {
+            if (error) {
+                *error = QStringLiteral("恢复中断任务失败：%1")
+                             .arg(query.lastError().text());
+            }
+            return false;
         }
+        return true;
+    };
+    if (!markFailed(QStringLiteral("running"),
+                    QStringLiteral("应用退出时任务未完成。"))) {
+        return false;
+    }
+    if (!markFailed(QStringLiteral("queued"),
+                    QStringLiteral("应用退出时任务尚未开始，可重试。"))) {
         return false;
     }
     return true;

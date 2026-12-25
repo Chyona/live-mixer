@@ -66,13 +66,8 @@ constexpr char kLiveClipAudioFilter[] = "loudnorm=I=-23:LRA=7:TP=-2";
 // 与过程页的解析动画保持一致；期间完成 SQLite 缓存写入。
 constexpr int kAsrResultMinDisplayMs = 900;
 
-// ASR 分片目标时长与并发提交上限。
+// ASR 分片目标时长；并发上限定义在 ClipTaskRules.h（任务内外共用）。
 constexpr qint64 kAsrChunkTargetDurationMs = 1LL * 60 * 60 * 1000;
-constexpr int kMaxConcurrentAsrChunks = 5;
-// LLM 选片（按成片窗口）并发提交上限。
-constexpr int kMaxConcurrentLlmSelections = 3;
-// 选片完成后，并发裁剪、上传并创建剪映草稿的上限。
-constexpr int kMaxConcurrentDraftBuilds = 3;
 
 // 限流/瞬时错误退避：指数增长 + 抖动，服务端返回 Retry-After 时优先遵守。
 constexpr int kAsrMaxTransientAttempts = 5;
@@ -1572,33 +1567,6 @@ int splitIndexNear(const QVector<AsrUtterance> &utterances, qint64 targetMs,
 
 } // namespace
 
-int minClipCountForDuration(qint64 durationMs)
-{
-    if (durationMs <= 0) {
-        return 1;
-    }
-    return int(qMax<qint64>(1, (durationMs + kMaxClipMaterialMs - 1)
-                                   / kMaxClipMaterialMs));
-}
-
-int maxClipCountForDuration(qint64 durationMs)
-{
-    if (durationMs <= 0) {
-        // 时长未知时保留旧版上限，避免界面出现无法输入的极大值。
-        return 100;
-    }
-    return int(qMax<qint64>(1, durationMs / kMinClipMaterialMs));
-}
-
-int defaultClipCountForDuration(qint64 durationMs)
-{
-    if (durationMs <= 0) {
-        return 1;
-    }
-    return int(qMax<qint64>(1, (durationMs + kDefaultClipMaterialMs - 1)
-                                   / kDefaultClipMaterialMs));
-}
-
 LiveClipService::LiveClipService(const LiveClipRequest &request, QObject *parent)
     : QObject(parent)
     , m_request(request)
@@ -1625,7 +1593,8 @@ void LiveClipService::run()
     };
 
     m_workDir = QDir(m_request.cacheDir)
-                    .filePath(QStringLiteral("clip-jobs/source_%1_%2")
+                    .filePath(QStringLiteral("clip-jobs/task_%1_source_%2_%3")
+                                  .arg(qMax<qint64>(0, m_request.taskId))
                                   .arg(m_request.sourceId)
                                   .arg(QDateTime::currentMSecsSinceEpoch()));
     if (!QDir().mkpath(m_workDir)) {
@@ -1633,6 +1602,14 @@ void LiveClipService::run()
         return;
     }
     WorkDirCleanup cleanup(m_workDir);
+
+    if (!m_request.budget) {
+        m_request.budget = std::make_shared<ClipConcurrencyBudget>();
+    }
+    if (isCancelRequested()) {
+        fail(QStringLiteral("已取消"));
+        return;
+    }
 
     if (m_request.apiKey.trimmed().isEmpty()) {
         fail(QStringLiteral(
@@ -1727,6 +1704,10 @@ void LiveClipService::run()
         fail(QStringLiteral("准备完整 MP4 失败：%1").arg(error));
         return;
     }
+    if (isCancelRequested()) {
+        fail(QStringLiteral("已取消"));
+        return;
+    }
 
     // 录制期间网络断流重连会让源流时间戳跳变，ffmpeg 转封装会修正跳变，
     // 使完整 MP4 的时间轴短于按播放列表 EXTINF 累加的时长。后续 ASR 与裁剪
@@ -1760,6 +1741,10 @@ void LiveClipService::run()
     if (!ensureTranscript(&repository, draftInputPath,
                           source.localPath, &transcript, &error)) {
         fail(error);
+        return;
+    }
+    if (isCancelRequested()) {
+        fail(QStringLiteral("已取消"));
         return;
     }
 
@@ -2193,6 +2178,7 @@ void LiveClipService::run()
         thread->start();
     };
 
+    std::function<void()> startQueuedSelectTasks;
     handleSelectOutcome = [&](int taskIndex, bool ok, QString error,
                               LlmSelectionResult result) {
         SelectTaskState &state = selectStates[taskIndex];
@@ -2204,6 +2190,7 @@ void LiveClipService::run()
         state.error = error;
         state.result = std::move(result);
         --activeSelectTasks;
+        m_request.budget->release(ClipConcurrencyBudget::LlmSelection);
         if (!ok && !selectFailed) {
             selectFailed = true;
             selectError = error;
@@ -2213,21 +2200,23 @@ void LiveClipService::run()
         }
         updateSelectFocus();
         if (!selectFailed) {
-            while (nextTaskToStart < selectStates.size()
-                   && activeSelectTasks < kMaxConcurrentLlmSelections
-                   && !selectAbort.load()) {
-                startSelectTask(nextTaskToStart);
-                ++nextTaskToStart;
-            }
+            startQueuedSelectTasks();
         }
         applySelectResults();
     };
 
-    while (nextTaskToStart < selectStates.size()
-           && activeSelectTasks < kMaxConcurrentLlmSelections) {
-        startSelectTask(nextTaskToStart);
-        ++nextTaskToStart;
-    }
+    startQueuedSelectTasks = [&]() {
+        while (nextTaskToStart < selectStates.size()
+               && activeSelectTasks < kMaxConcurrentLlmSelections
+               && !selectAbort.load() && !selectFailed) {
+            if (!m_request.budget->tryAcquire(ClipConcurrencyBudget::LlmSelection)) {
+                break;
+            }
+            startSelectTask(nextTaskToStart);
+            ++nextTaskToStart;
+        }
+    };
+    startQueuedSelectTasks();
 
     const auto allSelectDone = [&]() {
         if (activeSelectTasks > 0) {
@@ -2240,6 +2229,22 @@ void LiveClipService::run()
         QTimer poll;
         poll.setInterval(50);
         QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (isCancelRequested() && !selectAbort.load()) {
+                selectAbort.store(true);
+                selectFocus.store(-1);
+                if (!selectFailed) {
+                    selectFailed = true;
+                    selectError = QStringLiteral("已取消");
+                    failedTaskIndex = 0;
+                    for (int i = 0; i < selectStates.size(); ++i) {
+                        if (!selectStates.at(i).completed) {
+                            failedTaskIndex = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            startQueuedSelectTasks();
             if (allSelectDone()) {
                 loop.quit();
             }
@@ -2255,6 +2260,11 @@ void LiveClipService::run()
         delete thread;
     }
     selectThreads.clear();
+
+    if (isCancelRequested()) {
+        fail(QStringLiteral("已取消"));
+        return;
+    }
 
     if (selectFailed) {
         const int safeIndex =
@@ -2283,6 +2293,11 @@ void LiveClipService::run()
     selectFinished.sentenceCount = chunkCount;
     selectFinished.text = QStringLiteral("已锁定 %1 条切片").arg(projects.size());
     emit pipelineEvent(selectFinished);
+
+    if (isCancelRequested()) {
+        fail(QStringLiteral("已取消"));
+        return;
+    }
 
     // ---- 第三步：最多 3 条并发裁剪、上传并生成剪映草稿 -----------------------
     const int draftCount = projects.size();
@@ -2410,6 +2425,7 @@ void LiveClipService::run()
         thread->start();
     };
 
+    std::function<void()> startQueuedDraftTasks;
     handleDraftOutcome = [&](int taskIndex, bool ok, QString error,
                              ClipDraft record) {
         DraftTaskState &state = draftStates[taskIndex];
@@ -2418,6 +2434,7 @@ void LiveClipService::run()
         }
         state.completed = true;
         --activeDraftTasks;
+        m_request.budget->release(ClipConcurrencyBudget::DraftBuild);
         const int index = state.index;
         const SelectedProject &project = projects.at(index);
         const QString displayTitle =
@@ -2480,19 +2497,22 @@ void LiveClipService::run()
 
         // 任一条失败后不再启动排队中的草稿；已在途的草稿完成后仍正常保存。
         if (!draftFailed) {
-            while (nextDraftToStart < draftStates.size()
-                   && activeDraftTasks < kMaxConcurrentDraftBuilds) {
-                startDraftTask(nextDraftToStart);
-                ++nextDraftToStart;
-            }
+            startQueuedDraftTasks();
         }
     };
 
-    while (nextDraftToStart < draftStates.size()
-           && activeDraftTasks < kMaxConcurrentDraftBuilds) {
-        startDraftTask(nextDraftToStart);
-        ++nextDraftToStart;
-    }
+    startQueuedDraftTasks = [&]() {
+        while (nextDraftToStart < draftStates.size()
+               && activeDraftTasks < kMaxConcurrentDraftBuilds
+               && !draftAbort.load() && !draftFailed) {
+            if (!m_request.budget->tryAcquire(ClipConcurrencyBudget::DraftBuild)) {
+                break;
+            }
+            startDraftTask(nextDraftToStart);
+            ++nextDraftToStart;
+        }
+    };
+    startQueuedDraftTasks();
 
     const auto allDraftsDone = [&]() {
         if (activeDraftTasks > 0) {
@@ -2505,6 +2525,21 @@ void LiveClipService::run()
         QTimer poll;
         poll.setInterval(50);
         QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (isCancelRequested() && !draftAbort.load()) {
+                draftAbort.store(true);
+                if (!draftFailed) {
+                    draftFailed = true;
+                    draftError = QStringLiteral("已取消");
+                    failedDraftIndex = 0;
+                    for (int i = 0; i < draftStates.size(); ++i) {
+                        if (!draftStates.at(i).completed) {
+                            failedDraftIndex = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            startQueuedDraftTasks();
             if (allDraftsDone()) {
                 loop.quit();
             }
@@ -2520,6 +2555,11 @@ void LiveClipService::run()
         delete thread;
     }
     draftThreads.clear();
+
+    if (isCancelRequested()) {
+        fail(QStringLiteral("已取消"));
+        return;
+    }
 
     if (draftFailed) {
         const int safeIndex = qBound(0, failedDraftIndex, int(projects.size()) - 1);
@@ -2540,6 +2580,12 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
                                        const QString &fingerprintPath,
                                        AsrTranscript *transcript, QString *error)
 {
+    if (isCancelRequested()) {
+        if (error) {
+            *error = QStringLiteral("已取消");
+        }
+        return false;
+    }
     // 指纹仍绑定录制源（HLS 播放列表），同一录像重新合成 MP4 时不会重复识别。
     const QString fingerprint = sourceFingerprint(fingerprintPath);
     const QString jobId = makeAsrJobId();
@@ -2746,6 +2792,12 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
         QTimer poll;
         poll.setInterval(80);
         QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+            if (isCancelRequested() && !abortRequested.load()) {
+                abortRequested.store(true);
+                if (firstError.isEmpty()) {
+                    firstError = QStringLiteral("已取消");
+                }
+            }
             emitAggregateProgress(false);
             if (done()) {
                 loop.quit();
@@ -2762,6 +2814,7 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
         }
         const AsrActiveJob job = it.value();
         activeJobs.erase(it);
+        m_request.budget->release(ClipConcurrencyBudget::AsrChunk);
         if (result.ok) {
             ownedChunksByOrdinal.insert(result.ordinal, result.utterances);
             completedSamples +=
@@ -2877,6 +2930,12 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
 
     const auto handleChunk = [&](const AsrAudioSlice &slice, const QByteArray &pcm,
                                  QString *chunkError) -> AsrAudioChunkAction {
+        if (isCancelRequested() && !abortRequested.load()) {
+            abortRequested.store(true);
+            if (firstError.isEmpty()) {
+                firstError = QStringLiteral("已取消");
+            }
+        }
         if (abortRequested.load()) {
             *chunkError = firstError.isEmpty()
                 ? QStringLiteral("ASR 识别已中止。")
@@ -2926,13 +2985,26 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
             return AsrAudioChunkAction::Accept;
         }
 
-        if (activeJobs.size() >= kMaxConcurrentAsrChunks) {
+        // 同时满足任务内并发上限与跨任务全局 ASR 预算后才启动新分片。
+        bool budgetAcquired = false;
+        while (!abortRequested.load()) {
+            if (activeJobs.size() >= kMaxConcurrentAsrChunks) {
+                runUntil([&] {
+                    return activeJobs.size() < kMaxConcurrentAsrChunks
+                        || abortRequested.load();
+                });
+                continue;
+            }
+            if (m_request.budget->tryAcquire(ClipConcurrencyBudget::AsrChunk)) {
+                budgetAcquired = true;
+                break;
+            }
             runUntil([&] {
-                return activeJobs.size() < kMaxConcurrentAsrChunks
+                return m_request.budget->hasCapacity(ClipConcurrencyBudget::AsrChunk)
                     || abortRequested.load();
             });
         }
-        if (abortRequested.load()) {
+        if (!budgetAcquired) {
             *chunkError = firstError.isEmpty()
                 ? QStringLiteral("ASR 识别已中止。")
                 : firstError;
@@ -2944,6 +3016,7 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
             QStringLiteral("asr_chunk_%1.wav").arg(fileSerial));
         QString writeError;
         if (!writeAsrChunkWav(wavPath, pcm, &writeError)) {
+            m_request.budget->release(ClipConcurrencyBudget::AsrChunk);
             if (firstError.isEmpty()) {
                 firstError = writeError;
             }
@@ -2978,6 +3051,12 @@ bool LiveClipService::ensureTranscript(MediaRepository *repository,
         delete thread;
     }
     workerThreads.clear();
+    if (isCancelRequested()) {
+        if (error) {
+            *error = QStringLiteral("已取消");
+        }
+        return false;
+    }
     if (!streamOk || !firstError.isEmpty()) {
         if (error) {
             *error = firstError.isEmpty()
@@ -4272,6 +4351,7 @@ bool LiveClipService::createDraftForProject(CapCutMateClient *capcut,
     //    工作线程共用或并发打开同一数据库连接。临时切片在构建完成后清理。
     ClipDraft record;
     record.sourceId = m_request.sourceId;
+    record.taskId = m_request.taskId;
     record.draftId = draft.draftId;
     record.draftUrl = draft.draftUrl;
     record.title = project.title.isEmpty() ? QStringLiteral("直播切片") : project.title;

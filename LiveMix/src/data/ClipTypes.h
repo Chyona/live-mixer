@@ -106,13 +106,42 @@ struct ClipDraft
     QString downloadedPath;
     // 最近一次导出成片的本地 MP4 路径；为空表示尚未导出过成片。
     QString exportedPath;
+    // 生成该草稿的一键成片任务；-1 表示旧版本未记录任务归属。
+    qint64 taskId = -1;
 };
+
+// 一键成片任务参数快照：入队时保存，排队执行/重试使用同一份参数。
+// 不包含 API Key、网关地址等敏感或运行时配置，这些在执行时从当前配置读取。
+struct ClipTaskOptions
+{
+    QString promptText;
+    QString promptLabel;
+    int targetClipCount = -1; // <= 0 表示自动
+    QString llmModel;         // 空字符串表示自动
+    bool speedAuto = true;
+    double fixedSpeed = 1.0;
+    bool bilingualSubtitles = false;
+    bool transitions = true;
+    bool effects = true;
+    bool filters = true;
+    bool stickers = true;
+    bool bgm = true;
+    bool sfx = true;
+    bool dedup = true;
+};
+
+QJsonObject clipTaskOptionsToJson(const ClipTaskOptions &options);
+ClipTaskOptions clipTaskOptionsFromJson(const QJsonObject &object);
+QString clipTaskOptionsToString(const ClipTaskOptions &options);
+// 解析失败时返回默认参数并把 ok 置为 false。
+ClipTaskOptions clipTaskOptionsFromString(const QString &json, bool *ok = nullptr);
 
 // 任务步骤名称：0=ASR 转写，1=AI 选片，2=生成草稿。
 QString clipTaskStepName(int step);
 
 // 一键成片后台任务状态。
 enum class ClipTaskStatus {
+    Queued,
     Running,
     Completed,
     Failed,
@@ -132,6 +161,9 @@ struct ClipTask
     qint64 createdAtMs = 0;
     qint64 updatedAtMs = 0;
     qint64 finishedAtMs = 0;
+    // 提交任务时的参数快照 JSON；旧版本任务为空字符串。
+    QString optionsJson;
 
     bool isRunning() const { return status == ClipTaskStatus::Running; }
+    bool isQueued() const { return status == ClipTaskStatus::Queued; }
 };

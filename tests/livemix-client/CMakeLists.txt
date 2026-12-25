@@ -22,6 +22,8 @@ set(LIVEMIX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../LiveMix/src")
 # 时同时写同一个 moc 文件（Windows MSBuild 并行构建下会出现 Permission denied）。
 set(LIVEMIX_MOC_SERVICES
     BackendConnectivity
+    ClipTaskManager
+    ClipTaskRunner
     DraftDownloader
     DraftDownloadManager
     VideoExporter
@@ -251,6 +253,31 @@ livemix_add_service_moc(tst_livemix_remote_services
     VideoExporter
     VideoExportManager)
 
+add_executable(tst_livemix_clip_queue
+    tst_livemix_clip_queue.cpp
+    ${LIVEMIX_SRC}/core/AppConfig.cpp
+    ${LIVEMIX_SRC}/core/ClientIdentity.cpp
+    ${LIVEMIX_SRC}/core/CrashHandler.cpp
+    ${LIVEMIX_SRC}/core/DraftDirectory.cpp
+    ${LIVEMIX_SRC}/core/Logger.cpp
+    ${LIVEMIX_SRC}/core/MediaUtils.cpp
+    ${LIVEMIX_SRC}/core/ServiceEndpoints.cpp
+    ${LIVEMIX_SRC}/data/ClipTypes.cpp
+    ${LIVEMIX_SRC}/data/MediaRepository.cpp
+    ${LIVEMIX_SRC}/services/BackendConnectivity.cpp
+    ${LIVEMIX_SRC}/services/ClipTaskManager.cpp
+    ${LIVEMIX_SRC}/services/ClipTaskRules.cpp
+    ${LIVEMIX_SRC}/services/ClipConcurrencyBudget.cpp
+    ${LIVEMIX_SRC}/services/TelemetryService.cpp
+)
+target_include_directories(tst_livemix_clip_queue PRIVATE "${LIVEMIX_SRC}")
+target_link_libraries(tst_livemix_clip_queue PRIVATE
+    Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+livemix_add_service_moc(tst_livemix_clip_queue
+    BackendConnectivity
+    ClipTaskManager
+    ClipTaskRunner)
+
 add_executable(tst_livemix_ui
     tst_livemix_ui.cpp
     ${LIVEMIX_SRC}/app/ApplicationStyle.cpp
@@ -292,4 +319,5 @@ add_test(NAME tst_livemix_telemetry COMMAND tst_livemix_telemetry)
 add_test(NAME tst_livemix_process COMMAND tst_livemix_process)
 add_test(NAME tst_livemix_update COMMAND tst_livemix_update)
 add_test(NAME tst_livemix_remote_services COMMAND tst_livemix_remote_services)
+add_test(NAME tst_livemix_clip_queue COMMAND tst_livemix_clip_queue)
 add_test(NAME tst_livemix_ui COMMAND tst_livemix_ui)

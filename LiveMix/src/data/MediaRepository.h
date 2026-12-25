@@ -59,6 +59,8 @@ public:
     qint64 addClipDraft(const ClipDraft &draft, QString *error = nullptr);
     QVector<ClipDraft> clipDrafts(qint64 sourceId = -1,
                                   QString *error = nullptr) const;
+    QVector<ClipDraft> clipDraftsForTask(qint64 taskId,
+                                         QString *error = nullptr) const;
     ClipDraft clipDraft(qint64 id, QString *error = nullptr) const;
     bool markDraftDownloaded(qint64 draftId, const QString &localPath,
                              QString *error = nullptr);
@@ -69,6 +71,17 @@ public:
     // 一键成片任务：启动时创建，进度随时更新，结束后保留历史供任务中心回看。
     qint64 createClipTask(qint64 sourceId, const QString &title,
                           QString *error = nullptr);
+    // 带参数快照与初始状态创建任务（排队队列使用）。
+    qint64 createClipTaskWithOptions(qint64 sourceId, const QString &title,
+                                     const QString &optionsJson,
+                                     ClipTaskStatus status,
+                                     QString *error = nullptr);
+    // 排队任务取得执行槽位：queued → running。任务不在排队状态时返回 false。
+    bool markClipTaskRunning(qint64 taskId, QString *error = nullptr);
+    // 按入队顺序返回排队中的任务。
+    QVector<ClipTask> queuedClipTasks(QString *error = nullptr) const;
+    // 取消排队中的任务；运行中/已结束的任务不会被删除。
+    bool removeQueuedClipTask(qint64 taskId, QString *error = nullptr);
     bool updateClipTask(qint64 taskId, int step, int progress, const QString &message,
                         QString *error = nullptr);
     bool incrementClipTaskDrafts(qint64 taskId, QString *error = nullptr);
@@ -76,7 +89,8 @@ public:
                         QString *error = nullptr);
     QVector<ClipTask> clipTasks(QString *error = nullptr) const;
     ClipTask clipTask(qint64 id, QString *error = nullptr) const;
-    // 应用退出后遗留的 running 任务标记为失败，避免任务中心永远显示运行中。
+    // 应用退出后遗留的 running / queued 任务标记为失败，避免任务中心永远显示
+    // 运行中或排队中；正在运行的任务提示未完成，排队任务保留快照供重试。
     bool recoverInterruptedClipTasks(QString *error = nullptr);
 
     // 用户创建的提示词；内置提示词不在数据库中，见 PromptCatalog。

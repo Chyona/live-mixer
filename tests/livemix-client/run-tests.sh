@@ -281,6 +281,8 @@ run_suite "tst_livemix_api（API 客户端 + 本地 mock 集成测试）" \
   "$SUITE_DIR/tst_livemix_api$SUITE_SUFFIX"
 run_suite "tst_livemix_persistence（配置 / SQLite / 缓存 / 恢复）" \
   "$SUITE_DIR/tst_livemix_persistence$SUITE_SUFFIX"
+run_suite "tst_livemix_clip_queue（一键成片任务队列 / 并发 / 取消）" \
+  "$SUITE_DIR/tst_livemix_clip_queue$SUITE_SUFFIX"
 run_suite "tst_livemix_logic（算法 / 规划 / 本地媒体工具）" \
   "$SUITE_DIR/tst_livemix_logic$SUITE_SUFFIX"
 run_suite "tst_livemix_resilience（网络故障注入与容错）" \

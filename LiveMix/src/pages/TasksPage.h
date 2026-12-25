@@ -23,6 +23,8 @@ public:
 signals:
     void viewTaskRequested(qint64 taskId);
     void retryTaskRequested(qint64 taskId);
+    // 取消排队中的任务或运行中的任务（由主窗口按任务当前状态区分处理）。
+    void cancelTaskRequested(qint64 taskId);
     void refreshRequested();
     void toastRequested(const QString &message);
 

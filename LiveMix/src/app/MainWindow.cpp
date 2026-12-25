@@ -15,8 +15,11 @@
 #include "../media/MediaProbe.h"
 #include "../media/RecordingService.h"
 #include "../model/PromptCatalog.h"
+#include "../services/ClipTaskManager.h"
+#include "../services/ClipTaskRunner.h"
 #include "../services/DraftDownloadManager.h"
 #include "../services/LiveClipService.h"
+#include "../services/LiveClipWorkerRunner.h"
 #include "../services/SrtExport.h"
 #include "../services/TelemetryService.h"
 #include "../services/UpdateService.h"
@@ -908,6 +911,11 @@ MainWindow::MainWindow(QWidget *parent)
     }
     m_recording = std::make_unique<RecordingService>(m_configStore.get(),
                                                      m_repository.get());
+    m_clipTasks = std::make_unique<ClipTaskManager>(
+        m_repository.get(), m_configStore.get(),
+        [](const LiveClipRequest &request, QObject *) -> ClipTaskRunner * {
+            return new LiveClipWorkerRunner(request, nullptr);
+        });
 
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
     setAttribute(Qt::WA_TranslucentBackground, true);
@@ -1034,28 +1042,12 @@ MainWindow::~MainWindow()
     UpdateService::instance().setConfigStore(nullptr);
 
     // 窗口销毁时后台任务无法继续，任务中心应显示为中断而不是永久运行中。
-    if (m_clipTaskActive && m_repository && m_repository->isOpen()) {
-        m_repository->finishClipTask(m_clipTaskId, ClipTaskStatus::Failed,
-                                     QStringLiteral("应用退出时任务未完成。"));
-        m_clipTaskActive = false;
-        m_clipTaskId = -1;
+    if (m_clipTasks) {
+        m_clipTasks->shutdown();
     }
 
     if (m_recording) {
         m_recording->shutdown();
-    }
-
-    // 退出时给后台任务短暂收尾时间。网络请求 / ffmpeg 无法立即中断；
-    // 超时后不再 terminate（会破坏线程内的 Qt 对象并导致退出崩溃），
-    // 让线程随进程退出由操作系统回收，任务已在上方标记为中断。
-    for (QThread *thread : {m_clipThread}) {
-        if (!thread || !thread->isRunning()) {
-            continue;
-        }
-        thread->requestInterruption();
-        if (!thread->wait(1500)) {
-            qWarning() << "Background worker still running at exit; detaching";
-        }
     }
 }
 
@@ -1129,6 +1121,10 @@ void MainWindow::applySettings()
     updateServiceStatus();
     // 保存设置后立即按新的上限与开关检查一次。
     enforceCacheLimit();
+    // 并发上限调整后，若新增了可用槽位立即启动排队任务。
+    if (m_clipTasks) {
+        m_clipTasks->pump();
+    }
 }
 
 void MainWindow::enforceCacheLimit()
@@ -1303,6 +1299,42 @@ void MainWindow::buildPages()
 
 void MainWindow::wireSignals()
 {
+    // 一键成片任务队列：进度/事件/草稿与结束信号按 taskId 路由。
+    if (m_clipTasks) {
+        connect(m_clipTasks.get(), &ClipTaskManager::tasksChanged, this,
+                &MainWindow::scheduleTasksRefresh);
+        connect(m_clipTasks.get(), &ClipTaskManager::taskEvent, this,
+                [this](qint64 taskId, const PipelineUi::Event &event) {
+                    if (m_pipeline && taskId == m_pipelineTaskId) {
+                        m_pipeline->handleEvent(event);
+                    }
+                    // 设计稿的「可切到其他页面，完成后通知你」：ASR 完成时
+                    // 如果用户不在过程页，补一条 Toast，任务仍在后台继续。
+                    if (event.type == PipelineUi::EventType::AsrFinished && m_stack
+                        && m_stack->currentWidget() != m_pipeline) {
+                        showToast(
+                            QStringLiteral("ASR 转写完成 · %1 句，已开始 AI 选片")
+                                .arg(QLocale(QLocale::English).toString(event.count)));
+                    }
+                });
+        connect(m_clipTasks.get(), &ClipTaskManager::taskFinished, this,
+                [this](qint64 taskId, bool success, const QString &message) {
+                    Q_UNUSED(taskId);
+                    // 失败前可能已生成部分草稿，结果页与视频库入口统一刷新一次。
+                    refreshResults();
+                    refreshMaterialLibrary();
+                    // 一键成片结束：无论成功失败都提示用户回来处理下一步。
+                    NotificationSound::playIfEnabled(m_configStore.get());
+                    if (success) {
+                        showToast(message);
+                    } else if (message.trimmed().contains(QStringLiteral("已取消"))) {
+                        showToast(QStringLiteral("已取消一键成片任务"));
+                    } else {
+                        showToast(QStringLiteral("一键成片失败：%1").arg(message));
+                    }
+                });
+    }
+
     // 草稿下载任务管理器：结果页、下载弹窗与底部状态栏共享同一份任务状态。
     m_downloads = new DraftDownloadManager(this);
     connect(m_downloads, &DraftDownloadManager::jobChanged, this,
@@ -1617,6 +1649,7 @@ void MainWindow::wireSignals()
                 // 从首页进入结果页时展示全部草稿，不再沿用上次的源视频筛选。
                 if (pageId == QStringLiteral("workspace")) {
                     m_resultsSourceId = -1;
+                    m_resultsTaskId = -1;
                     refreshResults();
                 }
                 navigateTo(pageId);
@@ -1768,6 +1801,16 @@ void MainWindow::wireSignals()
         navigateTo(QStringLiteral("dash"));
     });
     connect(m_pipeline, &PipelinePage::viewResultsRequested, this, [this] {
+        // 过程页查看成片：只展示当前过程页对应任务生成的草稿。
+        if (m_pipelineTaskId >= 0 && m_repository && m_repository->isOpen()) {
+            const ClipTask task = m_repository->clipTask(m_pipelineTaskId);
+            if (task.id >= 0) {
+                m_resultsSourceId = task.sourceId;
+                // 旧版本无任务归属时退回源视频维度。
+                m_resultsTaskId =
+                    task.optionsJson.trimmed().isEmpty() ? -1 : task.id;
+            }
+        }
         refreshResults();
         navigateTo(QStringLiteral("workspace"));
     });
@@ -1814,6 +1857,7 @@ void MainWindow::wireSignals()
 
     connect(m_tasks, &TasksPage::viewTaskRequested, this, &MainWindow::openTask);
     connect(m_tasks, &TasksPage::retryTaskRequested, this, &MainWindow::retryTask);
+    connect(m_tasks, &TasksPage::cancelTaskRequested, this, &MainWindow::cancelTask);
     connect(m_tasks, &TasksPage::refreshRequested, this, &MainWindow::refreshTasks);
     connect(m_tasks, &TasksPage::toastRequested, this, &MainWindow::showToast);
 
@@ -2345,6 +2389,7 @@ void MainWindow::refreshMaterialLibrary(bool preserveScroll)
 void MainWindow::openResultsForSource(qint64 sourceId)
 {
     m_resultsSourceId = sourceId;
+    m_resultsTaskId = -1;
     if (sourceId >= 0) {
         m_lastSourceId = sourceId;
     }
@@ -2359,7 +2404,9 @@ void MainWindow::refreshResults()
     }
     QString error;
     const QVector<ClipDraft> drafts =
-        m_repository->clipDrafts(m_resultsSourceId, &error);
+        m_resultsTaskId >= 0
+            ? m_repository->clipDraftsForTask(m_resultsTaskId, &error)
+            : m_repository->clipDrafts(m_resultsSourceId, &error);
     if (!error.isEmpty()) {
         qWarning() << "Failed to load clip drafts:" << error;
         Telemetry::reportRuntimeError(QStringLiteral("persistence"),
@@ -2503,20 +2550,34 @@ void MainWindow::refreshTasks()
     }
     m_tasks->setTasks(tasks);
 
-    int running = 0;
+    int active = 0;
     for (const ClipTask &task : tasks) {
-        if (task.status == ClipTaskStatus::Running) {
-            ++running;
+        if (task.status == ClipTaskStatus::Running
+            || task.status == ClipTaskStatus::Queued) {
+            ++active;
         }
     }
     if (m_sideBar) {
         m_sideBar->setBadge(QStringLiteral("tasks"),
-                            running > 0 ? QString::number(running) : QString());
+                            active > 0 ? QString::number(active) : QString());
     }
     if (m_shell) {
-        m_shell->statusBar()->setQueueCount(running);
+        m_shell->statusBar()->setQueueCount(active);
     }
     scheduleDashboardRefresh();
+}
+
+void MainWindow::scheduleTasksRefresh()
+{
+    if (!m_tasks || m_tasksRefreshPending) {
+        return;
+    }
+    m_tasksRefreshPending = true;
+    // 进度、草稿数、排队变化可能连续触发，合并到下一轮事件循环刷新一次列表。
+    QTimer::singleShot(0, this, [this] {
+        m_tasksRefreshPending = false;
+        refreshTasks();
+    });
 }
 
 void MainWindow::scheduleDashboardRefresh()
@@ -2596,16 +2657,38 @@ void MainWindow::openTask(qint64 taskId)
     }
 
     if (task.status == ClipTaskStatus::Running) {
+        m_pipelineTaskId = taskId;
         navigateTo(QStringLiteral("pipeline"));
-        // 当前任务仍在本次会话中运行：页面已有完整过程数据，直接返回即可。
-        if (m_pipeline && !(m_clipTaskActive && taskId == m_clipTaskId)) {
-            const qint64 elapsedMs =
-                qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - task.createdAtMs);
-            m_pipeline->showTaskSummary(task.title, task.step, task.message,
-                                        task.progress, elapsedMs);
+        if (!m_pipeline) {
+            return;
         }
+        // 当前会话仍在运行的任务：回放已缓存的过程事件，恢复到完整过程页。
+        if (m_clipTasks && m_clipTasks->hasRunningTask(taskId)) {
+            const QVector<PipelineUi::Event> events =
+                m_clipTasks->cachedEvents(taskId);
+            if (!events.isEmpty()) {
+                m_pipeline->resetRun();
+                for (const PipelineUi::Event &event : events) {
+                    m_pipeline->handleEvent(event);
+                }
+                return;
+            }
+        }
+        const qint64 elapsedMs =
+            qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - task.createdAtMs);
+        m_pipeline->showTaskSummary(task.title, task.step, task.message,
+                                    task.progress, elapsedMs);
+    } else if (task.status == ClipTaskStatus::Queued) {
+        navigateTo(QStringLiteral("tasks"));
+        const int position =
+            m_clipTasks ? m_clipTasks->queuedPosition(taskId) : -1;
+        showToast(position >= 0
+                      ? QStringLiteral("任务排队中，当前排在第 %1 位").arg(position + 1)
+                      : QStringLiteral("任务排队中，等待前面的任务完成"));
     } else if (task.status == ClipTaskStatus::Completed) {
         m_resultsSourceId = task.sourceId;
+        // 旧版本任务没有参数快照，也没有 task_id 草稿归属，退回按源视频展示。
+        m_resultsTaskId = task.optionsJson.trimmed().isEmpty() ? -1 : task.id;
         m_lastSourceId = task.sourceId;
         refreshResults();
         navigateTo(QStringLiteral("workspace"));
@@ -2626,227 +2709,114 @@ void MainWindow::retryTask(qint64 taskId)
         showToast(error);
         return;
     }
-    openStartPipeline(task.sourceId);
+    if (task.optionsJson.trimmed().isEmpty()) {
+        // 旧任务没有参数快照：沿用旧行为打开成片弹窗重新选择参数。
+        openStartPipeline(task.sourceId);
+        return;
+    }
+    if (!m_clipTasks) {
+        showToast(QStringLiteral("任务队列不可用，无法重试任务。"));
+        return;
+    }
+    const ClipTaskEnqueueResult result = m_clipTasks->retry(taskId);
+    if (!result.ok()) {
+        showToast(result.error);
+        return;
+    }
+    if (result.started) {
+        m_pipelineTaskId = result.taskId;
+        navigateTo(QStringLiteral("pipeline"));
+        if (m_pipeline) {
+            m_pipeline->resetRun();
+        }
+    } else {
+        showToast(QStringLiteral("已重新加入队列，当前排在第 %1 位")
+                      .arg(result.queuedAhead + 1));
+        navigateTo(QStringLiteral("tasks"));
+    }
+}
+
+void MainWindow::cancelTask(qint64 taskId)
+{
+    if (!m_clipTasks || !m_repository || !m_repository->isOpen()) {
+        showToast(QStringLiteral("本地数据库不可用，无法取消任务。"));
+        return;
+    }
+    QString error;
+    const ClipTask task = m_repository->clipTask(taskId, &error);
+    if (task.id < 0) {
+        showToast(error);
+        return;
+    }
+    if (task.status == ClipTaskStatus::Queued) {
+        if (!m_clipTasks->cancelQueued(taskId, &error)) {
+            showToast(error);
+            return;
+        }
+        showToast(QStringLiteral("已取消排队任务"));
+    } else if (task.status == ClipTaskStatus::Running) {
+        if (!m_clipTasks->cancelRunning(taskId, &error)) {
+            showToast(error);
+            return;
+        }
+        showToast(QStringLiteral("正在取消任务…"));
+    } else {
+        showToast(QStringLiteral("任务已结束，无需取消。"));
+    }
 }
 
 void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
                                    const QString &promptLabel, int targetClipCount,
                                    const QString &llmModel)
 {
-    if (m_clipThread) {
-        showToast(QStringLiteral("已有一键成片任务在运行，请等待完成。"));
-        return;
-    }
-    if (!m_repository || !m_repository->isOpen()) {
+    if (!m_clipTasks || !m_repository || !m_repository->isOpen()) {
         showToast(QStringLiteral("本地数据库不可用，无法开始任务。"));
         return;
     }
 
     const AppConfig config = m_configStore ? m_configStore->config() : AppConfig();
-    if (config.service.apiKey.trimmed().isEmpty()) {
-        showToast(QStringLiteral("尚未配置 API 密钥，请到「设置 → 服务连接」填写。"));
+    ClipTaskOptions options;
+    options.promptText = promptText;
+    options.promptLabel = promptLabel;
+    options.targetClipCount = targetClipCount;
+    options.llmModel = llmModel.trimmed();
+    options.speedAuto = config.finish.speedAuto;
+    options.fixedSpeed = config.finish.fixedSpeed;
+    options.bilingualSubtitles = config.finish.bilingualSubtitles;
+    options.transitions = config.finish.transitions;
+    options.effects = config.finish.effects;
+    options.filters = config.finish.filters;
+    options.stickers = config.finish.stickers;
+    options.bgm = config.finish.bgm;
+    options.sfx = config.finish.sfx;
+    options.dedup = config.finish.dedup;
+
+    const ClipTaskEnqueueResult result =
+        m_clipTasks->enqueue(sourceId, QString(), options);
+    if (!result.ok()) {
+        showToast(result.error);
         return;
     }
 
-    // 先把任务落库，任务中心即可立即看到并回看进度。
-    QString taskError;
-    const MediaSource source = m_repository->source(sourceId, &taskError);
-    if (source.id < 0) {
-        Telemetry::reportRuntimeError(QStringLiteral("persistence"),
-                                      QStringLiteral("读取源视频失败"), taskError,
-                                      QString::number(sourceId),
-                                      QStringLiteral("start_clip_pipeline"));
-        showToast(taskError);
-        return;
-    }
-    // 「再跑一次」/任务重试可能绕过弹窗，这里按同一规则再校验一次。
-    if (targetClipCount > 0 && source.durationMs > 0) {
-        const int minAllowed = minClipCountForDuration(source.durationMs);
-        const int maxAllowed = maxClipCountForDuration(source.durationMs);
-        if (targetClipCount < minAllowed || targetClipCount > maxAllowed) {
-            showToast(QStringLiteral("素材时长 %1，成片数量需在 %2–%3 条之间。")
-                          .arg(MediaUtils::formatDuration(source.durationMs))
-                          .arg(minAllowed)
-                          .arg(maxAllowed));
-            return;
-        }
-    }
-    const qint64 taskId =
-        m_repository->createClipTask(sourceId, source.title, &taskError);
-    if (taskId < 0) {
-        Telemetry::reportRuntimeError(
-            QStringLiteral("persistence"), QStringLiteral("创建一键成片任务记录失败"),
-            taskError, QString::number(sourceId), QStringLiteral("create_clip_task"));
-        showToast(QStringLiteral("无法创建任务记录：%1").arg(taskError));
-        return;
-    }
-    m_clipTaskId = taskId;
-    m_clipTaskActive = true;
-    m_clipStep = -1;
-    m_clipStepText.clear();
-    m_clipPercent = -1;
-    refreshTasks();
-
-    LiveClipRequest request;
-    request.sourceId = sourceId;
-    request.databasePath = m_repository->databasePath();
-    request.apiKey = config.service.apiKey.trimmed();
-    request.gatewayBaseUrl = config.service.apiUrl.trimmed();
-    request.llmModel = llmModel.trimmed();
-    request.promptText = promptText;
-    request.promptLabel = promptLabel;
-    request.cacheDir = config.storage.cacheDir;
-    request.targetClipCount = targetClipCount;
-    request.speedAuto = config.finish.speedAuto;
-    request.fixedSpeed = config.finish.fixedSpeed;
-    request.bilingualSubtitles = config.finish.bilingualSubtitles;
-    request.transitions = config.finish.transitions;
-    request.effects = config.finish.effects;
-    request.filters = config.finish.filters;
-    request.stickers = config.finish.stickers;
-    request.bgm = config.finish.bgm;
-    request.sfx = config.finish.sfx;
-    request.dedup = config.finish.dedup;
     m_lastSourceId = sourceId;
     m_lastPromptText = promptText;
     m_lastPromptLabel = promptLabel;
     m_lastClipTarget = targetClipCount > 0 ? targetClipCount : -1;
     m_lastLlmModel = llmModel.trimmed();
-    // 任务完成后的结果页只展示这次成片的草稿。
     m_resultsSourceId = sourceId;
-    qRegisterMetaType<PipelineUi::Event>("PipelineUi::Event");
+    m_resultsTaskId = -1;
 
-    auto *service = new LiveClipService(request);
-    auto *thread = new QThread;
-    service->moveToThread(thread);
-    m_clipService = service;
-    m_clipThread = thread;
-
-    connect(thread, &QThread::started, service, &LiveClipService::run);
-    connect(service, &LiveClipService::progress, this,
-            [this](int step, const QString &message, int percent) {
-                m_clipStep = step;
-                m_clipStepText = message;
-                m_clipPercent = percent;
-                if (m_clipTaskActive && m_repository) {
-                    QString updateError;
-                    if (!m_repository->updateClipTask(m_clipTaskId, step, percent,
-                                                      message, &updateError)) {
-                        Telemetry::reportRuntimeError(
-                            QStringLiteral("persistence"),
-                            QStringLiteral("更新一键成片任务进度失败"), updateError,
-                            QString::number(m_clipTaskId),
-                            QStringLiteral("update_clip_task"));
-                    }
-                    refreshTasks();
-                }
-            });
-    connect(service, &LiveClipService::pipelineEvent, this,
-            [this](const PipelineUi::Event &event) {
-                if (m_pipeline) {
-                    m_pipeline->handleEvent(event);
-                }
-                // 设计稿的「可切到其他页面，完成后通知你」：ASR 完成时
-                // 如果用户不在过程页，补一条 Toast，任务仍在后台继续。
-                if (event.type == PipelineUi::EventType::AsrFinished && m_stack
-                    && m_stack->currentWidget() != m_pipeline) {
-                    showToast(QStringLiteral("ASR 转写完成 · %1 句，已开始 AI 选片")
-                                  .arg(QLocale(QLocale::English).toString(event.count)));
-                }
-            });
-    connect(service, &LiveClipService::draftCreated, this, [this](qint64 draftRowId) {
-        Q_UNUSED(draftRowId);
-        if (m_clipTaskActive && m_repository) {
-            QString incrementError;
-            if (!m_repository->incrementClipTaskDrafts(m_clipTaskId, &incrementError)) {
-                Telemetry::reportRuntimeError(
-                    QStringLiteral("persistence"),
-                    QStringLiteral("更新一键成片草稿数量失败"), incrementError,
-                    QString::number(m_clipTaskId),
-                    QStringLiteral("update_clip_task"));
-            }
-            refreshTasks();
+    if (result.started) {
+        m_pipelineTaskId = result.taskId;
+        navigateTo(QStringLiteral("pipeline"));
+        if (m_pipeline) {
+            m_pipeline->resetRun();
         }
-    });
-    connect(service, &LiveClipService::finished, this,
-            [this](bool success, const QString &message) {
-                PipelineUi::Event event;
-                event.type = PipelineUi::EventType::RunFinished;
-                event.flag = success;
-                event.text = message;
-                if (m_pipeline) {
-                    m_pipeline->handleEvent(event);
-                }
-                if (!success) {
-                    const QString failureMessage = message.trimmed().isEmpty()
-                        ? QStringLiteral("一键成片失败（未返回错误原因）")
-                        : message;
-                    const QString stepName = m_clipStep >= 0
-                        ? QStringLiteral("step_%1").arg(m_clipStep)
-                        : QStringLiteral("unknown");
-                    const QString detail = QStringLiteral(
-                        "taskId=%1; sourceId=%2; promptLabel=%3; targetClipCount=%4; "
-                        "model=%5; step=%6; stepText=%7; percent=%8")
-                        .arg(m_clipTaskId)
-                        .arg(m_lastSourceId)
-                        .arg(m_lastPromptLabel)
-                        .arg(m_lastClipTarget)
-                        .arg(m_lastLlmModel.isEmpty()
-                                 ? QStringLiteral("auto")
-                                 : m_lastLlmModel)
-                        .arg(m_clipStep)
-                        .arg(m_clipStepText)
-                        .arg(m_clipPercent);
-                    Telemetry::reportTaskFailure(
-                        QStringLiteral("liveclip"), failureMessage,
-                        m_clipTaskId >= 0 ? QString::number(m_clipTaskId) : QString(),
-                        stepName, detail,
-                        failureMessage.contains(QStringLiteral("已取消")));
-                }
-                if (m_clipTaskActive && m_repository) {
-                    QString finishError;
-                    if (!m_repository->finishClipTask(
-                            m_clipTaskId,
-                            success ? ClipTaskStatus::Completed : ClipTaskStatus::Failed,
-                            message, &finishError)) {
-                        Telemetry::reportRuntimeError(
-                            QStringLiteral("persistence"),
-                            QStringLiteral("结束一键成片任务记录失败"), finishError,
-                            QString::number(m_clipTaskId),
-                            QStringLiteral("finish_clip_task"));
-                    }
-                    m_clipTaskActive = false;
-                    m_clipTaskId = -1;
-                    refreshTasks();
-                }
-                // 失败前可能已生成部分草稿，结果页与视频库入口统一刷新一次。
-                refreshResults();
-                refreshMaterialLibrary();
-                // 一键成片结束：无论成功失败都提示用户回来处理下一步。
-                NotificationSound::playIfEnabled(m_configStore.get());
-                if (success) {
-                    showToast(message);
-                } else {
-                    showToast(QStringLiteral("一键成片失败：%1").arg(message));
-                }
-                if (m_clipThread) {
-                    m_clipThread->quit();
-                }
-            });
-    connect(thread, &QThread::finished, this, [this, service, thread] {
-        if (m_clipService == service) {
-            m_clipService = nullptr;
-        }
-        if (m_clipThread == thread) {
-            m_clipThread = nullptr;
-        }
-        service->deleteLater();
-        thread->deleteLater();
-    });
-
-    navigateTo(QStringLiteral("pipeline"));
-    m_pipeline->resetRun();
-    thread->start();
+    } else {
+        showToast(QStringLiteral("已加入队列，当前排在第 %1 位")
+                      .arg(result.queuedAhead + 1));
+        navigateTo(QStringLiteral("tasks"));
+    }
 }
 
 QString MainWindow::resolveDraftDirectoryForExport()
@@ -3888,6 +3858,7 @@ void MainWindow::deleteSource(qint64 sourceId)
     }
     if (sourceId == m_resultsSourceId) {
         m_resultsSourceId = -1;
+        m_resultsTaskId = -1;
     }
     refreshMaterialLibrary();
     // 草稿、ASR 缓存与任务记录通过外键级联删除，相关页面需要同步刷新。
@@ -4286,7 +4257,8 @@ void MainWindow::openStartPipeline(qint64 sourceId)
         QStringLiteral("流程：提取 MP3 → ASR 转写（缓存到本地）→ 按成片数量把素材"
                        "均分为等长时间段（每条成片独占一段，每段 5–60 分钟素材），"
                        "由 AI 在各自时间段内按提示词选片并合并成成片 → 裁剪并生成"
-                       "剪映草稿。草稿只在点击「导出到剪映」时下载。"),
+                       "剪映草稿。草稿只在点击「导出到剪映」时下载。"
+                       "若有任务正在运行，新任务会自动排队并在有空位时开始。"),
         card));
 
     auto *cancel = new Button(QStringLiteral("取消"), Button::Default, card);

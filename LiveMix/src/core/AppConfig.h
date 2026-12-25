@@ -69,6 +69,8 @@ struct FinishConfig
     // true：每条成片在 1.0×–1.5× 之间独立随机取速；false：固定为 fixedSpeed。
     bool speedAuto = true;
     double fixedSpeed = 1.0; // 0.5–2.0
+    // 一键成片任务同时运行的上限；其余任务自动排队。默认 1（串行）。
+    int maxConcurrentTasks = 1; // 1–3
 };
 
 struct AppConfig

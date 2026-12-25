@@ -13,28 +13,24 @@
 #include "../api/CapCutMateClient.h"
 #include "../data/ClipTypes.h"
 #include "../data/PipelineTypes.h"
+#include "ClipConcurrencyBudget.h"
+#include "ClipTaskRules.h"
 
 #include <QObject>
 #include <QString>
 #include <QVector>
 
 #include <atomic>
-
-// 成片数量规则：每条成片至少使用 5 分钟素材，避免切得过碎导致内容重复；
-// 最多使用 60 分钟素材，避免条数过少浪费素材。
-// 允许条数 = [ceil(素材总时长 / 60 分钟), floor(素材总时长 / 5 分钟)]；
-// 默认条数按每 30 分钟素材生成 1 条成片。
-constexpr qint64 kMinClipMaterialMs = 5LL * 60 * 1000;
-constexpr qint64 kMaxClipMaterialMs = 60LL * 60 * 1000;
-constexpr qint64 kDefaultClipMaterialMs = 30LL * 60 * 1000;
-
-int minClipCountForDuration(qint64 durationMs);
-int maxClipCountForDuration(qint64 durationMs);
-int defaultClipCountForDuration(qint64 durationMs);
+#include <memory>
 
 struct LiveClipRequest
 {
+    qint64 taskId = -1;    // 对应 clip_tasks.id；用于草稿归属与任务取消
     qint64 sourceId = -1;
+    // 运行中任务取消标志：界面线程置 true 后，服务在检查点返回“已取消”。
+    std::shared_ptr<std::atomic<bool>> abort;
+    // 跨任务共享的全局并发预算；为空时服务内部创建私有预算（单任务行为不变）。
+    std::shared_ptr<ClipConcurrencyBudget> budget;
     QString databasePath;
     QString apiKey;
     QString gatewayBaseUrl; // OpenAI 兼容网关，同时用于 ASR 与 LLM
@@ -100,6 +96,11 @@ signals:
     void finished(bool success, const QString &message);
 
 private:
+    bool isCancelRequested() const
+    {
+        return m_request.abort && m_request.abort->load();
+    }
+
     // 一次 LLM 选片的转写范围；segments 是交给 LLM 的带索引句段列表。
     struct TranscriptChunk
     {

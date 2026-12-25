@@ -601,6 +601,7 @@ void DashboardPage::setData(const QVector<MediaSource> &sources,
     const int pendingDrafts = qMax(0, drafts.size() - downloadedDrafts);
 
     int runningTasks = 0;
+    int queuedTasks = 0;
     int failedTasks = 0;
     int completedToday = 0;
     int stepCounts[3] = {0, 0, 0};
@@ -611,12 +612,15 @@ void DashboardPage::setData(const QVector<MediaSource> &sources,
             if (task.step >= 0 && task.step < 3) {
                 ++stepCounts[task.step];
             }
+        } else if (task.status == ClipTaskStatus::Queued) {
+            ++queuedTasks;
         } else if (task.status == ClipTaskStatus::Failed) {
             ++failedTasks;
         } else if (task.finishedAtMs >= todayStart) {
             ++completedToday;
         }
     }
+    const int activeTasks = runningTasks + queuedTasks;
 
     QString summary;
     if (sources.isEmpty() && drafts.isEmpty() && tasks.isEmpty()) {
@@ -627,6 +631,10 @@ void DashboardPage::setData(const QVector<MediaSource> &sources,
         if (runningTasks > 0) {
             parts << QStringLiteral("<b style=\"color:#E9ECF4\">%1 个任务</b>正在运行")
                          .arg(runningTasks);
+        }
+        if (queuedTasks > 0) {
+            parts << QStringLiteral("<b style=\"color:#E9ECF4\">%1 个任务</b>排队中")
+                         .arg(queuedTasks);
         }
         if (pendingDrafts > 0) {
             parts << QStringLiteral("<b style=\"color:#FFB224\">%1 条剪映草稿</b>待下载")
@@ -697,8 +705,14 @@ void DashboardPage::setData(const QVector<MediaSource> &sources,
     QString taskHint;
     QColor taskHintColor = Theme::Text3;
     if (runningTasks > 0) {
-        taskHint = completedToday > 0 ? QStringLiteral("今日完成 %1 个").arg(completedToday)
-                                      : QStringLiteral("正在处理中");
+        if (queuedTasks > 0) {
+            taskHint = QStringLiteral("另有 %1 个排队中").arg(queuedTasks);
+        } else {
+            taskHint = completedToday > 0 ? QStringLiteral("今日完成 %1 个").arg(completedToday)
+                                          : QStringLiteral("正在处理中");
+        }
+    } else if (queuedTasks > 0) {
+        taskHint = QStringLiteral("%1 个任务排队中").arg(queuedTasks);
     } else if (failedTasks > 0) {
         taskHint = QStringLiteral("%1 个失败待重试").arg(failedTasks);
         taskHintColor = Theme::Danger;
@@ -707,8 +721,8 @@ void DashboardPage::setData(const QVector<MediaSource> &sources,
     } else {
         taskHint = QStringLiteral("暂无运行中任务");
     }
-    m_taskCard->setValue(QString::number(runningTasks),
-                         runningTasks == 0 ? Theme::Text2 : Theme::Primary);
+    m_taskCard->setValue(QString::number(activeTasks),
+                         activeTasks == 0 ? Theme::Text2 : Theme::Primary);
     m_taskCard->setHint(taskHint, taskHintColor);
 
     m_waitingNode->setCount(waitingSources);
@@ -720,7 +734,7 @@ void DashboardPage::setData(const QVector<MediaSource> &sources,
     m_asrNode->setActive(stepCounts[0] > 0);
     m_selectionNode->setActive(stepCounts[1] > 0);
     m_draftNode->setActive(stepCounts[2] > 0);
-    m_exportNode->setActive(runningTasks == 0 && downloadedDrafts > 0);
+    m_exportNode->setActive(activeTasks == 0 && downloadedDrafts > 0);
 
     rebuildProjects(sources, downloadedBySource, latestDraftBySource);
     rebuildFeed(sources, drafts, tasks);
@@ -850,6 +864,13 @@ void DashboardPage::rebuildFeed(const QVector<MediaSource> &sources,
                     ? QStringLiteral("%1 %2%").arg(clipTaskStepName(task.step)).arg(task.progress)
                     : task.message;
             item.text = QStringLiteral("%1 · %2").arg(title, detail);
+        } else if (task.status == ClipTaskStatus::Queued) {
+            item.atMs = task.createdAtMs;
+            item.chip = QStringLiteral("排队中");
+            item.tone = Chip::Neutral;
+            item.text = task.message.isEmpty()
+                ? QStringLiteral("%1 · 排队中，等待前面的任务完成").arg(title)
+                : QStringLiteral("%1 · %2").arg(title, task.message);
         } else if (task.status == ClipTaskStatus::Completed) {
             item.atMs = qMax(task.finishedAtMs, task.updatedAtMs);
             item.chip = QStringLiteral("完成");
