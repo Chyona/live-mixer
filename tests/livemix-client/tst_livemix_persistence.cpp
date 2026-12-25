@@ -235,6 +235,8 @@ private slots:
     void repositoryRecordingLifecycleAndInterruptedRecovery();
     void repositoryClipDraftsAndExportedPath();
     void repositoryClipTasksAndInterruptedRecovery();
+    void repositoryClipTaskQueueAndDraftTaskMapping();
+    void repositoryV7ToV8Migration();
     void repositoryPromptCrudAndCatalog();
     void repositoryAsrCacheIsolationAndCorruption();
     void repositoryAsrChunkCache();
@@ -302,6 +304,7 @@ void TestLiveMixPersistence::configDefaultsAndNormalization()
     QVERIFY(defaults.finish.dedup);
     QVERIFY(defaults.finish.speedAuto);
     QCOMPARE(defaults.finish.fixedSpeed, 1.0);
+    QCOMPARE(defaults.finish.maxConcurrentTasks, 1);
 
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -321,6 +324,7 @@ void TestLiveMixPersistence::configDefaultsAndNormalization()
     cfg.recording.ffmpegPath = QStringLiteral("  /usr/bin/ffmpeg  ");
     cfg.ai.defaultPrompt = QStringLiteral("   ");
     cfg.finish.fixedSpeed = 9.0;
+    cfg.finish.maxConcurrentTasks = 99;
     cfg.general.theme = QStringLiteral("light");
     cfg.update.skippedVersion = QStringLiteral("  v2.2.0  ");
     store.setConfig(cfg);
@@ -341,6 +345,7 @@ void TestLiveMixPersistence::configDefaultsAndNormalization()
     QCOMPARE(normalized.recording.ffmpegPath, QStringLiteral("/usr/bin/ffmpeg"));
     QCOMPARE(normalized.ai.defaultPrompt, QStringLiteral("默认提示词"));
     QCOMPARE(normalized.finish.fixedSpeed, 2.0);
+    QCOMPARE(normalized.finish.maxConcurrentTasks, 3);
     QCOMPARE(normalized.general.theme, QStringLiteral("dark"));
     QCOMPARE(normalized.update.skippedVersion, QStringLiteral("v2.2.0"));
 
@@ -350,12 +355,14 @@ void TestLiveMixPersistence::configDefaultsAndNormalization()
     lower.recording.segmentSeconds = 100;
     lower.recording.stopTimeoutMs = 999999;
     lower.finish.fixedSpeed = 0.01;
+    lower.finish.maxConcurrentTasks = -5;
     lower.general.theme = QStringLiteral("system");
     store.setConfig(lower);
     QCOMPARE(store.config().storage.cacheLimitGb, 1);
     QCOMPARE(store.config().recording.segmentSeconds, 30);
     QCOMPARE(store.config().recording.stopTimeoutMs, 60000);
     QCOMPARE(store.config().finish.fixedSpeed, 0.5);
+    QCOMPARE(store.config().finish.maxConcurrentTasks, 1);
     QCOMPARE(store.config().general.theme, QStringLiteral("system"));
 }
 
@@ -423,6 +430,7 @@ void TestLiveMixPersistence::configRoundTripPersistsAllGroups()
     cfg.finish.dedup = false;
     cfg.finish.speedAuto = false;
     cfg.finish.fixedSpeed = 1.35;
+    cfg.finish.maxConcurrentTasks = 2;
     cfg.general.theme = QStringLiteral("system");
     cfg.general.launchAtLogin = true;
     cfg.general.minimizeToBackground = true;
@@ -462,6 +470,7 @@ void TestLiveMixPersistence::configRoundTripPersistsAllGroups()
     QCOMPARE(got.finish.dedup, false);
     QCOMPARE(got.finish.speedAuto, false);
     QCOMPARE(got.finish.fixedSpeed, 1.35);
+    QCOMPARE(got.finish.maxConcurrentTasks, 2);
     QCOMPARE(got.general.theme, QStringLiteral("system"));
     QCOMPARE(got.general.launchAtLogin, true);
     QCOMPARE(got.general.minimizeToBackground, true);
@@ -1376,6 +1385,325 @@ void TestLiveMixPersistence::repositoryClipTasksAndInterruptedRecovery()
         QCOMPARE(repo.clipTask(runningTask, &error).finishedAtMs, finishedAt);
         QCOMPARE(repo.clipTask(99999, &error).id, qint64(-1));
     }
+}
+
+void TestLiveMixPersistence::repositoryClipTaskQueueAndDraftTaskMapping()
+{
+    if (!ensureSqliteAvailable()) {
+        QSKIP("Qt SQLite 驱动不可用");
+    }
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MediaRepository repo(dir.filePath(QStringLiteral("queue.db")));
+    QString error;
+    QVERIFY2(repo.open(&error), qPrintable(error));
+    const qint64 sourceId = repo.importLocalSource(
+        QStringLiteral("源"), dir.filePath(QStringLiteral("src.mp4")),
+        QString(), ProbeInfo(), &error);
+    QVERIFY(sourceId > 0);
+
+    // 初始状态只允许 queued / running。
+    QVERIFY(repo.createClipTaskWithOptions(sourceId, QStringLiteral("非法"),
+                                           QStringLiteral("{}"),
+                                           ClipTaskStatus::Completed, &error) < 0);
+    QVERIFY(!error.isEmpty());
+
+    const QString options1 = QStringLiteral(R"({"promptLabel":"P1","targetClipCount":2})");
+    const QString options2 = QStringLiteral(R"({"promptLabel":"P2"})");
+    const qint64 queuedA = repo.createClipTaskWithOptions(
+        sourceId, QStringLiteral("排队A"), options1, ClipTaskStatus::Queued, &error);
+    QVERIFY2(queuedA > 0, qPrintable(error));
+    const qint64 queuedB = repo.createClipTaskWithOptions(
+        sourceId, QStringLiteral("排队B"), options2, ClipTaskStatus::Queued, &error);
+    QVERIFY2(queuedB > queuedA, qPrintable(error));
+
+    const ClipTask stored = repo.clipTask(queuedA, &error);
+    QCOMPARE(stored.status, ClipTaskStatus::Queued);
+    QVERIFY(stored.isQueued());
+    QVERIFY(!stored.isRunning());
+    QCOMPARE(stored.optionsJson, options1);
+    QVERIFY(stored.message.contains(QStringLiteral("排队")));
+    QCOMPARE(stored.step, 0);
+    QCOMPARE(stored.progress, 0);
+
+    QVector<ClipTask> queued = repo.queuedClipTasks(&error);
+    QCOMPARE(queued.size(), 2);
+    QCOMPARE(queued.at(0).id, queuedA);
+    QCOMPARE(queued.at(1).id, queuedB);
+    QCOMPARE(queued.at(0).optionsJson, options1);
+    QCOMPARE(queued.at(1).optionsJson, options2);
+
+    // queued → running 后自动从排队列表移除；重复启动被拒绝。
+    QVERIFY2(repo.markClipTaskRunning(queuedA, &error), qPrintable(error));
+    const ClipTask running = repo.clipTask(queuedA, &error);
+    QCOMPARE(running.status, ClipTaskStatus::Running);
+    QCOMPARE(running.message, QStringLiteral("正在准备任务…"));
+    QCOMPARE(running.optionsJson, options1);
+    error.clear();
+    QVERIFY(!repo.markClipTaskRunning(queuedA, &error));
+    QVERIFY(error.contains(QStringLiteral("不在排队状态")));
+    queued = repo.queuedClipTasks(&error);
+    QCOMPARE(queued.size(), 1);
+    QCOMPARE(queued.at(0).id, queuedB);
+
+    // 运行中任务可更新进度，但不能被当作排队任务删除。
+    QVERIFY(repo.updateClipTask(queuedA, 1, 55, QStringLiteral("AI 选片中"), &error));
+    QCOMPARE(repo.clipTask(queuedA, &error).step, 1);
+    QCOMPARE(repo.clipTask(queuedA, &error).progress, 55);
+    QVERIFY(!repo.removeQueuedClipTask(queuedA, &error));
+    QVERIFY(error.contains(QStringLiteral("只能取消排队")));
+    error.clear();
+    QVERIFY(repo.removeQueuedClipTask(queuedB, &error));
+    QCOMPARE(repo.clipTask(queuedB, &error).id, qint64(-1));
+    error.clear();
+    QVERIFY(!repo.removeQueuedClipTask(queuedB, &error));
+    QVERIFY(!error.isEmpty());
+
+    // 草稿按任务归属过滤；旧草稿 task_id=-1 不混入任何任务。
+    const qint64 anotherTask = repo.createClipTaskWithOptions(
+        sourceId, QStringLiteral("另一任务"), QStringLiteral("{}"),
+        ClipTaskStatus::Running, &error);
+    QVERIFY(anotherTask > 0);
+    ClipDraft draft1;
+    draft1.sourceId = sourceId;
+    draft1.taskId = queuedA;
+    draft1.draftId = QStringLiteral("d1");
+    draft1.title = QStringLiteral("任务A草稿1");
+    draft1.createdAtMs = 1000;
+    const qint64 draft1Id = repo.addClipDraft(draft1, &error);
+    QVERIFY2(draft1Id > 0, qPrintable(error));
+    ClipDraft draft2 = draft1;
+    draft2.taskId = queuedA;
+    draft2.draftId = QStringLiteral("d2");
+    draft2.title = QStringLiteral("任务A草稿2");
+    draft2.createdAtMs = 2000;
+    const qint64 draft2Id = repo.addClipDraft(draft2, &error);
+    QVERIFY(draft2Id > 0);
+    ClipDraft draftOther = draft1;
+    draftOther.taskId = anotherTask;
+    draftOther.draftId = QStringLiteral("d3");
+    draftOther.title = QStringLiteral("另一任务草稿");
+    draftOther.createdAtMs = 1500;
+    const qint64 draftOtherId = repo.addClipDraft(draftOther, &error);
+    QVERIFY(draftOtherId > 0);
+    ClipDraft legacyDraft = draft1;
+    legacyDraft.taskId = -1;
+    legacyDraft.draftId = QStringLiteral("legacy");
+    legacyDraft.title = QStringLiteral("旧草稿");
+    legacyDraft.createdAtMs = 3000;
+    QVERIFY(repo.addClipDraft(legacyDraft, &error) > 0);
+
+    const QVector<ClipDraft> taskDrafts = repo.clipDraftsForTask(queuedA, &error);
+    QCOMPARE(taskDrafts.size(), 2);
+    QCOMPARE(taskDrafts.at(0).id, draft2Id);
+    QCOMPARE(taskDrafts.at(1).id, draft1Id);
+    QCOMPARE(taskDrafts.at(0).taskId, queuedA);
+    const QVector<ClipDraft> otherDrafts = repo.clipDraftsForTask(anotherTask, &error);
+    QCOMPARE(otherDrafts.size(), 1);
+    QCOMPARE(otherDrafts.at(0).id, draftOtherId);
+    QCOMPARE(otherDrafts.at(0).taskId, anotherTask);
+    QVERIFY(repo.clipDraftsForTask(999999, &error).isEmpty());
+    error.clear();
+    QVERIFY(repo.clipDraftsForTask(-1, &error).isEmpty());
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(repo.clipDrafts(sourceId, &error).size(), 4);
+    const ClipDraft legacyLoaded = repo.clipDraft(draft1Id, &error);
+    QCOMPARE(legacyLoaded.taskId, queuedA);
+
+    // 退出恢复：running → 未完成；queued → 尚未开始可重试；历史记录不受影响。
+    const qint64 queuedC = repo.createClipTaskWithOptions(
+        sourceId, QStringLiteral("排队C"), QStringLiteral("{}"),
+        ClipTaskStatus::Queued, &error);
+    QVERIFY(queuedC > 0);
+    const qint64 finishedId = repo.createClipTask(sourceId, QStringLiteral("已完成"), &error);
+    QVERIFY(repo.finishClipTask(finishedId, ClipTaskStatus::Completed,
+                                QStringLiteral("完成"), &error));
+    QVERIFY(repo.recoverInterruptedClipTasks(&error));
+    const ClipTask recoveredRunning = repo.clipTask(queuedA, &error);
+    QCOMPARE(recoveredRunning.status, ClipTaskStatus::Failed);
+    QCOMPARE(recoveredRunning.message, QStringLiteral("应用退出时任务未完成。"));
+    QVERIFY(recoveredRunning.finishedAtMs > 0);
+    const ClipTask recoveredQueued = repo.clipTask(queuedC, &error);
+    QCOMPARE(recoveredQueued.status, ClipTaskStatus::Failed);
+    QCOMPARE(recoveredQueued.message,
+             QStringLiteral("应用退出时任务尚未开始，可重试。"));
+    QVERIFY(recoveredQueued.finishedAtMs > 0);
+    QCOMPARE(recoveredQueued.optionsJson, QStringLiteral("{}"));
+    QCOMPARE(repo.clipTask(finishedId, &error).status, ClipTaskStatus::Completed);
+    QCOMPARE(repo.clipTask(anotherTask, &error).status, ClipTaskStatus::Failed);
+    QVERIFY(repo.recoverInterruptedClipTasks(&error));
+    QCOMPARE(repo.clipTask(queuedC, &error).finishedAtMs,
+             recoveredQueued.finishedAtMs);
+
+    // 任务列表排序：running 在最前，queued 其次，随后 failed / completed。
+    const qint64 sortRunning = repo.createClipTaskWithOptions(
+        sourceId, QStringLiteral("排序运行"), QStringLiteral("{}"),
+        ClipTaskStatus::Running, &error);
+    const qint64 sortQueued = repo.createClipTaskWithOptions(
+        sourceId, QStringLiteral("排序排队"), QStringLiteral("{}"),
+        ClipTaskStatus::Queued, &error);
+    QVERIFY(sortRunning > 0 && sortQueued > 0);
+    const QVector<ClipTask> ordered = repo.clipTasks(&error);
+    QCOMPARE(ordered.at(0).id, sortRunning);
+    QCOMPARE(ordered.at(1).id, sortQueued);
+    QCOMPARE(ordered.first().optionsJson, QStringLiteral("{}"));
+}
+
+void TestLiveMixPersistence::repositoryV7ToV8Migration()
+{
+    if (!ensureSqliteAvailable()) {
+        QSKIP("Qt SQLite 驱动不可用");
+    }
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString dbPath = dir.filePath(QStringLiteral("v7.db"));
+    {
+        RawDb raw(dbPath, QStringLiteral("v7-old"));
+        QVERIFY(raw.db.open());
+        QVERIFY(raw.exec(QStringLiteral(
+            "CREATE TABLE media_sources ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "title TEXT NOT NULL,"
+            "source_kind TEXT NOT NULL CHECK (source_kind IN ('online','local')),"
+            "source_uri TEXT NOT NULL,"
+            "local_path TEXT NOT NULL DEFAULT '',"
+            "note TEXT NOT NULL DEFAULT '',"
+            "status TEXT NOT NULL CHECK (status IN ('recording','ready','failed')),"
+            "duration_ms INTEGER NOT NULL DEFAULT 0,"
+            "size_bytes INTEGER NOT NULL DEFAULT 0,"
+            "probe_json TEXT NOT NULL DEFAULT '',"
+            "error_message TEXT NOT NULL DEFAULT '',"
+            "created_at_ms INTEGER NOT NULL,"
+            "updated_at_ms INTEGER NOT NULL)")));
+        QVERIFY(raw.exec(QStringLiteral(
+            "INSERT INTO media_sources (id, title, source_kind, source_uri, local_path,"
+            " status, created_at_ms, updated_at_ms)"
+            " VALUES (1, '旧源', 'local', '/tmp/old.mp4', '/tmp/old.mp4', 'ready', 100, 100)")));
+        // v7 clip_drafts：包含 duration_ms / exported_path，但没有 task_id。
+        QVERIFY(raw.exec(QStringLiteral(
+            "CREATE TABLE clip_drafts ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "source_id INTEGER NOT NULL,"
+            "draft_id TEXT NOT NULL,"
+            "draft_url TEXT NOT NULL,"
+            "title TEXT NOT NULL DEFAULT '',"
+            "description TEXT NOT NULL DEFAULT '',"
+            "tags_json TEXT NOT NULL DEFAULT '[]',"
+            "source_start_ms INTEGER NOT NULL DEFAULT 0,"
+            "source_end_ms INTEGER NOT NULL DEFAULT 0,"
+            "duration_ms INTEGER NOT NULL DEFAULT 0,"
+            "created_at_ms INTEGER NOT NULL,"
+            "downloaded_path TEXT NOT NULL DEFAULT '',"
+            "exported_path TEXT NOT NULL DEFAULT '')")));
+        QVERIFY(raw.exec(QStringLiteral(
+            "INSERT INTO clip_drafts (id, source_id, draft_id, draft_url, title,"
+            " duration_ms, created_at_ms, exported_path)"
+            " VALUES (1, 1, 'old-draft', 'https://example.invalid/old', '旧草稿',"
+            " 4321, 500, '/tmp/old-export.mp4')")));
+        // v7 clip_tasks：status CHECK 不含 queued，也没有 options_json。
+        QVERIFY(raw.exec(QStringLiteral(
+            "CREATE TABLE clip_tasks ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "source_id INTEGER NOT NULL,"
+            "title TEXT NOT NULL DEFAULT '',"
+            "status TEXT NOT NULL CHECK (status IN ('running','completed','failed')),"
+            "step INTEGER NOT NULL DEFAULT 0,"
+            "progress INTEGER NOT NULL DEFAULT 0,"
+            "message TEXT NOT NULL DEFAULT '',"
+            "draft_count INTEGER NOT NULL DEFAULT 0,"
+            "created_at_ms INTEGER NOT NULL,"
+            "updated_at_ms INTEGER NOT NULL,"
+            "finished_at_ms INTEGER NOT NULL DEFAULT 0)")));
+        QVERIFY(raw.exec(QStringLiteral(
+            "INSERT INTO clip_tasks (id, source_id, title, status, step, progress,"
+            " message, draft_count, created_at_ms, updated_at_ms)"
+            " VALUES (1, 1, '旧任务', 'running', 1, 20, '旧进度', 2, 100, 200)")));
+        QVERIFY(raw.exec(QStringLiteral("PRAGMA user_version = 7")));
+    }
+
+    {
+        MediaRepository repo(dbPath);
+        QString error;
+        QVERIFY2(repo.open(&error), qPrintable(error));
+
+        // 旧任务数据保留，新列 options_json 为空（标记为旧版本任务）。
+        const ClipTask oldTask = repo.clipTask(1, &error);
+        QCOMPARE(oldTask.status, ClipTaskStatus::Running);
+        QCOMPARE(oldTask.title, QStringLiteral("旧任务"));
+        QCOMPARE(oldTask.step, 1);
+        QCOMPARE(oldTask.progress, 20);
+        QCOMPARE(oldTask.message, QStringLiteral("旧进度"));
+        QCOMPARE(oldTask.draftCount, 2);
+        QVERIFY(oldTask.optionsJson.isEmpty());
+        // 旧草稿归属为 -1，其余字段保持不变。
+        const ClipDraft oldDraft = repo.clipDraft(1, &error);
+        QCOMPARE(oldDraft.taskId, qint64(-1));
+        QCOMPARE(oldDraft.title, QStringLiteral("旧草稿"));
+        QCOMPARE(oldDraft.durationMs, qint64(4321));
+        QCOMPARE(oldDraft.exportedPath, QStringLiteral("/tmp/old-export.mp4"));
+
+        // 重建后的任务表允许 queued 状态与参数快照。
+        const qint64 newTask = repo.createClipTaskWithOptions(
+            1, QStringLiteral("新排队任务"), QStringLiteral(R"({"promptLabel":"P"})"),
+            ClipTaskStatus::Queued, &error);
+        QVERIFY2(newTask > 0, qPrintable(error));
+        QCOMPARE(repo.clipTask(newTask, &error).status, ClipTaskStatus::Queued);
+        QCOMPARE(repo.clipTask(newTask, &error).optionsJson,
+                 QStringLiteral(R"({"promptLabel":"P"})"));
+        QVERIFY(repo.markClipTaskRunning(newTask, &error));
+        QVERIFY(repo.updateClipTask(newTask, 2, 60, QStringLiteral("新进度"), &error));
+
+        // 新草稿可以记录任务归属并按任务过滤。
+        ClipDraft newDraft;
+        newDraft.sourceId = 1;
+        newDraft.taskId = newTask;
+        newDraft.draftId = QStringLiteral("new-draft");
+        newDraft.title = QStringLiteral("新草稿");
+        newDraft.createdAtMs = 900;
+        QVERIFY2(repo.addClipDraft(newDraft, &error) > 0, qPrintable(error));
+        const QVector<ClipDraft> taskDrafts = repo.clipDraftsForTask(newTask, &error);
+        QCOMPARE(taskDrafts.size(), 1);
+        QCOMPARE(taskDrafts.at(0).taskId, newTask);
+        QCOMPARE(taskDrafts.at(0).title, QStringLiteral("新草稿"));
+        // 旧任务仍可正常结束并保留历史。
+        QVERIFY(repo.finishClipTask(1, ClipTaskStatus::Completed,
+                                    QStringLiteral("旧任务完成"), &error));
+        QCOMPARE(repo.clipTask(1, &error).status, ClipTaskStatus::Completed);
+        QCOMPARE(repo.clipTask(1, &error).optionsJson, QString());
+        QVERIFY(repo.recoverInterruptedClipTasks(&error));
+        QCOMPARE(repo.clipTask(newTask, &error).status, ClipTaskStatus::Failed);
+        QCOMPARE(repo.clipTask(newTask, &error).message,
+                 QStringLiteral("应用退出时任务未完成。"));
+    }
+
+    RawDb raw(dbPath, QStringLiteral("v7-check"));
+    QVERIFY(raw.db.open());
+    QSqlQuery versionQuery(raw.db);
+    QVERIFY(versionQuery.exec(QStringLiteral("PRAGMA user_version")));
+    QVERIFY(versionQuery.next());
+    QCOMPARE(versionQuery.value(0).toInt(), 8);
+    QSqlQuery columns(raw.db);
+    QVERIFY(columns.exec(QStringLiteral("PRAGMA table_info(clip_tasks)")));
+    bool hasOptions = false;
+    while (columns.next()) {
+        if (columns.value(1).toString() == QLatin1String("options_json")) {
+            hasOptions = true;
+        }
+    }
+    QVERIFY(hasOptions);
+    QSqlQuery draftColumns(raw.db);
+    QVERIFY(draftColumns.exec(QStringLiteral("PRAGMA table_info(clip_drafts)")));
+    bool hasTaskId = false;
+    while (draftColumns.next()) {
+        if (draftColumns.value(1).toString() == QLatin1String("task_id")) {
+            hasTaskId = true;
+        }
+    }
+    QVERIFY(hasTaskId);
+    // 重建后的表满足 queued 状态 CHECK 约束。
+    QVERIFY(raw.exec(QStringLiteral(
+        "INSERT INTO clip_tasks (source_id, title, status, created_at_ms, updated_at_ms,"
+        " options_json) VALUES (1, '直接插入排队', 'queued', 1, 1, '')")));
 }
 
 void TestLiveMixPersistence::repositoryPromptCrudAndCatalog()

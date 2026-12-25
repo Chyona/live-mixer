@@ -149,6 +149,8 @@ QJsonObject toJson(const AppConfig &config)
     finish.insert(QStringLiteral("dedup"), config.finish.dedup);
     finish.insert(QStringLiteral("speedAuto"), config.finish.speedAuto);
     finish.insert(QStringLiteral("fixedSpeed"), config.finish.fixedSpeed);
+    finish.insert(QStringLiteral("maxConcurrentTasks"),
+                  config.finish.maxConcurrentTasks);
 
     QJsonObject general;
     general.insert(QStringLiteral("theme"), config.general.theme);
@@ -253,6 +255,8 @@ AppConfig ConfigStore::normalized(const AppConfig &config)
     }
 
     result.finish.fixedSpeed = qBound(0.5, result.finish.fixedSpeed, 2.0);
+    result.finish.maxConcurrentTasks =
+        qBound(1, result.finish.maxConcurrentTasks, 3);
 
     if (result.general.theme != QLatin1String("system")) {
         result.general.theme = QStringLiteral("dark");
@@ -374,6 +378,9 @@ bool ConfigStore::load(QString *error)
         boolValue(finish, QStringLiteral("speedAuto"), loaded.finish.speedAuto);
     loaded.finish.fixedSpeed =
         doubleValue(finish, QStringLiteral("fixedSpeed"), loaded.finish.fixedSpeed);
+    loaded.finish.maxConcurrentTasks = intValue(
+        finish, QStringLiteral("maxConcurrentTasks"),
+        loaded.finish.maxConcurrentTasks);
 
     loaded.general.theme =
         stringValue(general, QStringLiteral("theme"), loaded.general.theme);

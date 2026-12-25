@@ -9,6 +9,8 @@
 #include <QLabel>
 #include <QVBoxLayout>
 
+#include <algorithm>
+
 namespace {
 
 QString stepBadgeText(int step)
@@ -158,12 +160,16 @@ void TasksPage::rebuild()
     }
 
     QVector<ClipTask> running;
+    QVector<ClipTask> queued;
     QVector<ClipTask> failed;
     QVector<ClipTask> completed;
     for (const ClipTask &task : m_tasks) {
         switch (task.status) {
         case ClipTaskStatus::Running:
             running.append(task);
+            break;
+        case ClipTaskStatus::Queued:
+            queued.append(task);
             break;
         case ClipTaskStatus::Failed:
             failed.append(task);
@@ -173,6 +179,13 @@ void TasksPage::rebuild()
             break;
         }
     }
+    // 排队顺序与执行顺序一致：先入队先执行。
+    std::sort(queued.begin(), queued.end(), [](const ClipTask &a, const ClipTask &b) {
+        if (a.createdAtMs != b.createdAtMs) {
+            return a.createdAtMs < b.createdAtMs;
+        }
+        return a.id < b.id;
+    });
 
     bool firstSection = true;
     auto addSection = [this, &firstSection](const QString &name,
@@ -186,8 +199,10 @@ void TasksPage::rebuild()
         firstSection = false;
         m_listLayout->addWidget(sectionLabel(name, m_listHost));
 
-        for (const ClipTask &task : tasks) {
+        for (int taskIndex = 0; taskIndex < tasks.size(); ++taskIndex) {
+            const ClipTask &task = tasks.at(taskIndex);
             const bool isRunning = task.status == ClipTaskStatus::Running;
+            const bool isQueued = task.status == ClipTaskStatus::Queued;
             const bool isFailed = task.status == ClipTaskStatus::Failed;
             const bool isCompleted = task.status == ClipTaskStatus::Completed;
 
@@ -211,6 +226,11 @@ void TasksPage::rebuild()
                 chipText =
                     QStringLiteral("%1 · %2%").arg(clipTaskStepName(task.step)).arg(task.progress);
                 chipTone = stepChipTone(task.step);
+            } else if (isQueued) {
+                badgeText = QStringLiteral("·");
+                badgeTone = QStringLiteral("queue");
+                chipText = QStringLiteral("排队第 %1 位").arg(taskIndex + 1);
+                chipTone = Chip::Neutral;
             } else if (isCompleted) {
                 badgeText = QStringLiteral("✓");
                 badgeTone = QStringLiteral("success");
@@ -251,6 +271,14 @@ void TasksPage::rebuild()
                     subtitle += subtitle.isEmpty() ? QStringLiteral("开始于 %1").arg(started)
                                                    : QStringLiteral(" · 开始于 %1").arg(started);
                 }
+            } else if (isQueued) {
+                subtitle = task.message.isEmpty()
+                    ? QStringLiteral("等待前面的任务完成")
+                    : task.message;
+                const QString created = formatMs(task.createdAtMs);
+                if (!created.isEmpty()) {
+                    subtitle += QStringLiteral(" · 入队于 %1").arg(created);
+                }
             } else if (isCompleted) {
                 subtitle = task.message;
                 if (subtitle.isEmpty()) {
@@ -273,7 +301,7 @@ void TasksPage::rebuild()
             subtitleLabel->setWordWrap(true);
             infoLayout->addWidget(subtitleLabel);
 
-            if (!isCompleted) {
+            if (isRunning || isFailed) {
                 infoLayout->addSpacing(6);
                 auto *bar = new ProgressBar(info);
                 bar->setFixedWidth(360);
@@ -290,20 +318,42 @@ void TasksPage::rebuild()
 
             rowLayout->addWidget(info, 1);
 
-            auto *action = new Button(
-                isRunning ? QStringLiteral("查看进度")
-                          : (isCompleted ? QStringLiteral("查看成片")
-                                         : QStringLiteral("重试")),
-                isFailed ? Button::Default : Button::Primary, row);
+            auto *actions = new QWidget(row);
+            auto *actionsLayout = new QHBoxLayout(actions);
+            actionsLayout->setContentsMargins(0, 0, 0, 0);
+            actionsLayout->setSpacing(8);
             const qint64 taskId = task.id;
-            if (isFailed) {
-                connect(action, &QAbstractButton::clicked, this,
-                        [this, taskId] { emit retryTaskRequested(taskId); });
-            } else {
-                connect(action, &QAbstractButton::clicked, this,
+            if (isQueued) {
+                auto *cancel = new Button(QStringLiteral("取消排队"), Button::Default,
+                                          actions);
+                connect(cancel, &QAbstractButton::clicked, this,
+                        [this, taskId] { emit cancelTaskRequested(taskId); });
+                actionsLayout->addWidget(cancel);
+            } else if (isRunning) {
+                auto *cancel = new Button(QStringLiteral("取消"), Button::Default,
+                                          actions);
+                connect(cancel, &QAbstractButton::clicked, this,
+                        [this, taskId] { emit cancelTaskRequested(taskId); });
+                actionsLayout->addWidget(cancel);
+                auto *view = new Button(QStringLiteral("查看进度"), Button::Primary,
+                                        actions);
+                connect(view, &QAbstractButton::clicked, this,
                         [this, taskId] { emit viewTaskRequested(taskId); });
+                actionsLayout->addWidget(view);
+            } else if (isFailed) {
+                auto *retry = new Button(QStringLiteral("重试"), Button::Default,
+                                         actions);
+                connect(retry, &QAbstractButton::clicked, this,
+                        [this, taskId] { emit retryTaskRequested(taskId); });
+                actionsLayout->addWidget(retry);
+            } else {
+                auto *view = new Button(QStringLiteral("查看成片"), Button::Primary,
+                                        actions);
+                connect(view, &QAbstractButton::clicked, this,
+                        [this, taskId] { emit viewTaskRequested(taskId); });
+                actionsLayout->addWidget(view);
             }
-            rowLayout->addWidget(action, 0, Qt::AlignVCenter);
+            rowLayout->addWidget(actions, 0, Qt::AlignVCenter);
 
             if (isCompleted) {
                 auto *effect = new QGraphicsOpacityEffect(row);
@@ -315,6 +365,7 @@ void TasksPage::rebuild()
     };
 
     addSection(QStringLiteral("运行中 · %1").arg(running.size()), running);
+    addSection(QStringLiteral("排队中 · %1").arg(queued.size()), queued);
     addSection(QStringLiteral("失败 · %1").arg(failed.size()), failed);
     addSection(QStringLiteral("最近完成 · %1").arg(completed.size()), completed);
     m_listLayout->addStretch(1);

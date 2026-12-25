@@ -2,6 +2,8 @@
 #include "ClipTypes.h"
 
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
 #include <QJsonValue>
 #include <QSet>
 
@@ -290,4 +292,93 @@ QString clipTaskStepName(int step)
     default:
         return QStringLiteral("处理中");
     }
+}
+
+QJsonObject clipTaskOptionsToJson(const ClipTaskOptions &options)
+{
+    QJsonObject object;
+    object.insert(QStringLiteral("promptText"), options.promptText);
+    object.insert(QStringLiteral("promptLabel"), options.promptLabel);
+    object.insert(QStringLiteral("targetClipCount"), options.targetClipCount);
+    object.insert(QStringLiteral("llmModel"), options.llmModel);
+    object.insert(QStringLiteral("speedAuto"), options.speedAuto);
+    object.insert(QStringLiteral("fixedSpeed"), options.fixedSpeed);
+    object.insert(QStringLiteral("bilingualSubtitles"), options.bilingualSubtitles);
+    object.insert(QStringLiteral("transitions"), options.transitions);
+    object.insert(QStringLiteral("effects"), options.effects);
+    object.insert(QStringLiteral("filters"), options.filters);
+    object.insert(QStringLiteral("stickers"), options.stickers);
+    object.insert(QStringLiteral("bgm"), options.bgm);
+    object.insert(QStringLiteral("sfx"), options.sfx);
+    object.insert(QStringLiteral("dedup"), options.dedup);
+    return object;
+}
+
+ClipTaskOptions clipTaskOptionsFromJson(const QJsonObject &object)
+{
+    ClipTaskOptions options;
+    const QJsonValue promptText = object.value(QStringLiteral("promptText"));
+    if (promptText.isString()) {
+        options.promptText = promptText.toString();
+    }
+    const QJsonValue promptLabel = object.value(QStringLiteral("promptLabel"));
+    if (promptLabel.isString()) {
+        options.promptLabel = promptLabel.toString();
+    }
+    const QJsonValue targetClipCount = object.value(QStringLiteral("targetClipCount"));
+    if (targetClipCount.isDouble()) {
+        options.targetClipCount = targetClipCount.toInt(-1);
+    }
+    const QJsonValue llmModel = object.value(QStringLiteral("llmModel"));
+    if (llmModel.isString()) {
+        options.llmModel = llmModel.toString();
+    }
+    const auto readBool = [&object](const char *key, bool fallback) {
+        const QJsonValue value = object.value(QLatin1String(key));
+        return value.isBool() ? value.toBool() : fallback;
+    };
+    options.speedAuto = readBool("speedAuto", options.speedAuto);
+    const QJsonValue fixedSpeed = object.value(QStringLiteral("fixedSpeed"));
+    if (fixedSpeed.isDouble()) {
+        options.fixedSpeed = fixedSpeed.toDouble(options.fixedSpeed);
+    }
+    options.bilingualSubtitles =
+        readBool("bilingualSubtitles", options.bilingualSubtitles);
+    options.transitions = readBool("transitions", options.transitions);
+    options.effects = readBool("effects", options.effects);
+    options.filters = readBool("filters", options.filters);
+    options.stickers = readBool("stickers", options.stickers);
+    options.bgm = readBool("bgm", options.bgm);
+    options.sfx = readBool("sfx", options.sfx);
+    options.dedup = readBool("dedup", options.dedup);
+    return options;
+}
+
+QString clipTaskOptionsToString(const ClipTaskOptions &options)
+{
+    return QString::fromUtf8(
+        QJsonDocument(clipTaskOptionsToJson(options)).toJson(QJsonDocument::Compact));
+}
+
+ClipTaskOptions clipTaskOptionsFromString(const QString &json, bool *ok)
+{
+    if (json.trimmed().isEmpty()) {
+        if (ok) {
+            *ok = false;
+        }
+        return ClipTaskOptions();
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document =
+        QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (ok) {
+            *ok = false;
+        }
+        return ClipTaskOptions();
+    }
+    if (ok) {
+        *ok = true;
+    }
+    return clipTaskOptionsFromJson(document.object());
 }

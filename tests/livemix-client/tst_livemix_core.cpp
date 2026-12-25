@@ -108,6 +108,7 @@ private slots:
     void asrVerboseJsonFallsBackToWholeText();
     void asrTranscriptCacheRoundTrip();
     void clipTaskStepNames();
+    void clipTaskOptionsSnapshotRoundTrip();
     void llmModelsCatalogAndResolve();
 
     void captionBalancedSplit();
@@ -289,6 +290,115 @@ void TestLiveMixCore::clipTaskStepNames()
     QCOMPARE(clipTaskStepName(1), QStringLiteral("AI 选片"));
     QCOMPARE(clipTaskStepName(2), QStringLiteral("生成草稿"));
     QCOMPARE(clipTaskStepName(99), QStringLiteral("处理中"));
+}
+
+void TestLiveMixCore::clipTaskOptionsSnapshotRoundTrip()
+{
+    // 默认值快照：序列化后解析应完全还原。
+    const ClipTaskOptions defaults;
+    const QJsonObject defaultJson = clipTaskOptionsToJson(defaults);
+    QCOMPARE(defaultJson.value(QStringLiteral("promptText")).toString(), QString());
+    QCOMPARE(defaultJson.value(QStringLiteral("promptLabel")).toString(), QString());
+    QCOMPARE(defaultJson.value(QStringLiteral("targetClipCount")).toInt(-99), -1);
+    QCOMPARE(defaultJson.value(QStringLiteral("llmModel")).toString(), QString());
+    QCOMPARE(defaultJson.value(QStringLiteral("speedAuto")).toBool(), true);
+    QCOMPARE(defaultJson.value(QStringLiteral("fixedSpeed")).toDouble(), 1.0);
+    QCOMPARE(defaultJson.value(QStringLiteral("bilingualSubtitles")).toBool(), false);
+    QCOMPARE(defaultJson.value(QStringLiteral("transitions")).toBool(), true);
+    QCOMPARE(defaultJson.value(QStringLiteral("effects")).toBool(), true);
+    QCOMPARE(defaultJson.value(QStringLiteral("filters")).toBool(), true);
+    QCOMPARE(defaultJson.value(QStringLiteral("stickers")).toBool(), true);
+    QCOMPARE(defaultJson.value(QStringLiteral("bgm")).toBool(), true);
+    QCOMPARE(defaultJson.value(QStringLiteral("sfx")).toBool(), true);
+    QCOMPARE(defaultJson.value(QStringLiteral("dedup")).toBool(), true);
+    bool ok = false;
+    const ClipTaskOptions parsedDefaults =
+        clipTaskOptionsFromString(clipTaskOptionsToString(defaults), &ok);
+    QVERIFY(ok);
+    QCOMPARE(parsedDefaults.promptText, defaults.promptText);
+    QCOMPARE(parsedDefaults.promptLabel, defaults.promptLabel);
+    QCOMPARE(parsedDefaults.targetClipCount, defaults.targetClipCount);
+    QCOMPARE(parsedDefaults.llmModel, defaults.llmModel);
+    QCOMPARE(parsedDefaults.speedAuto, defaults.speedAuto);
+    QCOMPARE(parsedDefaults.fixedSpeed, defaults.fixedSpeed);
+    QCOMPARE(parsedDefaults.bilingualSubtitles, defaults.bilingualSubtitles);
+    QCOMPARE(parsedDefaults.transitions, defaults.transitions);
+    QCOMPARE(parsedDefaults.effects, defaults.effects);
+    QCOMPARE(parsedDefaults.filters, defaults.filters);
+    QCOMPARE(parsedDefaults.stickers, defaults.stickers);
+    QCOMPARE(parsedDefaults.bgm, defaults.bgm);
+    QCOMPARE(parsedDefaults.sfx, defaults.sfx);
+    QCOMPARE(parsedDefaults.dedup, defaults.dedup);
+
+    // 非默认值逐字段往返。
+    ClipTaskOptions options;
+    options.promptText = QStringLiteral("请挑选卖点清晰的片段");
+    options.promptLabel = QStringLiteral("自定义提示词");
+    options.targetClipCount = 7;
+    options.llmModel = QStringLiteral("deepseek-chat");
+    options.speedAuto = false;
+    options.fixedSpeed = 1.35;
+    options.bilingualSubtitles = true;
+    options.transitions = false;
+    options.effects = false;
+    options.filters = false;
+    options.stickers = false;
+    options.bgm = false;
+    options.sfx = false;
+    options.dedup = false;
+    const QJsonObject json = clipTaskOptionsToJson(options);
+    QCOMPARE(json.value(QStringLiteral("promptText")).toString(),
+             options.promptText);
+    QCOMPARE(json.value(QStringLiteral("promptLabel")).toString(),
+             options.promptLabel);
+    QCOMPARE(json.value(QStringLiteral("targetClipCount")).toInt(), 7);
+    QCOMPARE(json.value(QStringLiteral("llmModel")).toString(),
+             options.llmModel);
+    QVERIFY(!json.contains(QStringLiteral("apiKey")));
+    const ClipTaskOptions roundTrip = clipTaskOptionsFromJson(json);
+    QCOMPARE(roundTrip.promptText, options.promptText);
+    QCOMPARE(roundTrip.promptLabel, options.promptLabel);
+    QCOMPARE(roundTrip.targetClipCount, 7);
+    QCOMPARE(roundTrip.llmModel, options.llmModel);
+    QCOMPARE(roundTrip.speedAuto, false);
+    QCOMPARE(roundTrip.fixedSpeed, 1.35);
+    QCOMPARE(roundTrip.bilingualSubtitles, true);
+    QCOMPARE(roundTrip.transitions, false);
+    QCOMPARE(roundTrip.effects, false);
+    QCOMPARE(roundTrip.filters, false);
+    QCOMPARE(roundTrip.stickers, false);
+    QCOMPARE(roundTrip.bgm, false);
+    QCOMPARE(roundTrip.sfx, false);
+    QCOMPARE(roundTrip.dedup, false);
+
+    // 缺失字段按默认值补齐，错误类型忽略。
+    QJsonObject partial;
+    partial.insert(QStringLiteral("promptLabel"), QStringLiteral("仅标签"));
+    partial.insert(QStringLiteral("targetClipCount"), QStringLiteral("bad"));
+    partial.insert(QStringLiteral("speedAuto"), QStringLiteral("no"));
+    partial.insert(QStringLiteral("unknown"), 123);
+    const ClipTaskOptions partialParsed = clipTaskOptionsFromJson(partial);
+    QCOMPARE(partialParsed.promptLabel, QStringLiteral("仅标签"));
+    QVERIFY(partialParsed.promptText.isEmpty());
+    QCOMPARE(partialParsed.targetClipCount, -1);
+    QCOMPARE(partialParsed.speedAuto, true);
+    QCOMPARE(partialParsed.fixedSpeed, 1.0);
+    QVERIFY(partialParsed.effects);
+
+    // 空字符串 / 非 JSON / 非对象 JSON 均判为失败并返回默认值。
+    ok = true;
+    const ClipTaskOptions emptyParsed = clipTaskOptionsFromString(QString(), &ok);
+    QVERIFY(!ok);
+    QVERIFY(emptyParsed.promptText.isEmpty());
+    QCOMPARE(emptyParsed.targetClipCount, -1);
+    ok = true;
+    clipTaskOptionsFromString(QStringLiteral("not-json"), &ok);
+    QVERIFY(!ok);
+    ok = true;
+    clipTaskOptionsFromString(QStringLiteral("[1,2,3]"), &ok);
+    QVERIFY(!ok);
+    QVERIFY(clipTaskOptionsFromString(QStringLiteral("{}"), &ok).targetClipCount == -1);
+    QVERIFY(ok);
 }
 
 void TestLiveMixCore::llmModelsCatalogAndResolve()

@@ -158,8 +158,17 @@ qt_add_executable(LiveMixStudio
     src/services/DraftDownloadJob.h
     src/services/DraftDownloadManager.h
     src/services/DraftDownloadManager.cpp
+    src/services/ClipTaskRunner.h
+    src/services/ClipTaskManager.h
+    src/services/ClipTaskManager.cpp
+    src/services/LiveClipWorkerRunner.h
+    src/services/LiveClipWorkerRunner.cpp
     src/services/LiveClipService.h
     src/services/LiveClipService.cpp
+    src/services/ClipTaskRules.h
+    src/services/ClipTaskRules.cpp
+    src/services/ClipConcurrencyBudget.h
+    src/services/ClipConcurrencyBudget.cpp
     src/services/BackendConnectivity.h
     src/services/BackendConnectivity.cpp
     src/services/TelemetryService.h
