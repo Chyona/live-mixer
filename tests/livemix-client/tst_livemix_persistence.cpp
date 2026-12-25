@@ -236,6 +236,7 @@ private slots:
     void repositoryClipDraftsAndExportedPath();
     void repositoryClipTasksAndInterruptedRecovery();
     void repositoryClipTaskQueueAndDraftTaskMapping();
+    void repositoryActiveClipTaskForSource();
     void repositoryV7ToV8Migration();
     void repositoryPromptCrudAndCatalog();
     void repositoryAsrCacheIsolationAndCorruption();
@@ -1385,6 +1386,69 @@ void TestLiveMixPersistence::repositoryClipTasksAndInterruptedRecovery()
         QCOMPARE(repo.clipTask(runningTask, &error).finishedAtMs, finishedAt);
         QCOMPARE(repo.clipTask(99999, &error).id, qint64(-1));
     }
+}
+
+void TestLiveMixPersistence::repositoryActiveClipTaskForSource()
+{
+    if (!ensureSqliteAvailable()) {
+        QSKIP("Qt SQLite 驱动不可用");
+    }
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MediaRepository repo(dir.filePath(QStringLiteral("active-task.db")));
+    QString error;
+    QVERIFY2(repo.open(&error), qPrintable(error));
+
+    const qint64 sourceA = repo.importLocalSource(
+        QStringLiteral("源A"), dir.filePath(QStringLiteral("a.mp4")),
+        QString(), ProbeInfo(), &error);
+    const qint64 sourceB = repo.importLocalSource(
+        QStringLiteral("源B"), dir.filePath(QStringLiteral("b.mp4")),
+        QString(), ProbeInfo(), &error);
+    QVERIFY(sourceA > 0);
+    QVERIFY(sourceB > 0);
+
+    // 没有任务时返回无效任务，不视为错误。
+    error.clear();
+    QCOMPARE(repo.activeClipTaskForSource(sourceA, &error).id, qint64(-1));
+    QVERIFY(error.isEmpty());
+
+    const qint64 queuedA1 = repo.createClipTaskWithOptions(
+        sourceA, QStringLiteral("A1"), QStringLiteral("{}"), ClipTaskStatus::Queued,
+        &error);
+    const qint64 queuedA2 = repo.createClipTaskWithOptions(
+        sourceA, QStringLiteral("A2"), QStringLiteral("{}"), ClipTaskStatus::Queued,
+        &error);
+    const qint64 queuedB = repo.createClipTaskWithOptions(
+        sourceB, QStringLiteral("B1"), QStringLiteral("{}"), ClipTaskStatus::Queued,
+        &error);
+    QVERIFY(queuedA1 > 0);
+    QVERIFY(queuedA2 > 0);
+    QVERIFY(queuedB > 0);
+
+    // 多个排队任务时取最早入队的。
+    ClipTask active = repo.activeClipTaskForSource(sourceA, &error);
+    QCOMPARE(active.id, queuedA1);
+    QCOMPARE(active.status, ClipTaskStatus::Queued);
+
+    // 同源有运行中任务时优先返回运行中任务。
+    QVERIFY(repo.markClipTaskRunning(queuedA2, &error));
+    active = repo.activeClipTaskForSource(sourceA, &error);
+    QCOMPARE(active.id, queuedA2);
+    QCOMPARE(active.status, ClipTaskStatus::Running);
+
+    // 运行中任务结束后回退到仍在排队的任务。
+    QVERIFY(repo.finishClipTask(queuedA2, ClipTaskStatus::Completed,
+                                QStringLiteral("完成"), &error));
+    active = repo.activeClipTaskForSource(sourceA, &error);
+    QCOMPARE(active.id, queuedA1);
+    QCOMPARE(active.status, ClipTaskStatus::Queued);
+
+    // 排队任务取消后该源无活跃任务；其它源不受影响。
+    QVERIFY(repo.removeQueuedClipTask(queuedA1, &error));
+    QCOMPARE(repo.activeClipTaskForSource(sourceA, &error).id, qint64(-1));
+    QCOMPARE(repo.activeClipTaskForSource(sourceB, &error).id, queuedB);
+    QCOMPARE(repo.activeClipTaskForSource(99999, &error).id, qint64(-1));
 }
 
 void TestLiveMixPersistence::repositoryClipTaskQueueAndDraftTaskMapping()

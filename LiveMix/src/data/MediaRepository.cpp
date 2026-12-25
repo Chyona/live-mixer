@@ -1785,6 +1785,37 @@ ClipTask MediaRepository::clipTask(qint64 id, QString *error) const
     return taskFromQuery(query);
 }
 
+ClipTask MediaRepository::activeClipTaskForSource(qint64 sourceId,
+                                                  QString *error) const
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return ClipTask();
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "SELECT id, source_id, title, status, step, progress, message,"
+        " draft_count, created_at_ms, updated_at_ms, finished_at_ms, options_json"
+        " FROM clip_tasks"
+        " WHERE source_id = ? AND status IN ('running', 'queued')"
+        " ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END,"
+        "          created_at_ms ASC, id ASC"
+        " LIMIT 1"));
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("读取活跃任务失败：%1").arg(query.lastError().text());
+        }
+        return ClipTask();
+    }
+    if (!query.next()) {
+        return ClipTask();
+    }
+    return taskFromQuery(query);
+}
+
 bool MediaRepository::recoverInterruptedClipTasks(QString *error)
 {
     if (!m_db.isOpen()) {

@@ -89,6 +89,9 @@ public:
                         QString *error = nullptr);
     QVector<ClipTask> clipTasks(QString *error = nullptr) const;
     ClipTask clipTask(qint64 id, QString *error = nullptr) const;
+    // 该源视频当前的活跃任务：运行中优先，其次最早入队；没有时返回 id < 0。
+    ClipTask activeClipTaskForSource(qint64 sourceId,
+                                     QString *error = nullptr) const;
     // 应用退出后遗留的 running / queued 任务标记为失败，避免任务中心永远显示
     // 运行中或排队中；正在运行的任务提示未完成，排队任务保留快照供重试。
     bool recoverInterruptedClipTasks(QString *error = nullptr);

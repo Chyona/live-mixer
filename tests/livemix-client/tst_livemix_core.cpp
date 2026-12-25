@@ -108,6 +108,7 @@ private slots:
     void asrVerboseJsonFallsBackToWholeText();
     void asrTranscriptCacheRoundTrip();
     void clipTaskStepNames();
+    void sourceActiveTasksSummarizeBySource();
     void clipTaskOptionsSnapshotRoundTrip();
     void llmModelsCatalogAndResolve();
 
@@ -290,6 +291,72 @@ void TestLiveMixCore::clipTaskStepNames()
     QCOMPARE(clipTaskStepName(1), QStringLiteral("AI 选片"));
     QCOMPARE(clipTaskStepName(2), QStringLiteral("生成草稿"));
     QCOMPARE(clipTaskStepName(99), QStringLiteral("处理中"));
+}
+
+void TestLiveMixCore::sourceActiveTasksSummarizeBySource()
+{
+    auto makeTask = [](qint64 id, qint64 sourceId, ClipTaskStatus status,
+                       qint64 createdAtMs) {
+        ClipTask task;
+        task.id = id;
+        task.sourceId = sourceId;
+        task.status = status;
+        task.createdAtMs = createdAtMs;
+        task.message = QStringLiteral("msg-%1").arg(id);
+        return task;
+    };
+
+    QVector<ClipTask> tasks;
+    // A：运行中的任务优先于更早入队的排队任务，并统计同源其它活跃任务数。
+    tasks.append(makeTask(10, 1, ClipTaskStatus::Running, 999));
+    tasks.append(makeTask(11, 1, ClipTaskStatus::Queued, 200));
+    tasks.append(makeTask(12, 1, ClipTaskStatus::Queued, 300));
+    // B：单个排队任务。
+    tasks.append(makeTask(20, 2, ClipTaskStatus::Queued, 100));
+    // C：已结束任务不进入活跃视图。
+    tasks.append(makeTask(30, 3, ClipTaskStatus::Completed, 10));
+    tasks.append(makeTask(31, 3, ClipTaskStatus::Failed, 20));
+    // D：同源多个排队任务，展示最早入队的一个并标记额外数量。
+    tasks.append(makeTask(40, 4, ClipTaskStatus::Queued, 50));
+    tasks.append(makeTask(41, 4, ClipTaskStatus::Queued, 400));
+
+    const QVector<SourceActiveTask> active = activeTasksBySource(tasks);
+    QCOMPARE(active.size(), 3);
+
+    const auto findSource = [&active](qint64 sourceId) {
+        for (const SourceActiveTask &view : active) {
+            if (view.sourceId == sourceId) {
+                return view;
+            }
+        }
+        return SourceActiveTask();
+    };
+
+    const SourceActiveTask a = findSource(1);
+    QVERIFY(a.isValid());
+    QCOMPARE(a.taskId, qint64(10));
+    QCOMPARE(a.status, ClipTaskStatus::Running);
+    QCOMPARE(a.queuedPosition, 0);
+    QCOMPARE(a.extraActiveCount, 2);
+    QCOMPARE(a.message, QStringLiteral("msg-10"));
+
+    // 排队位次按全局入队顺序编号：D(50)=1、B(100)=2、A(200)=3、A(300)=4、D(400)=5。
+    const SourceActiveTask b = findSource(2);
+    QVERIFY(b.isValid());
+    QCOMPARE(b.taskId, qint64(20));
+    QCOMPARE(b.status, ClipTaskStatus::Queued);
+    QCOMPARE(b.queuedPosition, 2);
+    QCOMPARE(b.extraActiveCount, 0);
+
+    const SourceActiveTask d = findSource(4);
+    QVERIFY(d.isValid());
+    QCOMPARE(d.taskId, qint64(40));
+    QCOMPARE(d.status, ClipTaskStatus::Queued);
+    QCOMPARE(d.queuedPosition, 1);
+    QCOMPARE(d.extraActiveCount, 1);
+
+    QVERIFY(!findSource(3).isValid());
+    QVERIFY(activeTasksBySource({}).isEmpty());
 }
 
 void TestLiveMixCore::clipTaskOptionsSnapshotRoundTrip()

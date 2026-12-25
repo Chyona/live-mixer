@@ -1702,6 +1702,8 @@ void MainWindow::wireSignals()
             &MainWindow::openResultsForSource);
     connect(m_material, &MaterialPage::startPipelineRequested, this,
             [this](qint64 sourceId) { openStartPipeline(sourceId); });
+    connect(m_material, &MaterialPage::openTaskRequested, this,
+            [this](qint64 taskId) { openTask(taskId); });
     connect(m_material, &MaterialPage::previewVideoRequested, this,
             &MainWindow::openVideoPreview);
     connect(m_material, &MaterialPage::stopRecordingRequested, this, [this](qint64 sourceId) {
@@ -2377,6 +2379,13 @@ void MainWindow::refreshMaterialLibrary(bool preserveScroll)
                                       QString(), QStringLiteral("refresh_materials"));
         showToast(error);
     }
+    QString taskError;
+    const QVector<ClipTask> tasks = m_repository->clipTasks(&taskError);
+    if (!taskError.isEmpty()) {
+        qWarning() << "Failed to load active clip tasks for material page:" << taskError;
+    } else {
+        m_material->setActiveTasks(activeTasksBySource(tasks));
+    }
     m_material->setSources(sources, preserveScroll);
     if (m_sideBar) {
         m_sideBar->setBadge(QStringLiteral("material"),
@@ -2549,6 +2558,10 @@ void MainWindow::refreshTasks()
                                       QString(), QStringLiteral("refresh_tasks"));
     }
     m_tasks->setTasks(tasks);
+    if (error.isEmpty() && m_material) {
+        // 任务进度/排队位次变化时原地刷新源视频卡片状态，不重建卡片。
+        m_material->setActiveTasks(activeTasksBySource(tasks));
+    }
 
     int active = 0;
     for (const ClipTask &task : tasks) {
@@ -2697,6 +2710,34 @@ void MainWindow::openTask(qint64 taskId)
     }
 }
 
+ClipTask MainWindow::activeTaskForSource(qint64 sourceId) const
+{
+    if (!m_repository || !m_repository->isOpen() || sourceId < 0) {
+        return ClipTask();
+    }
+    QString error;
+    const ClipTask task = m_repository->activeClipTaskForSource(sourceId, &error);
+    if (!error.isEmpty()) {
+        qWarning() << "Failed to load active clip task for source" << sourceId << ":"
+                   << error;
+    }
+    return task;
+}
+
+bool MainWindow::focusActiveTaskForSource(qint64 sourceId)
+{
+    const ClipTask active = activeTaskForSource(sourceId);
+    if (active.id < 0) {
+        return false;
+    }
+    // 运行中打开过程页（可回放已缓存事件），排队中打开任务中心显示位次。
+    showToast(active.isRunning()
+                  ? QStringLiteral("该视频已有成片任务在进行中，已为你打开进度。")
+                  : QStringLiteral("该视频已有成片任务在排队中，已为你打开任务中心。"));
+    openTask(active.id);
+    return true;
+}
+
 void MainWindow::retryTask(qint64 taskId)
 {
     if (!m_repository || !m_repository->isOpen()) {
@@ -2707,6 +2748,9 @@ void MainWindow::retryTask(qint64 taskId)
     const ClipTask task = m_repository->clipTask(taskId, &error);
     if (task.id < 0) {
         showToast(error);
+        return;
+    }
+    if (focusActiveTaskForSource(task.sourceId)) {
         return;
     }
     if (task.optionsJson.trimmed().isEmpty()) {
@@ -2771,6 +2815,10 @@ void MainWindow::startClipPipeline(qint64 sourceId, const QString &promptText,
 {
     if (!m_clipTasks || !m_repository || !m_repository->isOpen()) {
         showToast(QStringLiteral("本地数据库不可用，无法开始任务。"));
+        return;
+    }
+    // 各发起入口的统一守卫：同一源视频未结束时不再创建第二个任务。
+    if (focusActiveTaskForSource(sourceId)) {
         return;
     }
 
@@ -4083,11 +4131,15 @@ void MainWindow::openStartPipeline(qint64 sourceId)
         showToast(QStringLiteral("该视频尚未就绪，请等待下载或录制完成。"));
         return;
     }
+    m_lastSourceId = source.id;
+    // 同一源视频已有任务进行中/排队中：直接打开已有任务，避免误触重复发起。
+    if (focusActiveTaskForSource(source.id)) {
+        return;
+    }
     if (!QFileInfo::exists(source.localPath)) {
         showToast(QStringLiteral("源视频文件不存在：%1").arg(source.localPath));
         return;
     }
-    m_lastSourceId = source.id;
 
     auto *card = new ModalCard(QStringLiteral("一键成片"), 440);
 
@@ -4345,13 +4397,16 @@ void MainWindow::openStartPipeline(qint64 sourceId)
 
     connect(cancel, &QAbstractButton::clicked, this, [this] { m_modalOverlay->closeModal(); });
     connect(start, &QAbstractButton::clicked, this,
-            [this, source, select, modelSelect, countAutoButton, countInput,
+            [this, start, source, select, modelSelect, countAutoButton, countInput,
              minClipCount, maxClipCount] {
+                // 立即禁用，避免双击/回车在弹窗关闭前重复提交。
+                start->setEnabled(false);
                 int targetClipCount = -1;
                 if (!countAutoButton->isSelected()) {
                     bool ok = false;
                     const int value = countInput->text().trimmed().toInt(&ok);
                     if (!ok || value < minClipCount || value > maxClipCount) {
+                        start->setEnabled(true);
                         return;
                     }
                     targetClipCount = value;

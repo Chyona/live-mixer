@@ -1,11 +1,14 @@
 // 文件作用：ASR 转写结果的 JSON 编解码实现。
 #include "ClipTypes.h"
 
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QJsonValue>
 #include <QSet>
+
+#include <algorithm>
 
 namespace {
 
@@ -381,4 +384,57 @@ ClipTaskOptions clipTaskOptionsFromString(const QString &json, bool *ok)
         *ok = true;
     }
     return clipTaskOptionsFromJson(document.object());
+}
+
+QVector<SourceActiveTask> activeTasksBySource(const QVector<ClipTask> &tasks)
+{
+    // 运行中的任务优先，其余按入队时间升序排列（与任务中心的排队位次一致）。
+    QVector<const ClipTask *> active;
+    active.reserve(tasks.size());
+    for (const ClipTask &task : tasks) {
+        if (task.status == ClipTaskStatus::Running
+            || task.status == ClipTaskStatus::Queued) {
+            active.append(&task);
+        }
+    }
+    std::sort(active.begin(), active.end(),
+              [](const ClipTask *a, const ClipTask *b) {
+                  if (a->status != b->status) {
+                      return a->status == ClipTaskStatus::Running;
+                  }
+                  if (a->createdAtMs != b->createdAtMs) {
+                      return a->createdAtMs < b->createdAtMs;
+                  }
+                  return a->id < b->id;
+              });
+
+    // 排队位次按全局入队顺序编号，与任务中心「排队中」分区展示的位次一致。
+    QHash<qint64, int> queuedPositions;
+    int position = 0;
+    for (const ClipTask *task : active) {
+        if (task->status == ClipTaskStatus::Queued) {
+            queuedPositions.insert(task->id, ++position);
+        }
+    }
+
+    QVector<SourceActiveTask> result;
+    QHash<qint64, int> indexBySource;
+    for (const ClipTask *task : active) {
+        const auto found = indexBySource.constFind(task->sourceId);
+        if (found != indexBySource.constEnd()) {
+            result[found.value()].extraActiveCount += 1;
+            continue;
+        }
+        SourceActiveTask view;
+        view.taskId = task->id;
+        view.sourceId = task->sourceId;
+        view.status = task->status;
+        view.step = task->step;
+        view.progress = task->progress;
+        view.message = task->message;
+        view.queuedPosition = queuedPositions.value(task->id, 0);
+        indexBySource.insert(task->sourceId, result.size());
+        result.append(view);
+    }
+    return result;
 }

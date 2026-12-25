@@ -477,21 +477,32 @@ class MaterialCard : public Card
 {
 public:
     using Callback = std::function<void()>;
+    using TaskCallback = std::function<void(qint64)>;
 
-    MaterialCard(const MediaSource &source, QWidget *parent, Callback openResults,
-                 Callback startPipeline, Callback previewVideo, Callback stopRecording,
+    MaterialCard(const MediaSource &source, const SourceActiveTask *activeTask,
+                 QWidget *parent, Callback openResults, Callback startPipeline,
+                 TaskCallback openTask, Callback previewVideo, Callback stopRecording,
                  Callback remove, bool pending = false)
         : Card(Theme::Surface1, Theme::Border, 10, parent)
         , m_recording(source.isRecording())
         , m_download(source.isOnlineDownload())
         , m_pending(pending)
         , m_canDelete(!source.isRecording() && !pending)
+        , m_hasDrafts(source.draftCount > 0)
+        , m_draftCount(source.draftCount)
         , m_openResults(std::move(openResults))
         , m_startPipeline(std::move(startPipeline))
+        , m_openTask(std::move(openTask))
         , m_previewVideo(std::move(previewVideo))
         , m_stopRecording(std::move(stopRecording))
         , m_remove(std::move(remove))
     {
+        if (activeTask && activeTask->isValid()
+            && (activeTask->status == ClipTaskStatus::Running
+                || activeTask->status == ClipTaskStatus::Queued)) {
+            m_hasActiveTask = true;
+            m_activeTask = *activeTask;
+        }
         setHoverColors(Theme::Surface1, Theme::BorderStrong);
         setClickable(source.isReady());
         contentLayout()->setContentsMargins(1, 1, 1, 1);
@@ -596,49 +607,53 @@ public:
             bodyLayout->addStretch(1);
         } else {
             auto *statusRow = new QWidget(body);
+            m_statusRow = statusRow;
             auto *statusLayout = new QHBoxLayout(statusRow);
             statusLayout->setContentsMargins(0, 0, 0, 0);
             statusLayout->setSpacing(6);
-            auto *bar = new ProgressBar(statusRow);
-            bar->setValue(0);
-            bar->setBarColor(Theme::Primary);
-            statusLayout->addWidget(bar, 1);
-            auto *statusLabel = Ui::label(QStringLiteral("待转写"), 11, 400, Theme::Text3,
-                                          statusRow);
-            statusLayout->addWidget(statusLabel, 0, Qt::AlignVCenter);
+            m_progressBar = new ProgressBar(statusRow);
+            m_progressBar->setValue(0);
+            m_progressBar->setBarColor(Theme::Primary);
+            statusLayout->addWidget(m_progressBar, 1);
+            m_statusLabel = Ui::label(QString(), 11, 400, Theme::Text3, statusRow);
+            statusLayout->addWidget(m_statusLabel, 0, Qt::AlignVCenter);
             bodyLayout->addWidget(statusRow);
             bodyLayout->addSpacing(10);
 
-            // 已经生成过草稿的视频，入口改为查看草稿；重新成片在结果页操作。
-            const bool hasDrafts = source.draftCount > 0;
-            auto *action = new Button(
-                hasDrafts ? QStringLiteral("查看草稿") : QStringLiteral("一键成片"),
-                hasDrafts ? Button::Default : Button::Primary, body);
-            action->setFixedHeight(30);
-            connect(action, &QAbstractButton::clicked, this, [this, hasDrafts] {
-                if (hasDrafts) {
-                    if (m_openResults) {
-                        m_openResults();
-                    }
-                } else if (m_startPipeline) {
-                    m_startPipeline();
+            // 主操作区：按钮随任务状态变化；仅空闲且未生成草稿时显示 AI 标识。
+            auto *actionWrap = new QWidget(body);
+            actionWrap->setFixedHeight(37);
+            auto *wrapLayout = new QVBoxLayout(actionWrap);
+            wrapLayout->setContentsMargins(0, 7, 0, 0);
+            wrapLayout->setSpacing(0);
+            m_actionButton = new Button(QStringLiteral("一键成片"), Button::Primary,
+                                        actionWrap);
+            m_actionButton->setFixedHeight(30);
+            wrapLayout->addWidget(m_actionButton);
+            m_actionBadge = new Studio::AiBadge(actionWrap);
+            m_actionBadge->move(8, 0);
+            m_actionBadge->raise();
+            bodyLayout->addWidget(actionWrap);
+            connect(m_actionButton, &QAbstractButton::clicked, this,
+                    [this] { handlePrimaryAction(); });
+
+            // 任务进行中且已有历史草稿时，主操作仍是查看进度，草稿降为次要入口。
+            m_draftLinkRow = new QWidget(body);
+            auto *draftLinkLayout = new QVBoxLayout(m_draftLinkRow);
+            draftLinkLayout->setContentsMargins(0, 8, 0, 0);
+            draftLinkLayout->setSpacing(0);
+            m_draftLink = new LinkLabel(QStringLiteral("查看已有草稿"), m_draftLinkRow);
+            m_draftLink->setPixelSize(11);
+            m_draftLink->setTextColor(Theme::Text2);
+            draftLinkLayout->addWidget(m_draftLink, 0, Qt::AlignLeft);
+            connect(m_draftLink, &QAbstractButton::clicked, this, [this] {
+                if (m_openResults) {
+                    m_openResults();
                 }
             });
-            if (hasDrafts) {
-                bodyLayout->addWidget(action);
-            } else {
-                // 未生成切片时在「一键成片」按钮上沿悬浮 AI 标识。
-                auto *actionWrap = new QWidget(body);
-                actionWrap->setFixedHeight(37);
-                auto *wrapLayout = new QVBoxLayout(actionWrap);
-                wrapLayout->setContentsMargins(0, 7, 0, 0);
-                wrapLayout->setSpacing(0);
-                wrapLayout->addWidget(action);
-                auto *badge = new Studio::AiBadge(actionWrap);
-                badge->move(8, 0);
-                badge->raise();
-                bodyLayout->addWidget(actionWrap);
-            }
+            bodyLayout->addWidget(m_draftLinkRow);
+            m_draftLinkRow->setVisible(false);
+            applyTaskState();
 
             // 封面 + 播放按钮：点击后在应用内播放该源视频。
             if (!source.localPath.isEmpty() && QFileInfo::exists(source.localPath)) {
@@ -700,10 +715,25 @@ public:
         });
 
         connect(this, &Card::clicked, this, [this] {
-            if (m_openResults) {
+            if (m_hasActiveTask) {
+                if (m_openTask) {
+                    m_openTask(m_activeTask.taskId);
+                }
+            } else if (m_openResults) {
                 m_openResults();
             }
         });
+    }
+
+    // 原地更新活跃任务状态；传入 nullptr 表示该源视频没有进行中/排队中的任务。
+    void setTaskState(const SourceActiveTask *task)
+    {
+        const bool active = task && task->isValid()
+            && (task->status == ClipTaskStatus::Running
+                || task->status == ClipTaskStatus::Queued);
+        m_hasActiveTask = active;
+        m_activeTask = active ? *task : SourceActiveTask();
+        applyTaskState();
     }
 
     void setRecordingDuration(qint64 durationMs)
@@ -770,6 +800,91 @@ protected:
     }
 
 private:
+    void handlePrimaryAction()
+    {
+        if (m_hasActiveTask) {
+            if (m_openTask) {
+                m_openTask(m_activeTask.taskId);
+            }
+            return;
+        }
+        if (m_hasDrafts) {
+            if (m_openResults) {
+                m_openResults();
+            }
+            return;
+        }
+        if (m_startPipeline) {
+            m_startPipeline();
+        }
+    }
+
+    static QString labelStyle(const QColor &color)
+    {
+        return QStringLiteral("color:%1; background:transparent;").arg(color.name());
+    }
+
+    void applyTaskState()
+    {
+        if (!m_actionButton || !m_statusLabel || !m_progressBar || !m_statusRow) {
+            return;
+        }
+        const bool active = m_hasActiveTask;
+        const bool running = active && m_activeTask.status == ClipTaskStatus::Running;
+        const bool queued = active && m_activeTask.status == ClipTaskStatus::Queued;
+        QString tooltip = m_activeTask.message;
+
+        if (running) {
+            const int step = qBound(0, m_activeTask.step, 2);
+            const int progress = qBound(0, m_activeTask.progress, 100);
+            const int overall = qBound(0, (step * 100 + progress) / 3, 100);
+            m_progressBar->setVisible(true);
+            m_progressBar->setValue(overall);
+            m_progressBar->setBarColor(step == 1 ? Theme::Ai : Theme::Primary);
+            m_statusLabel->setText(QStringLiteral("%1 · %2%")
+                                       .arg(clipTaskStepName(step))
+                                       .arg(progress));
+            m_statusLabel->setStyleSheet(labelStyle(Theme::Text2));
+            m_actionButton->setText(QStringLiteral("查看进度"));
+            m_actionButton->setVariant(Button::Primary);
+            m_actionBadge->setVisible(false);
+        } else if (queued) {
+            m_progressBar->setVisible(false);
+            m_statusLabel->setText(
+                m_activeTask.queuedPosition > 0
+                    ? QStringLiteral("排队中 · 第 %1 位").arg(m_activeTask.queuedPosition)
+                    : QStringLiteral("排队中"));
+            m_statusLabel->setStyleSheet(labelStyle(Theme::Text3));
+            m_actionButton->setText(QStringLiteral("查看排队"));
+            m_actionButton->setVariant(Button::Primary);
+            m_actionBadge->setVisible(false);
+        } else {
+            m_progressBar->setVisible(false);
+            m_statusLabel->setText(m_hasDrafts
+                                       ? QStringLiteral("已生成 %1 条成片").arg(m_draftCount)
+                                       : QStringLiteral("未生成成片"));
+            m_statusLabel->setStyleSheet(labelStyle(Theme::Text3));
+            m_actionButton->setText(m_hasDrafts ? QStringLiteral("查看草稿")
+                                                : QStringLiteral("一键成片"));
+            m_actionButton->setVariant(m_hasDrafts ? Button::Default : Button::Primary);
+            m_actionBadge->setVisible(!m_hasDrafts);
+            tooltip.clear();
+        }
+
+        m_draftLinkRow->setVisible(active && m_hasDrafts);
+        if (m_draftLinkRow->isVisible()) {
+            m_draftLink->setText(
+                QStringLiteral("查看已有草稿 (%1)").arg(m_draftCount));
+        }
+        if (active && m_activeTask.extraActiveCount > 0) {
+            const QString extra = QStringLiteral("另有 %1 个同视频任务在排队")
+                                      .arg(m_activeTask.extraActiveCount);
+            tooltip = tooltip.isEmpty() ? extra
+                                        : QStringLiteral("%1\n%2").arg(tooltip, extra);
+        }
+        m_statusRow->setToolTip(tooltip);
+    }
+
     void positionOverlays()
     {
         m_deleteButton->move(width() - 6 - m_deleteButton->width(), 6);
@@ -794,15 +909,27 @@ private:
     bool m_download = false;
     bool m_pending = false;
     bool m_canDelete = false;
+    bool m_hasDrafts = false;
+    int m_draftCount = 0;
     Callback m_openResults;
     Callback m_startPipeline;
+    TaskCallback m_openTask;
     Callback m_previewVideo;
     Callback m_stopRecording;
     Callback m_remove;
+    bool m_hasActiveTask = false;
+    SourceActiveTask m_activeTask;
     MediaThumbnail *m_thumb = nullptr;
     GlyphButton *m_deleteButton = nullptr;
     GlyphButton *m_playButton = nullptr;
     Button *m_stopButton = nullptr;
+    QWidget *m_statusRow = nullptr;
+    ProgressBar *m_progressBar = nullptr;
+    QLabel *m_statusLabel = nullptr;
+    Button *m_actionButton = nullptr;
+    Studio::AiBadge *m_actionBadge = nullptr;
+    QWidget *m_draftLinkRow = nullptr;
+    LinkLabel *m_draftLink = nullptr;
 };
 
 } // namespace
@@ -973,6 +1100,26 @@ void MaterialPage::setSources(const QVector<MediaSource> &sources, bool preserve
     rebuildCards(preserveScroll);
 }
 
+void MaterialPage::setActiveTasks(const QVector<SourceActiveTask> &tasks)
+{
+    QHash<qint64, SourceActiveTask> next;
+    for (const SourceActiveTask &task : tasks) {
+        if (task.isValid()) {
+            next.insert(task.sourceId, task);
+        }
+    }
+    m_activeTasks = next;
+    for (auto it = m_cards.begin(); it != m_cards.end(); ++it) {
+        auto *card = dynamic_cast<MaterialCard *>(it.value());
+        if (!card) {
+            continue;
+        }
+        const auto found = m_activeTasks.constFind(it.key());
+        card->setTaskState(found != m_activeTasks.constEnd() ? &found.value()
+                                                             : nullptr);
+    }
+}
+
 void MaterialPage::addPendingSource(qint64 pendingId, const QString &title)
 {
     if (pendingId < 0) {
@@ -1091,17 +1238,21 @@ void MaterialPage::rebuildCards(bool preserveScroll)
         placeholder.title = pending.title;
         placeholder.kind = SourceKind::Online;
         placeholder.status = SourceStatus::Recording;
-        auto *card = new MaterialCard(placeholder, m_gridHost, {}, {}, {}, {}, {},
-                                      true);
+        auto *card = new MaterialCard(placeholder, nullptr, m_gridHost, {}, {}, {},
+                                      {}, {}, {}, true);
         m_grid->addWidget(card, index / 4, index % 4);
         ++index;
     }
     for (int i = 0; i < m_sources.size(); ++i) {
         const MediaSource source = m_sources.at(i);
+        const auto activeIt = m_activeTasks.constFind(source.id);
+        const SourceActiveTask *active =
+            activeIt != m_activeTasks.constEnd() ? &activeIt.value() : nullptr;
         auto *card = new MaterialCard(
-            source, m_gridHost,
+            source, active, m_gridHost,
             [this, id = source.id] { emit openResultsRequested(id); },
             [this, id = source.id] { emit startPipelineRequested(id); },
+            [this](qint64 taskId) { emit openTaskRequested(taskId); },
             [this, id = source.id] { emit previewVideoRequested(id); },
             [this, id = source.id] { emit stopRecordingRequested(id); },
             [this, id = source.id] { emit deleteSourceRequested(id); });
