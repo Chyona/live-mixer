@@ -82,6 +82,41 @@ AsrUtterance makeSegment(const QString &text, qint64 startMs, qint64 endMs)
     return utterance;
 }
 
+LlmSelectionRequest makeSelectionRequest(const QString &model = QString())
+{
+    LlmSelectionRequest request;
+    request.baseUrl = mockUrl() + QStringLiteral("/v1");
+    request.apiKey = QStringLiteral("test-key-not-billable");
+    request.model = model;
+    request.systemPrompt = QStringLiteral("你是直播切片选片助手，只输出 JSON。");
+    request.segments = {
+        makeSegment(QStringLiteral("第一句话。"), 0, 1000),
+        makeSegment(QStringLiteral("第二句话。"), 1000, 2000),
+        makeSegment(QStringLiteral("第三句话。"), 2000, 3000),
+    };
+    return request;
+}
+
+QVector<QJsonObject> chatCompletionRequests()
+{
+    QVector<QJsonObject> result;
+    const AdminResponse response = adminCall(
+        QStringLiteral("GET"), QStringLiteral("/__admin/requests"));
+    for (const QJsonValue &value :
+         response.json.value(QStringLiteral("requests")).toArray()) {
+        const QJsonObject record = value.toObject();
+        if (record.value(QStringLiteral("path")).toString()
+            != QLatin1String("/v1/chat/completions")) {
+            continue;
+        }
+        result.append(
+            QJsonDocument::fromJson(
+                record.value(QStringLiteral("body")).toString().toUtf8())
+                .object());
+    }
+    return result;
+}
+
 } // namespace
 
 class TestLiveMixApi : public QObject
@@ -98,6 +133,9 @@ private slots:
     void asrAsyncSubmitFailureDoesNotPoll();
     void asrAsyncPollRetriesTransientFailure();
     void llmSelectProjectStreamingAndUsage();
+    void llmSelectProjectRetriesTruncatedResponse();
+    void llmSelectProjectRetriesTruncatedPartialJson();
+    void llmSelectProjectTruncationExhaustedReportsClearError();
     void llmTranslateCaptions();
     void llmMalformedContentFailsGracefully();
     void oralAsrTranscribeSync();
@@ -352,6 +390,87 @@ void TestLiveMixApi::llmSelectProjectStreamingAndUsage()
     QVERIFY(result.totalTokens > result.promptTokens);
     QVERIFY(!statuses.isEmpty());
     QVERIFY(statuses.join(QLatin1Char(' ')).contains(QStringLiteral("选片")));
+
+    // 默认不传 max_tokens，把输出上限交给模型/网关。
+    const QVector<QJsonObject> requests = chatCompletionRequests();
+    QCOMPARE(requests.size(), 1);
+    QVERIFY(!requests.first().contains(QStringLiteral("max_tokens")));
+}
+
+void TestLiveMixApi::llmSelectProjectRetriesTruncatedResponse()
+{
+    if (mockUrl().isEmpty()) {
+        QSKIP("需要本地 mock service plane（设置 MOCK_URL）");
+    }
+
+    HttpClient http;
+    LlmClient llm(&http);
+    LlmSelectionRequest request =
+        makeSelectionRequest(QStringLiteral("mock-reasoning-empty"));
+    LlmSelectionResult result;
+    QString error;
+    QStringList statuses;
+    const bool ok = llm.selectProject(
+        request, &result, &error,
+        [](const QString &) {},
+        [&](const QString &status) { statuses.append(status); });
+    QVERIFY2(ok, qPrintable(error));
+    QCOMPARE(result.indices, QVector<int>({0, 1}));
+    QVERIFY(statuses.join(QLatin1Char(' ')).contains(
+        QStringLiteral("扩大输出上限")));
+
+    const QVector<QJsonObject> requests = chatCompletionRequests();
+    QCOMPARE(requests.size(), 2);
+    QVERIFY(!requests.at(0).contains(QStringLiteral("max_tokens")));
+    QCOMPARE(requests.at(1).value(QStringLiteral("max_tokens")).toInt(), 16000);
+}
+
+void TestLiveMixApi::llmSelectProjectRetriesTruncatedPartialJson()
+{
+    if (mockUrl().isEmpty()) {
+        QSKIP("需要本地 mock service plane（设置 MOCK_URL）");
+    }
+
+    HttpClient http;
+    LlmClient llm(&http);
+    LlmSelectionRequest request =
+        makeSelectionRequest(QStringLiteral("mock-reasoning-partial"));
+    LlmSelectionResult result;
+    QString error;
+    const bool ok = llm.selectProject(request, &result, &error);
+    QVERIFY2(ok, qPrintable(error));
+    QCOMPARE(result.indices, QVector<int>({0, 1}));
+
+    const QVector<QJsonObject> requests = chatCompletionRequests();
+    QCOMPARE(requests.size(), 2);
+    QVERIFY(!requests.at(0).contains(QStringLiteral("max_tokens")));
+    QCOMPARE(requests.at(1).value(QStringLiteral("max_tokens")).toInt(), 16000);
+}
+
+void TestLiveMixApi::llmSelectProjectTruncationExhaustedReportsClearError()
+{
+    if (mockUrl().isEmpty()) {
+        QSKIP("需要本地 mock service plane（设置 MOCK_URL）");
+    }
+
+    HttpClient http;
+    LlmClient llm(&http);
+    LlmSelectionRequest request =
+        makeSelectionRequest(QStringLiteral("mock-reasoning-always"));
+    LlmSelectionResult result;
+    QString error;
+    const bool ok = llm.selectProject(request, &result, &error);
+    QVERIFY(!ok);
+    QVERIFY(error.contains(QStringLiteral("长度上限")));
+    QVERIFY(error.contains(QStringLiteral("finishReason=length")));
+    // 兜底只重试一次，且不把截断错误误判成可走 strictJson 的解析失败。
+    QVERIFY(!error.contains(QStringLiteral("无法解析")));
+    QVERIFY(!error.contains(QStringLiteral("未返回最终选片结果")));
+
+    const QVector<QJsonObject> requests = chatCompletionRequests();
+    QCOMPARE(requests.size(), 2);
+    QVERIFY(!requests.at(0).contains(QStringLiteral("max_tokens")));
+    QCOMPARE(requests.at(1).value(QStringLiteral("max_tokens")).toInt(), 16000);
 }
 
 void TestLiveMixApi::llmTranslateCaptions()

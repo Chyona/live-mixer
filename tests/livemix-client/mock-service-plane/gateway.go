@@ -170,6 +170,28 @@ type chatCompletionRequest struct {
 	Messages       []chatMessage `json:"messages"`
 	Stream         bool          `json:"stream"`
 	EnableThinking *bool         `json:"enable_thinking"`
+	MaxTokens      *int          `json:"max_tokens"`
+}
+
+const mockReasoningBudget = 16000
+
+// mockReasoningMode 模拟思考模型耗尽输出预算的场景：
+// 未传 max_tokens 或预算低于 mockReasoningBudget 时以 finish_reason=length
+// 结束；给足显式预算后恢复正常返回。"" 表示正常模型。
+func mockReasoningMode(req chatCompletionRequest) string {
+	switch req.Model {
+	case "mock-reasoning-always":
+		return "always"
+	case "mock-reasoning-empty":
+		if req.MaxTokens == nil || *req.MaxTokens < mockReasoningBudget {
+			return "empty"
+		}
+	case "mock-reasoning-partial":
+		if req.MaxTokens == nil || *req.MaxTokens < mockReasoningBudget {
+			return "partial"
+		}
+	}
+	return ""
 }
 
 func contentText(raw json.RawMessage) string {
@@ -314,8 +336,28 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, b
 	content := s.chatContent(req.Messages)
 	created := time.Now().Unix()
 	id := "chatcmpl-mock"
+	mode := mockReasoningMode(req)
+	reasoningOnly := mode == "empty" || mode == "always"
+	truncatedPartial := mode == "partial"
+	partialContent := ""
+	if truncatedPartial {
+		runes := []rune(content)
+		partialContent = string(runes[:min(len(runes), 12)])
+	}
 
 	if !req.Stream {
+		outContent := content
+		finishReason := "stop"
+		completionTokens := len([]rune(outContent))
+		if reasoningOnly {
+			outContent = ""
+			finishReason = "length"
+			completionTokens = 4000
+		} else if truncatedPartial {
+			outContent = partialContent
+			finishReason = "length"
+			completionTokens = 4000
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"id":      id,
 			"object":  "chat.completion",
@@ -326,15 +368,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, b
 					"index": 0,
 					"message": map[string]any{
 						"role":    "assistant",
-						"content": content,
+						"content": outContent,
 					},
-					"finish_reason": "stop",
+					"finish_reason": finishReason,
 				},
 			},
 			"usage": map[string]any{
 				"prompt_tokens":     16,
-				"completion_tokens": len([]rune(content)),
-				"total_tokens":      16 + len([]rune(content)),
+				"completion_tokens": completionTokens,
+				"total_tokens":      16 + completionTokens,
 			},
 		})
 		return
@@ -366,7 +408,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, b
 		return true
 	}
 
-	if req.EnableThinking != nil && *req.EnableThinking {
+	if (req.EnableThinking != nil && *req.EnableThinking) || mode != "" {
 		for _, thought := range []string{
 			"先整理用户请求与可用素材信息，",
 			"再按约束生成结构化结果。",
@@ -378,6 +420,23 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, b
 				return
 			}
 		}
+	}
+	if reasoningOnly || truncatedPartial {
+		truncatedUsage := map[string]any{
+			"prompt_tokens":     16,
+			"completion_tokens": 4000,
+			"total_tokens":      4016,
+		}
+		if truncatedPartial &&
+			!writeDelta(map[string]any{"content": partialContent}, nil, nil) {
+			return
+		}
+		if !writeDelta(map[string]any{}, "length", truncatedUsage) {
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		_ = rc.Flush()
+		return
 	}
 
 	runes := []rune(content)

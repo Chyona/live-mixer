@@ -23,6 +23,18 @@ namespace {
 // 流式请求的空闲超时：模型持续输出时不计时，只有连续 5 分钟没有新数据才中断。
 constexpr int kLlmIdleTimeoutMs = 5 * 60 * 1000;
 
+// 选片请求默认不传 max_tokens，让模型/网关使用自身的默认输出上限；
+// 若上游仍以 finishReason=length 截断（例如思考模型思考过长），
+// 再用这个显式上限兜底重试一次，避免完全无界地重试与生成。
+constexpr int kSelectionFallbackMaxTokens = 16000;
+
+QString selectionTruncationError()
+{
+    return QStringLiteral(
+        "模型输出达到长度上限（finishReason=length），未生成完整选片结果，"
+        "请换用其他模型或减少选片段数后重试。");
+}
+
 QUrl chatCompletionsUrl(const QString &baseUrl)
 {
     QUrl url = QUrl::fromUserInput(baseUrl.trimmed());
@@ -827,22 +839,6 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                                           : request.model.trimmed();
     const QString userPrompt = buildUserPrompt(request);
 
-    qInfo().noquote()
-        << QStringLiteral(
-               "LLM selection request: model=%1 requested=%2 segments=%3 "
-               "systemPromptChars=%4 userPromptChars=%5 temperature=0.2 "
-               "maxTokens=4000 stream=true strictJson=%6 "
-               "extraInstructionChars=%7 excludedIndices=%8")
-               .arg(resolvedModel)
-               .arg(requestedModel)
-               .arg(request.segments.size())
-               .arg(request.systemPrompt.size())
-               .arg(userPrompt.size())
-               .arg(request.strictJson ? QStringLiteral("true")
-                                       : QStringLiteral("false"))
-               .arg(request.extraInstruction.size())
-               .arg(request.excludedIndices.size());
-
     QJsonArray messages;
     if (!request.systemPrompt.trimmed().isEmpty()) {
         QJsonObject systemMessage;
@@ -857,15 +853,6 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
 
     QJsonObject streamOptions;
     streamOptions.insert(QStringLiteral("include_usage"), true);
-
-    QJsonObject payload;
-    payload.insert(QStringLiteral("model"), resolvedModel);
-    payload.insert(QStringLiteral("messages"), messages);
-    payload.insert(QStringLiteral("temperature"), 0.2);
-    // 思考模式会先输出推理内容，预留足够 token 防止 JSON 被截断。
-    payload.insert(QStringLiteral("max_tokens"), 4000);
-    payload.insert(QStringLiteral("stream"), true);
-    payload.insert(QStringLiteral("stream_options"), streamOptions);
 
     struct StreamState
     {
@@ -891,6 +878,9 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
 
     constexpr int kMaxAttempts = kLlmMaxAttempts;
     QString lastError;
+    // 0 表示不传 max_tokens（使用上游默认上限）；>0 为截断兜底时的显式上限。
+    int explicitMaxTokens = 0;
+    bool truncationFallbackUsed = false;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (isCancelled(shouldAbort)) {
@@ -900,6 +890,37 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
             }
             return false;
         }
+        qInfo().noquote()
+            << QStringLiteral(
+                   "LLM selection request: model=%1 requested=%2 segments=%3 "
+                   "systemPromptChars=%4 userPromptChars=%5 temperature=0.2 "
+                   "maxTokens=%6 stream=true strictJson=%7 "
+                   "extraInstructionChars=%8 excludedIndices=%9 attempt=%10/%11")
+                   .arg(resolvedModel)
+                   .arg(requestedModel)
+                   .arg(request.segments.size())
+                   .arg(request.systemPrompt.size())
+                   .arg(userPrompt.size())
+                   .arg(explicitMaxTokens > 0
+                            ? QString::number(explicitMaxTokens)
+                            : QStringLiteral("default"))
+                   .arg(request.strictJson ? QStringLiteral("true")
+                                           : QStringLiteral("false"))
+                   .arg(request.extraInstruction.size())
+                   .arg(request.excludedIndices.size())
+                   .arg(attempt + 1)
+                   .arg(kMaxAttempts);
+
+        QJsonObject payload;
+        payload.insert(QStringLiteral("model"), resolvedModel);
+        payload.insert(QStringLiteral("messages"), messages);
+        payload.insert(QStringLiteral("temperature"), 0.2);
+        if (explicitMaxTokens > 0) {
+            payload.insert(QStringLiteral("max_tokens"), explicitMaxTokens);
+        }
+        payload.insert(QStringLiteral("stream"), true);
+        payload.insert(QStringLiteral("stream_options"), streamOptions);
+
         StreamState state;
         QString thoughtBuffer;
         QElapsedTimer thoughtClock;
@@ -1136,6 +1157,37 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                     response.json.value(QStringLiteral("usage")).toObject(),
                     &finalState);
             }
+            const bool truncated =
+                finalState.finishReason.compare(QLatin1String("length"),
+                                                Qt::CaseInsensitive) == 0;
+            const auto retryWithLargerBudget = [&]() -> bool {
+                if (!truncated || truncationFallbackUsed
+                    || attempt + 1 >= kMaxAttempts) {
+                    return false;
+                }
+                const QString usedBudget =
+                    explicitMaxTokens > 0
+                        ? QString::number(explicitMaxTokens)
+                        : QStringLiteral("default");
+                truncationFallbackUsed = true;
+                explicitMaxTokens = kSelectionFallbackMaxTokens;
+                lastError = selectionTruncationError();
+                if (onStatus) {
+                    onStatus(QStringLiteral(
+                        "模型思考内容过长，正在扩大输出上限重试…"));
+                }
+                qWarning().noquote()
+                    << QStringLiteral(
+                           "LLM selection truncated: model=%1 attempt=%2/%3 "
+                           "finishReason=length maxTokens=%4; retrying with "
+                           "maxTokens=%5")
+                           .arg(resolvedModel)
+                           .arg(attempt + 1)
+                           .arg(kMaxAttempts)
+                           .arg(usedBudget)
+                           .arg(kSelectionFallbackMaxTokens);
+                return true;
+            };
             if (finalState.content.trimmed().isEmpty()) {
                 QStringList fields = responseFields(finalState);
                 if (!finalState.reasoning.isEmpty()) {
@@ -1154,7 +1206,11 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                 qWarning().noquote()
                     << QStringLiteral("LLM selection empty content: %1")
                            .arg(fields.join(QLatin1Char(' ')));
-                lastError = QStringLiteral("LLM 未返回最终选片结果。");
+                if (retryWithLargerBudget()) {
+                    continue;
+                }
+                lastError = truncated ? selectionTruncationError()
+                                      : QStringLiteral("LLM 未返回最终选片结果。");
                 if (error) {
                     *error = lastError;
                 }
@@ -1165,8 +1221,9 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
             result->promptTokens = finalState.promptTokens;
             result->completionTokens = finalState.completionTokens;
             result->totalTokens = finalState.totalTokens;
+            QString parseError;
             const bool parsed =
-                parseSelection(finalState.content.trimmed(), result, error);
+                parseSelection(finalState.content.trimmed(), result, &parseError);
             QStringList fields = responseFields(finalState);
             if (parsed) {
                 fields << QStringLiteral("selectedIndices=%1")
@@ -1174,14 +1231,21 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                 qInfo().noquote()
                     << QStringLiteral("LLM selection response: %1")
                            .arg(fields.join(QLatin1Char(' ')));
-            } else {
-                fields << QStringLiteral("parseError=\"%1\"")
-                              .arg(logSnippet(error ? *error : QString()));
-                qWarning().noquote()
-                    << QStringLiteral("LLM selection unparsable response: %1")
-                           .arg(fields.join(QLatin1Char(' ')));
+                return true;
             }
-            return parsed;
+            fields << QStringLiteral("parseError=\"%1\"")
+                          .arg(logSnippet(parseError));
+            qWarning().noquote()
+                << QStringLiteral("LLM selection unparsable response: %1")
+                       .arg(fields.join(QLatin1Char(' ')));
+            if (retryWithLargerBudget()) {
+                continue;
+            }
+            lastError = truncated ? selectionTruncationError() : parseError;
+            if (error) {
+                *error = lastError;
+            }
+            return false;
         }
 
         QStringList failedFields = responseFields(state);
