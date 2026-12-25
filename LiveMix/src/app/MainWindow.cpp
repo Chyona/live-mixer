@@ -2038,8 +2038,13 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
 
     auto *tabs = new SegmentTabs({QStringLiteral("线上链接"), QStringLiteral("本地文件")},
                                  SegmentTabs::SoftTabs, card);
-    auto *pages = new QStackedWidget(card);
-    pages->setStyleSheet(QStringLiteral("QStackedWidget { background:transparent; }"));
+    // 用普通容器切换可见性，而不是 QStackedWidget：堆叠控件会按所有页面的
+    // sizeHint 取最大值，隐藏页里的自动换行提示在窄宽度下会被算成极高，
+    // 导致本地文件页被撑出大片空白。
+    auto *pages = new QWidget(card);
+    auto *pagesLayout = new QVBoxLayout(pages);
+    pagesLayout->setContentsMargins(0, 0, 0, 0);
+    pagesLayout->setSpacing(0);
 
     auto *linkPane = new QWidget(pages);
     auto *linkLayout = new QVBoxLayout(linkPane);
@@ -2062,7 +2067,8 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
     auto *nameField = new FormField(QStringLiteral("名称（选填）"), nameInput, QString(), false,
                                     linkPane);
     linkLayout->addWidget(nameField);
-    pages->addWidget(linkPane);
+    linkLayout->addStretch(1);
+    pagesLayout->addWidget(linkPane);
 
     auto *localPane = new QWidget(pages);
     auto *localLayout = new QVBoxLayout(localPane);
@@ -2090,13 +2096,29 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
     auto *noteField = new FormField(QStringLiteral("备注"), noteInput, QString(), false,
                                     localPane);
     localLayout->addWidget(noteField);
-    pages->addWidget(localPane);
+    localLayout->addStretch(1);
+    pagesLayout->addWidget(localPane);
+
+    auto showTab = [this, linkPane, localPane](int index) {
+        linkPane->setVisible(index == 0);
+        localPane->setVisible(index != 0);
+        // 与设计稿一致：弹窗高度跟随当前页内容，切页后重新居中。
+        if (m_modalOverlay && m_modalOverlay->isOpen()) {
+            m_modalOverlay->relayout();
+            // 刚显示的页面要先按真实宽度重排换行提示，布局稳定后再校正一次高度。
+            QTimer::singleShot(0, this, [this] {
+                if (m_modalOverlay && m_modalOverlay->isOpen()) {
+                    m_modalOverlay->relayout();
+                }
+            });
+        }
+    };
     connect(tabs, &SegmentTabs::currentChanged, this,
-            [pages](int index) { pages->setCurrentIndex(index); });
+            [showTab](int index) { showTab(index); });
     if (initialTab == QLatin1String("local")) {
         tabs->setCurrentIndex(1);
     }
-    pages->setCurrentIndex(initialTab == QLatin1String("local") ? 1 : 0);
+    showTab(initialTab == QLatin1String("local") ? 1 : 0);
 
     card->contentLayout()->setSpacing(14);
     card->contentLayout()->addWidget(tabs, 0, Qt::AlignLeft);
@@ -2106,8 +2128,8 @@ void MainWindow::openAddSource(const QString &initialTab, const QString &localFi
     auto *add = new Button(QStringLiteral("添加"), Button::Primary, card);
     connect(cancel, &QAbstractButton::clicked, this, [this] { m_modalOverlay->closeModal(); });
     connect(add, &QAbstractButton::clicked, this,
-            [this, pages, urlInput, nameInput, dropZone, noteInput] {
-                if (pages->currentIndex() == 0) {
+            [this, tabs, urlInput, nameInput, dropZone, noteInput] {
+                if (tabs->currentIndex() == 0) {
                     const QString input = urlInput->text().trimmed();
                     if (input.isEmpty()) {
                         showToast(QStringLiteral("请输入视频地址"));
