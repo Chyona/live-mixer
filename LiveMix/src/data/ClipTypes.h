@@ -167,3 +167,24 @@ struct ClipTask
     bool isRunning() const { return status == ClipTaskStatus::Running; }
     bool isQueued() const { return status == ClipTaskStatus::Queued; }
 };
+
+// 源视频库卡片展示的活跃任务摘要：同一源视频优先展示运行中的任务，
+// 没有运行中任务时展示最早入队的排队任务。
+struct SourceActiveTask
+{
+    qint64 taskId = -1;
+    qint64 sourceId = -1;
+    ClipTaskStatus status = ClipTaskStatus::Queued;
+    int step = 0;
+    int progress = 0;
+    QString message;
+    // 排队位次（从 1 开始）；运行中为 0。
+    int queuedPosition = 0;
+    // 同一源视频除展示任务外，仍处于运行/排队的其它任务数。
+    int extraActiveCount = 0;
+
+    bool isValid() const { return taskId > 0 && sourceId > 0; }
+};
+
+// 从任务列表汇总每个源视频的活跃任务视图，供源视频库卡片展示状态。
+QVector<SourceActiveTask> activeTasksBySource(const QVector<ClipTask> &tasks);

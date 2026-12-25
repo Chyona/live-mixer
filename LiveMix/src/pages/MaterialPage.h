@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../data/ClipTypes.h"
 #include "../data/MediaTypes.h"
 #include "../ui/WindowChrome.h"
 
@@ -24,6 +25,9 @@ public:
 
     // preserveScroll：重建卡片后恢复滚动位置；进入页面等需要回到顶部时传 false。
     void setSources(const QVector<MediaSource> &sources, bool preserveScroll = true);
+    // 每个源视频的活跃任务摘要：原地更新已有卡片的状态区与主操作，
+    // 不重建卡片以避免封面重新加载和滚动位置跳动。
+    void setActiveTasks(const QVector<SourceActiveTask> &tasks);
     // 链接探测/直播间解析期间的占位卡片：先给出即时反馈，素材落库后由
     // removePendingSource 移除并换成真实卡片。
     void addPendingSource(qint64 pendingId, const QString &title);
@@ -41,6 +45,8 @@ signals:
     void addSourceRequested(const QString &initialTab);
     void openResultsRequested(qint64 sourceId);
     void startPipelineRequested(qint64 sourceId);
+    // 卡片主操作/整卡点击查看进行中或排队中的任务。
+    void openTaskRequested(qint64 taskId);
     void previewVideoRequested(qint64 sourceId);
     void stopRecordingRequested(qint64 sourceId);
     void deleteSourceRequested(qint64 sourceId);
@@ -75,6 +81,7 @@ private:
     QWidget *m_dropOverlay = nullptr;
     QVector<MediaSource> m_sources;
     QVector<PendingSource> m_pendingSources;
+    QHash<qint64, SourceActiveTask> m_activeTasks;
     QHash<qint64, QWidget *> m_cards;
     QString m_filter;
     int m_scrollRestoreGeneration = 0;

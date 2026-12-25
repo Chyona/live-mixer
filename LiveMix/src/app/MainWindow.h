@@ -41,6 +41,7 @@ class Toast;
 class VideoExportDialog;
 class VideoExportManager;
 class WindowShell;
+struct ClipTask;
 
 class MainWindow : public QWidget
 {
@@ -99,6 +100,10 @@ private:
     void scheduleDashboardRefresh();
     void updateServiceStatus();
     void openTask(qint64 taskId);
+    // 查询源视频当前的活跃任务（运行中优先，其次最早排队）；没有时返回 id < 0。
+    ClipTask activeTaskForSource(qint64 sourceId) const;
+    // 若该源视频已有活跃任务，直接打开已有任务并提示用户，返回 true。
+    bool focusActiveTaskForSource(qint64 sourceId);
     void retryTask(qint64 taskId);
     void cancelTask(qint64 taskId);
     void deleteSource(qint64 sourceId);
