@@ -1608,6 +1608,13 @@ LiveClipService::LiveClipService(const LiveClipRequest &request, QObject *parent
 void LiveClipService::run()
 {
     qInfo() << "Live clip job started for source" << m_request.sourceId;
+    qInfo() << "Live clip job config: model"
+            << (m_request.llmModel.trimmed().isEmpty()
+                    ? QStringLiteral("auto")
+                    : m_request.llmModel.trimmed())
+            << "promptLabel" << m_request.promptLabel
+            << "promptChars" << m_request.promptText.size()
+            << "targetClipCount" << m_request.targetClipCount;
 
     // 失败原因是写进 clip_tasks 并展示给用户的；同时打到应用日志，
     // 避免像之前那样数据库里有记录、日志里却只有一句 job started。
@@ -2147,6 +2154,14 @@ void LiveClipService::run()
                         || llmError.contains(QStringLiteral("返回内容为空"))
                         || llmError.contains(QStringLiteral("未返回最终选片结果"));
                     if (parseFailure) {
+                        qWarning() << "LLM selection retry with strict JSON prompt: candidate"
+                                   << candidateOrdinalValue << "/" << targetTotalValue
+                                   << "chunk" << (chunkIndex + 1)
+                                   << "model"
+                                   << (llmModel.trimmed().isEmpty()
+                                           ? QStringLiteral("auto")
+                                           : llmModel.trimmed())
+                                   << "firstError:" << llmError;
                         request.strictJson = true;
                         onStatus(QStringLiteral(
                             "首次输出无法解析，正在用严格模式重试…"));
@@ -2154,6 +2169,21 @@ void LiveClipService::run()
                             request, &result, &llmError, onThought, onStatus,
                             [&selectAbort] { return selectAbort.load(); });
                     }
+                }
+                if (selected) {
+                    qInfo() << "LLM selection succeeded: candidate"
+                            << candidateOrdinalValue << "/" << targetTotalValue
+                            << "chunk" << (chunkIndex + 1)
+                            << "selectedSegments" << result.indices.size();
+                } else if (!selectAbort.load()) {
+                    qWarning() << "LLM selection failed: candidate"
+                               << candidateOrdinalValue << "/" << targetTotalValue
+                               << "chunk" << (chunkIndex + 1)
+                               << "model"
+                               << (llmModel.trimmed().isEmpty()
+                                       ? QStringLiteral("auto")
+                                       : llmModel.trimmed())
+                               << "error:" << llmError;
                 }
                 postSelectOutcome(taskIndex, selected, llmError,
                                   std::move(result));

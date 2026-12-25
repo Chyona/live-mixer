@@ -5,6 +5,7 @@
 
 #include "../data/LlmModels.h"
 
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -684,6 +685,109 @@ bool isCancelled(const std::function<bool()> &shouldAbort)
     return shouldAbort && shouldAbort();
 }
 
+// 日志截断：只保留前若干字符，避免模型长推理/长正文撑爆日志。
+QString logSnippet(const QString &text, int maxChars = 200)
+{
+    const QString compact = text.left(maxChars * 4).simplified();
+    if (compact.size() <= maxChars) {
+        return compact;
+    }
+    return compact.left(maxChars) + QStringLiteral("…");
+}
+
+// 提取网关/模型返回的错误摘要（HTTP 200 也可能带 error 字段）。
+QString jsonErrorSummary(const QJsonObject &object)
+{
+    QString message;
+    QString type;
+    QString code;
+    const QJsonValue error = object.value(QStringLiteral("error"));
+    if (error.isObject()) {
+        const QJsonObject errorObject = error.toObject();
+        message = errorObject.value(QStringLiteral("message")).toString().trimmed();
+        type = errorObject.value(QStringLiteral("type")).toString().trimmed();
+        const QJsonValue codeValue = errorObject.value(QStringLiteral("code"));
+        code = codeValue.isString() ? codeValue.toString().trimmed()
+                                    : codeValue.toVariant().toString().trimmed();
+    } else if (error.isString()) {
+        message = error.toString().trimmed();
+    }
+    if (message.isEmpty()) {
+        message = object.value(QStringLiteral("message")).toString().trimmed();
+    }
+    if (message.isEmpty() && type.isEmpty() && code.isEmpty()) {
+        return QString();
+    }
+    QStringList parts;
+    if (!message.isEmpty()) {
+        parts.append(message);
+    }
+    if (!type.isEmpty()) {
+        parts.append(QStringLiteral("type=%1").arg(type));
+    }
+    if (!code.isEmpty()) {
+        parts.append(QStringLiteral("code=%1").arg(code));
+    }
+    return parts.join(QStringLiteral(", "));
+}
+
+// 非流式调用（译文 / 音效选点）返回 200 但正文为空时记录定位信息。
+void logNonStreamEmptyCompletion(const QString &kind, const QString &model,
+                                 int attempt, int maxAttempts, int maxTokens,
+                                 const QString &extraFields,
+                                 const HttpResponse &response)
+{
+    const QJsonArray choices =
+        response.json.value(QStringLiteral("choices")).toArray();
+    const QJsonObject firstChoice =
+        choices.isEmpty() ? QJsonObject() : choices.first().toObject();
+    const QString finishReason =
+        firstChoice.value(QStringLiteral("finish_reason")).toString();
+    const QJsonObject message =
+        firstChoice.value(QStringLiteral("message")).toObject();
+    const QString content =
+        contentText(message.value(QStringLiteral("content")));
+    QString reasoning =
+        contentText(message.value(QStringLiteral("reasoning_content")));
+    if (reasoning.isEmpty()) {
+        reasoning = contentText(message.value(QStringLiteral("reasoning")));
+    }
+    const QJsonObject usage =
+        response.json.value(QStringLiteral("usage")).toObject();
+    QStringList fields;
+    fields << QStringLiteral("model=%1").arg(model)
+           << QStringLiteral("attempt=%1/%2").arg(attempt).arg(maxAttempts)
+           << QStringLiteral("http=%1").arg(response.httpStatus)
+           << QStringLiteral("finishReason=%1")
+                  .arg(finishReason.isEmpty() ? QStringLiteral("-")
+                                              : finishReason)
+           << QStringLiteral("contentChars=%1").arg(content.size())
+           << QStringLiteral("reasoningChars=%1").arg(reasoning.size())
+           << QStringLiteral("promptTokens=%1")
+                  .arg(usage.value(QStringLiteral("prompt_tokens")).toInt())
+           << QStringLiteral("completionTokens=%1")
+                  .arg(usage.value(QStringLiteral("completion_tokens")).toInt())
+           << QStringLiteral("maxTokens=%1").arg(maxTokens);
+    if (!extraFields.isEmpty()) {
+        fields << extraFields;
+    }
+    if (!reasoning.isEmpty()) {
+        fields << QStringLiteral("reasoningPreview=\"%1\"")
+                      .arg(logSnippet(reasoning));
+    }
+    const QString apiError = jsonErrorSummary(response.json);
+    if (!apiError.isEmpty()) {
+        fields << QStringLiteral("apiError=\"%1\"").arg(logSnippet(apiError));
+    } else if (!response.json.contains(QStringLiteral("choices"))
+               && !response.body.isEmpty()) {
+        fields << QStringLiteral("bodyPreview=\"%1\"")
+                      .arg(logSnippet(QString::fromUtf8(response.body)));
+    }
+    qWarning().noquote()
+        << QStringLiteral("LLM %1 empty content: %2")
+               .arg(kind, fields.join(QLatin1Char(' ')));
+}
+
 } // namespace
 
 LlmClient::LlmClient(HttpClient *http)
@@ -717,6 +821,28 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
         return false;
     }
 
+    const QString resolvedModel = LlmModels::resolve(request.model);
+    const QString requestedModel =
+        request.model.trimmed().isEmpty() ? QStringLiteral("auto")
+                                          : request.model.trimmed();
+    const QString userPrompt = buildUserPrompt(request);
+
+    qInfo().noquote()
+        << QStringLiteral(
+               "LLM selection request: model=%1 requested=%2 segments=%3 "
+               "systemPromptChars=%4 userPromptChars=%5 temperature=0.2 "
+               "maxTokens=4000 stream=true strictJson=%6 "
+               "extraInstructionChars=%7 excludedIndices=%8")
+               .arg(resolvedModel)
+               .arg(requestedModel)
+               .arg(request.segments.size())
+               .arg(request.systemPrompt.size())
+               .arg(userPrompt.size())
+               .arg(request.strictJson ? QStringLiteral("true")
+                                       : QStringLiteral("false"))
+               .arg(request.extraInstruction.size())
+               .arg(request.excludedIndices.size());
+
     QJsonArray messages;
     if (!request.systemPrompt.trimmed().isEmpty()) {
         QJsonObject systemMessage;
@@ -726,14 +852,14 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
     }
     QJsonObject userMessage;
     userMessage.insert(QStringLiteral("role"), QStringLiteral("user"));
-    userMessage.insert(QStringLiteral("content"), buildUserPrompt(request));
+    userMessage.insert(QStringLiteral("content"), userPrompt);
     messages.append(userMessage);
 
     QJsonObject streamOptions;
     streamOptions.insert(QStringLiteral("include_usage"), true);
 
     QJsonObject payload;
-    payload.insert(QStringLiteral("model"), LlmModels::resolve(request.model));
+    payload.insert(QStringLiteral("model"), resolvedModel);
     payload.insert(QStringLiteral("messages"), messages);
     payload.insert(QStringLiteral("temperature"), 0.2);
     // 思考模式会先输出推理内容，预留足够 token 防止 JSON 被截断。
@@ -745,6 +871,7 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
     {
         QString content;
         QString reasoning;
+        QString finishReason;
         int promptTokens = 0;
         int completionTokens = 0;
         int totalTokens = 0;
@@ -782,6 +909,12 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
         QByteArray pending;
         bool contentStarted = false;
         bool doneSeen = false;
+        int streamErrorEvents = 0;
+        QString firstStreamError;
+        int malformedDataLines = 0;
+        QString firstMalformedData;
+        int ignoredStreamLines = 0;
+        QString firstIgnoredStreamLine;
 
         // 推理增量按 120ms / 24 字限频，避免逐 token 刷爆界面事件队列。
         const auto flushThought = [&](bool force) {
@@ -805,10 +938,14 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
             const QJsonArray choices =
                 object.value(QStringLiteral("choices")).toArray();
             for (const QJsonValue &choiceValue : choices) {
+                const QJsonObject choice = choiceValue.toObject();
+                const QString finishReason =
+                    choice.value(QStringLiteral("finish_reason")).toString();
+                if (!finishReason.isEmpty()) {
+                    state.finishReason = finishReason;
+                }
                 const QJsonObject delta =
-                    choiceValue.toObject()
-                        .value(QStringLiteral("delta"))
-                        .toObject();
+                    choice.value(QStringLiteral("delta")).toObject();
                 QString reasoning =
                     contentText(delta.value(QStringLiteral("reasoning_content")));
                 if (reasoning.isEmpty()) {
@@ -841,6 +978,13 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                 line.chop(1);
             }
             if (!line.startsWith("data:")) {
+                if (!line.trimmed().isEmpty() && !line.startsWith(':')) {
+                    ++ignoredStreamLines;
+                    if (firstIgnoredStreamLine.isEmpty()) {
+                        firstIgnoredStreamLine =
+                            logSnippet(QString::fromUtf8(line));
+                    }
+                }
                 return;
             }
             const QByteArray data = line.mid(5).trimmed();
@@ -855,7 +999,20 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
             const QJsonDocument document = QJsonDocument::fromJson(data, &parseError);
             if (parseError.error == QJsonParseError::NoError
                 && document.isObject()) {
-                handleObject(document.object());
+                const QJsonObject object = document.object();
+                const QString errorSummary = jsonErrorSummary(object);
+                if (!errorSummary.isEmpty()) {
+                    ++streamErrorEvents;
+                    if (firstStreamError.isEmpty()) {
+                        firstStreamError = logSnippet(errorSummary);
+                    }
+                }
+                handleObject(object);
+            } else {
+                ++malformedDataLines;
+                if (firstMalformedData.isEmpty()) {
+                    firstMalformedData = logSnippet(QString::fromUtf8(data));
+                }
             }
         };
 
@@ -896,6 +1053,50 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
         }
         flushThought(true);
 
+        const auto responseFields = [&](const StreamState &streamState) {
+            QStringList fields;
+            fields << QStringLiteral("model=%1").arg(resolvedModel)
+                   << QStringLiteral("requested=%1").arg(requestedModel)
+                   << QStringLiteral("attempt=%1/%2")
+                          .arg(attempt + 1)
+                          .arg(kMaxAttempts)
+                   << QStringLiteral("elapsedMs=%1").arg(requestClock.elapsed())
+                   << QStringLiteral("http=%1").arg(response.httpStatus)
+                   << QStringLiteral("networkOk=%1")
+                          .arg(response.networkOk ? QStringLiteral("true")
+                                                  : QStringLiteral("false"))
+                   << QStringLiteral("done=%1")
+                          .arg(doneSeen ? QStringLiteral("true")
+                                        : QStringLiteral("false"))
+                   << QStringLiteral("finishReason=%1")
+                          .arg(streamState.finishReason.isEmpty()
+                                   ? QStringLiteral("-")
+                                   : streamState.finishReason)
+                   << QStringLiteral("contentChars=%1").arg(streamState.content.size())
+                   << QStringLiteral("reasoningChars=%1").arg(streamState.reasoning.size())
+                   << QStringLiteral("promptTokens=%1").arg(streamState.promptTokens)
+                   << QStringLiteral("completionTokens=%1")
+                          .arg(streamState.completionTokens)
+                   << QStringLiteral("totalTokens=%1").arg(streamState.totalTokens)
+                   << QStringLiteral("streamErrors=%1").arg(streamErrorEvents)
+                   << QStringLiteral("malformedDataLines=%1").arg(malformedDataLines)
+                   << QStringLiteral("ignoredLines=%1").arg(ignoredStreamLines)
+                   << QStringLiteral("bodyBytes=%1").arg(response.body.size());
+            if (!firstStreamError.isEmpty()) {
+                fields << QStringLiteral("streamError=\"%1\"")
+                              .arg(firstStreamError);
+            }
+            if (!firstMalformedData.isEmpty()) {
+                fields << QStringLiteral("firstMalformedData=\"%1\"")
+                              .arg(firstMalformedData);
+            }
+            if (!firstIgnoredStreamLine.isEmpty()) {
+                fields << QStringLiteral("firstIgnoredLine=\"%1\"")
+                              .arg(firstIgnoredStreamLine);
+            }
+            return fields;
+        };
+
         if (response.isHttpOk()) {
             StreamState finalState = state;
             // 兼容网关忽略 stream=true 而直接返回完整 completion JSON 的情况。
@@ -903,11 +1104,14 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                 const QJsonArray choices =
                     response.json.value(QStringLiteral("choices")).toArray();
                 if (!choices.isEmpty()) {
+                    const QJsonObject firstChoice = choices.first().toObject();
+                    const QString finishReason =
+                        firstChoice.value(QStringLiteral("finish_reason")).toString();
+                    if (!finishReason.isEmpty()) {
+                        finalState.finishReason = finishReason;
+                    }
                     const QJsonObject message =
-                        choices.first()
-                            .toObject()
-                            .value(QStringLiteral("message"))
-                            .toObject();
+                        firstChoice.value(QStringLiteral("message")).toObject();
                     finalState.content =
                         contentText(message.value(QStringLiteral("content")));
                     QString reasoning = contentText(
@@ -933,6 +1137,23 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
                     &finalState);
             }
             if (finalState.content.trimmed().isEmpty()) {
+                QStringList fields = responseFields(finalState);
+                if (!finalState.reasoning.isEmpty()) {
+                    fields << QStringLiteral("reasoningPreview=\"%1\"")
+                                  .arg(logSnippet(finalState.reasoning));
+                }
+                const QString apiError = jsonErrorSummary(response.json);
+                if (!apiError.isEmpty()) {
+                    fields << QStringLiteral("apiError=\"%1\"")
+                                  .arg(logSnippet(apiError));
+                } else if (!response.json.contains(QStringLiteral("choices"))
+                           && !response.body.isEmpty()) {
+                    fields << QStringLiteral("bodyPreview=\"%1\"")
+                                  .arg(logSnippet(QString::fromUtf8(response.body)));
+                }
+                qWarning().noquote()
+                    << QStringLiteral("LLM selection empty content: %1")
+                           .arg(fields.join(QLatin1Char(' ')));
                 lastError = QStringLiteral("LLM 未返回最终选片结果。");
                 if (error) {
                     *error = lastError;
@@ -944,9 +1165,31 @@ bool LlmClient::selectProject(const LlmSelectionRequest &request,
             result->promptTokens = finalState.promptTokens;
             result->completionTokens = finalState.completionTokens;
             result->totalTokens = finalState.totalTokens;
-            return parseSelection(finalState.content.trimmed(), result, error);
+            const bool parsed =
+                parseSelection(finalState.content.trimmed(), result, error);
+            QStringList fields = responseFields(finalState);
+            if (parsed) {
+                fields << QStringLiteral("selectedIndices=%1")
+                              .arg(result->indices.size());
+                qInfo().noquote()
+                    << QStringLiteral("LLM selection response: %1")
+                           .arg(fields.join(QLatin1Char(' ')));
+            } else {
+                fields << QStringLiteral("parseError=\"%1\"")
+                              .arg(logSnippet(error ? *error : QString()));
+                qWarning().noquote()
+                    << QStringLiteral("LLM selection unparsable response: %1")
+                           .arg(fields.join(QLatin1Char(' ')));
+            }
+            return parsed;
         }
 
+        QStringList failedFields = responseFields(state);
+        failedFields << QStringLiteral("detail=\"%1\"")
+                            .arg(logSnippet(response.diagnostic(), 320));
+        qWarning().noquote()
+            << QStringLiteral("LLM selection request failed: %1")
+                   .arg(failedFields.join(QLatin1Char(' ')));
         lastError = QStringLiteral("LLM 请求失败：%1")
                         .arg(requestErrorMessage(response));
         if (isCancelled(shouldAbort)) {
@@ -1084,6 +1327,12 @@ bool LlmClient::translateCaptions(const LlmTranslationRequest &request,
                 content = contentText(message.value(QStringLiteral("content")));
             }
             if (content.trimmed().isEmpty()) {
+                logNonStreamEmptyCompletion(
+                    QStringLiteral("translation"),
+                    LlmModels::resolve(request.model), attempt + 1, kMaxAttempts,
+                    qBound(2000, int(request.texts.size()) * 160, 8000),
+                    QStringLiteral("texts=%1").arg(request.texts.size()),
+                    response);
                 lastError = QStringLiteral("LLM 未返回英文译文。");
                 if (++formatFailures >= 3) {
                     break;
@@ -1249,6 +1498,14 @@ bool LlmClient::selectSfx(const LlmSfxRequest &request, QVector<int> *categories
                 content = contentText(message.value(QStringLiteral("content")));
             }
             if (content.trimmed().isEmpty()) {
+                logNonStreamEmptyCompletion(
+                    QStringLiteral("SFX selection"),
+                    LlmModels::resolve(request.model), attempt + 1, kMaxAttempts,
+                    4000,
+                    QStringLiteral("segments=%1 categories=%2")
+                        .arg(segmentCount)
+                        .arg(categoryCount),
+                    response);
                 lastError = QStringLiteral("LLM 未返回音效选点。");
                 if (++formatFailures >= 2) {
                     break;
