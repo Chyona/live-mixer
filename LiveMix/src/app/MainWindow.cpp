@@ -1239,7 +1239,7 @@ void MainWindow::ensureTray()
     m_tray->show();
 }
 
-void MainWindow::showFromTray()
+void MainWindow::bringToFront()
 {
     if (m_forceQuit) {
         return;
@@ -1252,6 +1252,11 @@ void MainWindow::showFromTray()
     show();
     raise();
     activateWindow();
+}
+
+void MainWindow::showFromTray()
+{
+    bringToFront();
 }
 
 void MainWindow::quitFromTray()

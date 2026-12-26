@@ -60,6 +60,8 @@ public:
     void setPreviewLocalFile(const QString &path);
     // 启动后台网络服务：客户端心跳/错误上报，以及可选的启动后自动检查更新。
     void initializeBackgroundServices(bool enableUpdateCheck);
+    // 用户重复启动应用时，把已有窗口从托盘/最小化状态恢复到前台。
+    void bringToFront();
 
 protected:
     void paintEvent(QPaintEvent *event) override;
