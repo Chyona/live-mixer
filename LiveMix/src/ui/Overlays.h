@@ -118,9 +118,6 @@ private:
     void finalizeClose();
     void finishPendingCollapse();
     void installFullscreenShortcuts(QWidget *window);
-    // Windows：全屏窗口已显示快照、等待首帧期间就请求收起/关闭时，放弃新窗口并
-    // 让卡片留在原弹窗层里。
-    void cancelFullscreenHandover();
     void dismiss();
 
     QPointer<ModalCard> m_card;
@@ -131,8 +128,6 @@ private:
     bool m_pendingCollapse = false;
     // 关闭请求发生在全屏切换过程中：等原生动画结束后再销毁窗口。
     bool m_closeAfterFullscreenExit = false;
-    // Windows：全屏窗口已显示卡片快照，等待首帧绘制完成后才把卡片迁移过去。
-    bool m_fullscreenHandoverPending = false;
     QPointer<QWidget> m_fullscreenWindow;
     QPointer<QPropertyAnimation> m_fullscreenAnimation;
     QRect m_fullscreenStartRect;
