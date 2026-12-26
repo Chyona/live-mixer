@@ -10,6 +10,7 @@
 #include "../services/TelemetryService.h"
 #include "../ui/StudioWidgets.h"
 
+#include <QApplication>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDragLeaveEvent>
@@ -34,6 +35,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QVariantAnimation>
 
 #include <functional>
 
@@ -101,6 +103,32 @@ bool matchesFilter(const MediaSource &source, const QString &filter)
     return filter.isEmpty()
         || source.title.contains(filter, Qt::CaseInsensitive)
         || source.note.contains(filter, Qt::CaseInsensitive);
+}
+
+// 决定卡片结构的字段；草稿数与活跃任务可原地更新，不参与签名。
+QString sourceCardSignature(const MediaSource &source)
+{
+    return QStringLiteral("%1|%2|%3|%4|%5|%6|%7")
+        .arg(static_cast<int>(source.kind))
+        .arg(static_cast<int>(source.status))
+        .arg(source.title)
+        .arg(source.sourceUri)
+        .arg(source.localPath)
+        .arg(source.durationMs)
+        .arg(source.errorMessage);
+}
+
+// 删除卡片前先清掉其内部焦点：焦点控件被销毁时 QScrollArea 会自动滚动到
+// 焦点链末尾的控件，导致视频库莫名跳到底部。
+void clearFocusInside(QWidget *widget)
+{
+    if (!widget) {
+        return;
+    }
+    QWidget *focus = QApplication::focusWidget();
+    if (focus && (focus == widget || widget->isAncestorOf(focus))) {
+        focus->clearFocus();
+    }
 }
 
 QStringList localFilePaths(const QMimeData *mimeData)
@@ -473,6 +501,49 @@ private:
     bool m_slotRequested = false;
 };
 
+// 卡片定位高亮蒙层：作为子控件盖在封面与按钮之上，动画期间描边+光晕渐隐。
+class MaterialHighlightOverlay : public QWidget
+{
+public:
+    explicit MaterialHighlightOverlay(QWidget *parent)
+        : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("materialHighlightOverlay"));
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setAttribute(Qt::WA_TranslucentBackground, true);
+        hide();
+    }
+
+    void setLevel(qreal level)
+    {
+        if (qFuzzyCompare(m_level, level)) {
+            return;
+        }
+        m_level = level;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        if (m_level <= 0.001) {
+            return;
+        }
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const qreal alpha = qBound<qreal>(0.0, m_level, 1.0);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(Theme::alpha(Theme::Primary, 0.35 * alpha), 6.0));
+        painter.drawRoundedRect(QRectF(rect()).adjusted(3.0, 3.0, -3.0, -3.0), 8.0, 8.0);
+        painter.setPen(QPen(Theme::alpha(Theme::Primary, 0.95 * alpha), 2.0));
+        painter.drawRoundedRect(QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0), 9.0, 9.0);
+    }
+
+private:
+    qreal m_level = 0.0;
+};
+
 class MaterialCard : public Card
 {
 public:
@@ -507,6 +578,7 @@ public:
         setClickable(source.isReady());
         contentLayout()->setContentsMargins(1, 1, 1, 1);
         contentLayout()->setSpacing(0);
+        m_highlightOverlay = new MaterialHighlightOverlay(this);
 
         m_thumb = new MediaThumbnail(m_recording ? MediaThumbnail::Recording
                                                  : MediaThumbnail::Cool,
@@ -736,6 +808,63 @@ public:
         applyTaskState();
     }
 
+    // 草稿数量变化时原地刷新卡片，不重建卡片以保留封面与焦点。
+    void setDraftCount(int count)
+    {
+        count = qMax(0, count);
+        if (m_draftCount == count) {
+            return;
+        }
+        m_draftCount = count;
+        m_hasDrafts = count > 0;
+        applyTaskState();
+    }
+
+    // 选中态：淡入描边高亮后持续保留，直到切换到其它卡片或重置视图。
+    void setSelected(bool selected)
+    {
+        if (m_selected == selected) {
+            return;
+        }
+        m_selected = selected;
+        if (!m_highlightOverlay) {
+            return;
+        }
+        if (m_highlightAnimation) {
+            m_highlightAnimation->stop();
+            m_highlightAnimation->deleteLater();
+            m_highlightAnimation = nullptr;
+        }
+        m_highlightOverlay->setGeometry(rect());
+        if (!selected) {
+            m_highlightOverlay->setLevel(0.0);
+            m_highlightOverlay->hide();
+            return;
+        }
+        m_highlightOverlay->setLevel(0.0);
+        m_highlightOverlay->raise();
+        m_highlightOverlay->show();
+        auto *animation = new QVariantAnimation(this);
+        animation->setDuration(220);
+        animation->setStartValue(0.0);
+        animation->setEndValue(1.0);
+        animation->setEasingCurve(QEasingCurve::OutCubic);
+        connect(animation, &QVariantAnimation::valueChanged, this,
+                [this](const QVariant &value) {
+                    if (m_highlightOverlay) {
+                        m_highlightOverlay->setLevel(value.toReal());
+                    }
+                });
+        connect(animation, &QVariantAnimation::finished, this, [this, animation] {
+            if (m_highlightOverlay) {
+                m_highlightOverlay->setLevel(1.0);
+            }
+            animation->deleteLater();
+        });
+        m_highlightAnimation = animation;
+        animation->start();
+    }
+
     void setRecordingDuration(qint64 durationMs)
     {
         if (m_thumb && m_recording && !m_download) {
@@ -789,6 +918,12 @@ protected:
     {
         Card::resizeEvent(event);
         positionOverlays();
+        if (m_highlightOverlay) {
+            m_highlightOverlay->setGeometry(rect());
+            if (m_highlightOverlay->isVisible()) {
+                m_highlightOverlay->raise();
+            }
+        }
     }
 
     bool eventFilter(QObject *watched, QEvent *event) override
@@ -930,6 +1065,9 @@ private:
     Studio::AiBadge *m_actionBadge = nullptr;
     QWidget *m_draftLinkRow = nullptr;
     LinkLabel *m_draftLink = nullptr;
+    MaterialHighlightOverlay *m_highlightOverlay = nullptr;
+    QPointer<QVariantAnimation> m_highlightAnimation;
+    bool m_selected = false;
 };
 
 } // namespace
@@ -1097,7 +1235,7 @@ void MaterialPage::updateDropPrompt(const QStringList &paths)
 void MaterialPage::setSources(const QVector<MediaSource> &sources, bool preserveScroll)
 {
     m_sources = sources;
-    rebuildCards(preserveScroll);
+    syncCards(preserveScroll);
 }
 
 void MaterialPage::setActiveTasks(const QVector<SourceActiveTask> &tasks)
@@ -1128,12 +1266,12 @@ void MaterialPage::addPendingSource(qint64 pendingId, const QString &title)
     for (PendingSource &pending : m_pendingSources) {
         if (pending.pendingId == pendingId) {
             pending.title = title;
-            rebuildCards(true);
+            syncCards(true);
             return;
         }
     }
     m_pendingSources.append({pendingId, title});
-    rebuildCards(true);
+    syncCards(true);
 }
 
 void MaterialPage::removePendingSource(qint64 pendingId)
@@ -1143,7 +1281,7 @@ void MaterialPage::removePendingSource(qint64 pendingId)
             continue;
         }
         m_pendingSources.removeAt(i);
-        rebuildCards(true);
+        syncCards(true);
         return;
     }
 }
@@ -1173,7 +1311,7 @@ void MaterialPage::updateDownloadStatus(qint64 sourceId, const QString &text)
     }
 }
 
-void MaterialPage::revealSource(qint64 sourceId)
+void MaterialPage::revealSource(qint64 sourceId, bool highlight)
 {
     // 搜索过滤可能把新素材藏起来；定位前清空过滤，确保目标卡片可见。
     for (const MediaSource &source : m_sources) {
@@ -1190,114 +1328,297 @@ void MaterialPage::revealSource(qint64 sourceId)
         }
         break;
     }
-
-    QWidget *widget = m_cards.value(sourceId, nullptr);
-    if (!widget) {
-        return;
-    }
-
-    QPointer<QWidget> card(widget);
-    // 卡片刚重建完成时布局尚未生效，等下一轮事件循环再滚动，避免按旧几何定位。
-    QTimer::singleShot(0, this, [this, card] {
-        QWidget *target = card.data();
-        if (!target || target->isHidden()) {
-            return;
-        }
-        if (QWidget *content = scrollArea()->widget()) {
-            if (QLayout *layout = content->layout()) {
-                layout->activate();
-            }
-        }
-        if (m_grid) {
-            m_grid->activate();
-        }
-        scrollArea()->ensureWidgetVisible(target, 0, 16);
-    });
+    m_pendingRevealSourceId = sourceId;
+    m_pendingRevealHighlight = highlight;
+    schedulePositionRestore();
 }
 
-void MaterialPage::rebuildCards(bool preserveScroll)
+void MaterialPage::resetView()
 {
-    int scrollValue = 0;
-    if (preserveScroll && scrollArea() && scrollArea()->verticalScrollBar()) {
-        scrollValue = scrollArea()->verticalScrollBar()->value();
-    }
+    m_pendingRevealSourceId = -1;
+    m_pendingRevealHighlight = false;
+    m_restoreSourceId = -1;
+    m_restoreOffset = 0;
+    m_restoreScrollValue = 0;
+    setSelectedSource(-1);
+    schedulePositionRestore();
+}
 
-    m_cards.clear();
-    while (QLayoutItem *item = m_grid->takeAt(0)) {
-        if (QWidget *widget = item->widget()) {
-            widget->hide();
-            widget->deleteLater();
+MaterialPage::ViewAnchor MaterialPage::captureViewAnchor() const
+{
+    ViewAnchor anchor;
+    QScrollArea *area = scrollArea();
+    if (!area || !area->verticalScrollBar()) {
+        return anchor;
+    }
+    anchor.scrollValue = area->verticalScrollBar()->value();
+    QWidget *content = area->widget();
+    if (!content) {
+        return anchor;
+    }
+    int bestTop = 0;
+    int bestLeft = 0;
+    for (auto it = m_cards.cbegin(); it != m_cards.cend(); ++it) {
+        QWidget *card = it.value();
+        // 搜索过滤隐藏的卡片不参与锚定；页面被切走时仍按几何位置记录，
+        // 便于后台刷新完成后恢复原视图。
+        if (!card || card->isHidden()) {
+            continue;
         }
-        delete item;
+        const QPoint pos = card->mapTo(content, QPoint(0, 0));
+        const int top = pos.y();
+        const int bottom = top + card->height();
+        if (bottom <= anchor.scrollValue) {
+            continue;
+        }
+        if (anchor.sourceId < 0 || top < bestTop
+            || (top == bestTop && pos.x() < bestLeft)) {
+            anchor.sourceId = it.key();
+            bestTop = top;
+            bestLeft = pos.x();
+        }
+    }
+    if (anchor.sourceId >= 0) {
+        anchor.offset = bestTop - anchor.scrollValue;
+    }
+    return anchor;
+}
+
+void MaterialPage::syncCards(bool preserveScroll)
+{
+    const ViewAnchor anchor = preserveScroll ? captureViewAnchor() : ViewAnchor();
+
+    QVector<QPair<bool, qint64>> desiredOrder;
+    desiredOrder.reserve(m_pendingSources.size() + m_sources.size());
+    QHash<qint64, QString> desiredPendingSig;
+    QHash<qint64, QString> desiredSourceSig;
+    for (const PendingSource &pending : m_pendingSources) {
+        desiredOrder.append(qMakePair(true, pending.pendingId));
+        desiredPendingSig.insert(pending.pendingId, pending.title);
+    }
+    for (const MediaSource &source : m_sources) {
+        desiredOrder.append(qMakePair(false, source.id));
+        desiredSourceSig.insert(source.id, sourceCardSignature(source));
     }
 
-    int index = 0;
+    bool structureChanged = false;
+
+    // 移除已删除或结构变化的卡片；保留的卡片不销毁，避免封面重新加载和焦点丢失。
+    auto prune = [&](QHash<qint64, QWidget *> &cards,
+                     QHash<qint64, QString> &signatures,
+                     const QHash<qint64, QString> &desiredSig) {
+        QList<qint64> stale;
+        for (auto it = cards.cbegin(); it != cards.cend(); ++it) {
+            const auto found = desiredSig.constFind(it.key());
+            if (found == desiredSig.constEnd()
+                || found.value() != signatures.value(it.key())) {
+                stale.append(it.key());
+            }
+        }
+        for (qint64 id : stale) {
+            QWidget *widget = cards.take(id);
+            signatures.remove(id);
+            clearFocusInside(widget);
+            if (widget) {
+                widget->hide();
+                widget->deleteLater();
+            }
+            structureChanged = true;
+        }
+    };
+    prune(m_pendingCards, m_pendingSignatures, desiredPendingSig);
+    prune(m_cards, m_cardSignatures, desiredSourceSig);
+
     for (const PendingSource &pending : m_pendingSources) {
+        if (m_pendingCards.contains(pending.pendingId)) {
+            continue;
+        }
         // 链接尚未落库：先按“录制中”渲染一张占位卡片。
         MediaSource placeholder;
         placeholder.title = pending.title;
         placeholder.kind = SourceKind::Online;
         placeholder.status = SourceStatus::Recording;
-        auto *card = new MaterialCard(placeholder, nullptr, m_gridHost, {}, {}, {},
-                                      {}, {}, {}, true);
-        m_grid->addWidget(card, index / 4, index % 4);
-        ++index;
+        auto *card = new MaterialCard(placeholder, nullptr, m_gridHost, {}, {}, {}, {},
+                                      {}, {}, true);
+        m_pendingCards.insert(pending.pendingId, card);
+        m_pendingSignatures.insert(pending.pendingId, pending.title);
+        structureChanged = true;
     }
-    for (int i = 0; i < m_sources.size(); ++i) {
-        const MediaSource source = m_sources.at(i);
+    if (m_selectedSourceId >= 0 && !desiredSourceSig.contains(m_selectedSourceId)) {
+        m_selectedSourceId = -1;
+    }
+    for (const MediaSource &source : m_sources) {
+        auto existing = m_cards.find(source.id);
+        if (existing != m_cards.end()) {
+            if (auto *card = dynamic_cast<MaterialCard *>(existing.value())) {
+                card->setDraftCount(source.draftCount);
+            }
+            continue;
+        }
         const auto activeIt = m_activeTasks.constFind(source.id);
         const SourceActiveTask *active =
             activeIt != m_activeTasks.constEnd() ? &activeIt.value() : nullptr;
         auto *card = new MaterialCard(
             source, active, m_gridHost,
-            [this, id = source.id] { emit openResultsRequested(id); },
-            [this, id = source.id] { emit startPipelineRequested(id); },
-            [this](qint64 taskId) { emit openTaskRequested(taskId); },
+            [this, id = source.id] {
+                setSelectedSource(id);
+                emit openResultsRequested(id);
+            },
+            [this, id = source.id] {
+                setSelectedSource(id);
+                emit startPipelineRequested(id);
+            },
+            [this, id = source.id](qint64 taskId) {
+                setSelectedSource(id);
+                emit openTaskRequested(taskId);
+            },
             [this, id = source.id] { emit previewVideoRequested(id); },
             [this, id = source.id] { emit stopRecordingRequested(id); },
-            [this, id = source.id] { emit deleteSourceRequested(id); });
-        m_grid->addWidget(card, index / 4, index % 4);
+            [this, id = source.id] {
+                if (m_selectedSourceId == id) {
+                    setSelectedSource(-1);
+                }
+                emit deleteSourceRequested(id);
+            });
         m_cards.insert(source.id, card);
-        card->setVisible(matchesFilter(source, m_filter));
-        ++index;
+        m_cardSignatures.insert(source.id, sourceCardSignature(source));
+        structureChanged = true;
     }
-    for (int column = 0; column < 4; ++column) {
-        m_grid->setColumnStretch(column, 1);
+
+    if (structureChanged || m_cardOrder != desiredOrder) {
+        // 只重排布局，不销毁保留的卡片；滚动位置由延迟恢复统一校正。
+        while (QLayoutItem *item = m_grid->takeAt(0)) {
+            delete item;
+        }
+        int index = 0;
+        for (const auto &entry : desiredOrder) {
+            QWidget *card = entry.first ? m_pendingCards.value(entry.second, nullptr)
+                                        : m_cards.value(entry.second, nullptr);
+            if (!card) {
+                continue;
+            }
+            m_grid->addWidget(card, index / 4, index % 4);
+            ++index;
+        }
+        for (int column = 0; column < 4; ++column) {
+            m_grid->setColumnStretch(column, 1);
+        }
+        m_cardOrder = desiredOrder;
+    }
+
+    for (const MediaSource &source : m_sources) {
+        if (QWidget *card = m_cards.value(source.id, nullptr)) {
+            card->setVisible(matchesFilter(source, m_filter));
+        }
+    }
+    // 卡片重建后恢复选中态，选中的卡片高亮持续保留。
+    for (auto it = m_cards.cbegin(); it != m_cards.cend(); ++it) {
+        if (auto *card = dynamic_cast<MaterialCard *>(it.value())) {
+            card->setSelected(it.key() == m_selectedSourceId);
+        }
     }
 
     const bool hasCards = !m_sources.isEmpty() || !m_pendingSources.isEmpty();
     m_emptyState->setVisible(!hasCards);
     m_gridHost->setVisible(hasCards);
 
-    // 录制结束时状态变化会重建卡片；恢复滚动条数值，避免列表位置跳动。
-    scheduleScrollRestore(preserveScroll ? scrollValue : -1);
+    if (preserveScroll) {
+        m_restoreSourceId = anchor.sourceId;
+        m_restoreOffset = anchor.offset;
+        m_restoreScrollValue = anchor.scrollValue;
+    } else {
+        m_pendingRevealSourceId = -1;
+        m_pendingRevealHighlight = false;
+        m_restoreSourceId = -1;
+        m_restoreOffset = 0;
+        m_restoreScrollValue = 0;
+    }
+    schedulePositionRestore();
 }
 
-void MaterialPage::scheduleScrollRestore(int scrollValue)
+void MaterialPage::schedulePositionRestore()
 {
     const int generation = ++m_scrollRestoreGeneration;
-    if (scrollValue < 0) {
-        return;
-    }
-    // 卡片刚重建完成时布局尚未生效，等下一轮事件循环再滚动。
-    QTimer::singleShot(0, this, [this, generation, scrollValue] {
+    // 卡片更新/布局尚未生效，等下一轮事件循环再定位，避免按旧几何计算滚动值。
+    QTimer::singleShot(0, this, [this, generation] {
         if (generation != m_scrollRestoreGeneration) {
             return;
         }
-        QScrollArea *area = scrollArea();
-        if (!area || !area->verticalScrollBar()) {
-            return;
-        }
-        if (QWidget *content = area->widget()) {
-            if (QLayout *layout = content->layout()) {
-                layout->activate();
-            }
-        }
-        if (m_grid) {
-            m_grid->activate();
-        }
-        area->verticalScrollBar()->setValue(scrollValue);
+        applyPendingPosition();
     });
+}
+
+void MaterialPage::applyPendingPosition()
+{
+    QScrollArea *area = scrollArea();
+    if (!area || !area->verticalScrollBar()) {
+        return;
+    }
+    QWidget *content = area->widget();
+    if (content) {
+        if (QLayout *layout = content->layout()) {
+            layout->activate();
+        }
+    }
+    if (m_grid) {
+        m_grid->activate();
+    }
+    QScrollBar *bar = area->verticalScrollBar();
+
+    auto visibleCardForSource = [this](qint64 sourceId) -> QWidget * {
+        if (sourceId < 0) {
+            return nullptr;
+        }
+        QWidget *card = m_cards.value(sourceId, nullptr);
+        if (!card || card->isHidden()) {
+            return nullptr;
+        }
+        return card;
+    };
+
+    // 1) 恢复离开前的视图锚点：按源视频 ID 定位，列表上方增删条目也不会漂移。
+    if (QWidget *anchorCard = visibleCardForSource(m_restoreSourceId)) {
+        if (content) {
+            const int top = anchorCard->mapTo(content, QPoint(0, 0)).y();
+            bar->setValue(top - m_restoreOffset);
+        }
+    } else {
+        bar->setValue(m_restoreScrollValue);
+    }
+
+    // 2) 显式定位：目标卡片不在视口内时滚到视口中间，并保持选中高亮。
+    const qint64 revealId = m_pendingRevealSourceId;
+    const bool highlight = m_pendingRevealHighlight;
+    m_pendingRevealSourceId = -1;
+    m_pendingRevealHighlight = false;
+    if (highlight && revealId >= 0) {
+        setSelectedSource(revealId);
+    }
+    QWidget *revealCard = visibleCardForSource(revealId);
+    if (!revealCard) {
+        return;
+    }
+    if (content) {
+        const int viewTop = bar->value();
+        const int viewBottom = viewTop + area->viewport()->height();
+        const int cardTop = revealCard->mapTo(content, QPoint(0, 0)).y();
+        const int cardBottom = cardTop + revealCard->height();
+        if (cardTop < viewTop || cardBottom > viewBottom) {
+            const int centered =
+                cardTop - qMax(0, (area->viewport()->height() - revealCard->height()) / 2);
+            bar->setValue(centered);
+        }
+    }
+}
+
+void MaterialPage::setSelectedSource(qint64 sourceId)
+{
+    m_selectedSourceId = sourceId;
+    for (auto it = m_cards.cbegin(); it != m_cards.cend(); ++it) {
+        if (auto *card = dynamic_cast<MaterialCard *>(it.value())) {
+            card->setSelected(it.key() == sourceId);
+        }
+    }
 }
 
 void MaterialPage::applyFilter()
