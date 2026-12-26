@@ -83,6 +83,8 @@ private:
     QMetaObject::Connection m_revealConnection;
 #endif
     GlyphButton *m_expandButton = nullptr;
+    // 全屏时「退出全屏」按钮的按下跟踪（松手后延迟触发，与 Esc 路径保持一致）。
+    bool m_expandButtonPressed = false;
     // 完整预览在后台预加载到的第二个播放器；切换时直接交换输出，避免换源卡顿。
     QMediaPlayer *m_preloadPlayer = nullptr;
     QAudioOutput *m_preloadAudio = nullptr;

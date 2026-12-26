@@ -4,6 +4,7 @@
 #include "../core/MediaUtils.h"
 
 #include <QApplication>
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QEasingCurve>
@@ -26,6 +27,7 @@
 #include <QPropertyAnimation>
 #include <QScreen>
 #include <QShortcut>
+#include <QShowEvent>
 #include <QTextBlockFormat>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -35,6 +37,16 @@
 #include <QVBoxLayout>
 
 #include <memory>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -220,7 +232,15 @@ public:
         setWindowFlags(flags);
         setAttribute(Qt::WA_OpaquePaintEvent, true);
         setAttribute(Qt::WA_NoSystemBackground, true);
+#ifdef Q_OS_WIN
+        // Windows：全屏窗口始终不激活、不接受焦点。点击窗口内的按钮（尤其是「退出
+        // 全屏」）时，Qt 的鼠标按下聚焦逻辑也不能把焦点切到本窗口，退出全屏只走与
+        // Esc 相同的收起流程，避免主窗口失活/重新激活触发合成闪屏。
+        setAttribute(Qt::WA_ShowWithoutActivating, true);
+        setFocusPolicy(Qt::NoFocus);
+#else
         setFocusPolicy(Qt::StrongFocus);
+#endif
         if (m_content) {
             m_content->setParent(this);
             m_content->setGeometry(rect());
@@ -269,6 +289,37 @@ public:
     }
 
 protected:
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override
+    {
+        if (eventType == "windows_generic_MSG" || eventType == "windows_dispatcher_MSG") {
+            MSG *msg = static_cast<MSG *>(message);
+            // 双保险：在消息层直接把鼠标激活请求拒绝掉，保证点击全屏窗口里
+            // 任何控件都不会激活该窗口（与 Esc 退出路径一致，不会触发激活切换闪屏）。
+            if (msg && msg->message == WM_MOUSEACTIVATE) {
+                if (result) {
+                    *result = MA_NOACTIVATE;
+                }
+                return true;
+            }
+        }
+        return QWidget::nativeEvent(eventType, message, result);
+    }
+
+    void showEvent(QShowEvent *event) override
+    {
+        QWidget::showEvent(event);
+        // 即使在平台层设置 WindowDoesNotAcceptFocus 未生效的场景下，也在原生窗口
+        // 上强制带上 WS_EX_NOACTIVATE，防止点击窗口时被系统激活。
+        if (HWND hwnd = reinterpret_cast<HWND>(winId())) {
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (!(exStyle & WS_EX_NOACTIVATE)) {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_NOACTIVATE);
+            }
+        }
+    }
+#endif
+
     void resizeEvent(QResizeEvent *event) override
     {
         QWidget::resizeEvent(event);

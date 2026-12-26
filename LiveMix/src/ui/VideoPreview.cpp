@@ -531,6 +531,7 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
     m_expandButton->setAccessibleName(QStringLiteral("全屏预览"));
     connect(m_expandButton, &QAbstractButton::clicked, this,
             &VideoPreviewCard::toggleExpanded);
+    m_expandButton->installEventFilter(this);
     if (QHBoxLayout *title = titleLayout()) {
         title->insertWidget(qMax(0, title->count() - 1), m_expandButton);
     }
@@ -797,6 +798,33 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
 
 bool VideoPreviewCard::eventFilter(QObject *watched, QEvent *event)
 {
+    // 全屏预览窗口里点击「退出全屏」按钮：不走 QAbstractButton 的按下态同步重绘，
+    // 松开后在事件循环下一轮与按 Esc 一样触发退出全屏，避免点击瞬间重绘触发闪屏。
+    if (m_expandButton && watched == m_expandButton && isExpanded()
+        && parentWidget() && parentWidget()->isWindow()) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton) {
+                m_expandButtonPressed = true;
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton && m_expandButtonPressed) {
+                m_expandButtonPressed = false;
+                if (m_expandButton->rect().contains(mouse->position().toPoint())) {
+                    QTimer::singleShot(0, this, [this] {
+                        if (isExpanded()) {
+                            setExpanded(false);
+                        }
+                    });
+                }
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonDblClick) {
+            return true;
+        }
+    }
     if (m_view && watched == m_view->viewport()) {
 #ifdef Q_OS_WIN
         if (event->type() == QEvent::Paint && m_revealPending) {
