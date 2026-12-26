@@ -14,10 +14,34 @@
 #include <QByteArray>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QPixmap>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTimer>
+
+namespace {
+
+// 开发构建（位于 CMake 构建目录中，由 scripts/build.sh 直接编译运行）不参与
+// 自动更新：否则启动时会安装后台下载的正式版更新包，甚至切换成旧的已安装版本，
+// 导致本地修改的代码并没有真正运行。
+bool isDevelopmentBuild()
+{
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int depth = 0; depth < 6; ++depth) {
+        if (QFileInfo::exists(dir.filePath(QStringLiteral("CMakeCache.txt")))) {
+            return true;
+        }
+        if (!dir.cdUp()) {
+            break;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 int main(int argc, char *argv[])
 {
@@ -136,10 +160,16 @@ int main(int argc, char *argv[])
         || parser.isSet(fullscreenOption) || parser.isSet(pipelineStepOption)
         || parser.isSet(clickOption) || parser.isSet(scrollBottomOption)
         || parser.isSet(screenshotOption) || parser.isSet(localFileOption);
+    const bool developmentBuild = isDevelopmentBuild();
+    if (developmentBuild) {
+        qInfo() << "Development build detected; auto-update disabled";
+    }
 
     // 上次启动时已在后台下载好的更新包：在创建主窗口前静默安装并退出当前进程，
-    // 由安装器/升级脚本替换应用后启动新版本；开发预览模式跳过以免误替换。
-    if (!previewMode && UpdateService::instance().hasPendingUpdate()) {
+    // 由安装器/升级脚本替换应用后启动新版本；开发预览模式与开发构建跳过以免
+    // 误替换或切到旧的已安装版本。
+    if (!previewMode && !developmentBuild
+        && UpdateService::instance().hasPendingUpdate()) {
         ConfigStore startupConfig;
         startupConfig.load();
         Telemetry::start(&startupConfig);
@@ -149,7 +179,7 @@ int main(int argc, char *argv[])
     }
 
     MainWindow window;
-    window.initializeBackgroundServices(!previewMode);
+    window.initializeBackgroundServices(!previewMode && !developmentBuild);
     window.setPreviewLocalFile(parser.value(localFileOption));
     if (parser.isSet(pageOption)) {
         window.showPageForPreview(parser.value(pageOption));

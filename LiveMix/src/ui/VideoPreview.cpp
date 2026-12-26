@@ -660,12 +660,14 @@ VideoPreviewCard::VideoPreviewCard(const QString &title, const QString &filePath
         m_player->play();
     });
 
+    // Windows 全屏预览窗口不参与激活，主窗口始终保持活动状态；用应用级快捷键
+    // 保证空格（播放/暂停）与 F（全屏/退出全屏）在弹窗和全屏下都能正常工作。
     auto *space = new QShortcut(QKeySequence(Qt::Key_Space), this);
-    space->setContext(Qt::WindowShortcut);
+    space->setContext(Qt::ApplicationShortcut);
     connect(space, &QShortcut::activated, m_playButton, &QAbstractButton::click);
 
     auto *expandShortcut = new QShortcut(QKeySequence(Qt::Key_F), this);
-    expandShortcut->setContext(Qt::WindowShortcut);
+    expandShortcut->setContext(Qt::ApplicationShortcut);
     connect(expandShortcut, &QShortcut::activated, this,
             &VideoPreviewCard::toggleExpanded);
 
@@ -796,6 +798,13 @@ void VideoPreviewCard::setupPlaybackConnections(QMediaPlayer *player)
 bool VideoPreviewCard::eventFilter(QObject *watched, QEvent *event)
 {
     if (m_view && watched == m_view->viewport()) {
+#ifdef Q_OS_WIN
+        if (event->type() == QEvent::Paint && m_revealPending) {
+            // 解除冻结后视频视图已完成一次重绘（实时画面已画出），
+            // 配合随后的 frameSwapped 判断何时可以揭开冻结帧层。
+            m_revealPainted = true;
+        }
+#endif
         if (event->type() == QEvent::Resize) {
             updateVideoGeometry();
         } else if (event->type() == QEvent::MouseButtonDblClick) {
@@ -863,8 +872,14 @@ void VideoPreviewCard::expansionChanged(bool expanded)
                                          : QStringLiteral("全屏预览"));
     }
     if (!expanded) {
+#ifdef Q_OS_WIN
+        // Windows：冻结帧由模态层在退出全屏交接完成、全屏窗口隐藏后解除
+        // （见 ModalOverlay::restoreCardToOverlay），保证全屏窗口收尾快照与
+        // 主窗口卡片显示的是同一帧画面。
+#else
         // 卡片从全屏窗口还原回弹窗：无论之前是否处于冻结状态都恢复实时画面。
         setFullscreenTransitionFrozen(false);
+#endif
     }
 }
 
@@ -876,6 +891,16 @@ void VideoPreviewCard::setFullscreenTransitionFrozen(bool frozen)
     m_transitionFrozen = frozen;
     auto *layer = static_cast<FreezeFrameLayer *>(m_freezeLayer);
     if (frozen) {
+#ifdef Q_OS_WIN
+        // 重新冻结时取消尚未完成的揭帧流程，避免旧回调隐藏新冻结的帧层。
+        ++m_revealGeneration;
+        if (m_revealConnection) {
+            disconnect(m_revealConnection);
+            m_revealConnection = QMetaObject::Connection();
+        }
+        m_revealPending = false;
+        m_revealPainted = false;
+#endif
         // 优先用最近一帧原始解码画面（全分辨率），其次用播放结束保留的末帧，
         // 最后回退到抓取当前视图（包含重播蒙层等叠加元素）。
         QImage frame;
@@ -899,14 +924,72 @@ void VideoPreviewCard::setFullscreenTransitionFrozen(bool frozen)
         m_view->setUpdatesEnabled(false);
         m_view->viewport()->setUpdatesEnabled(false);
     } else {
+#ifdef Q_OS_WIN
+        // 卡片跨顶层窗口交接后 OpenGL 视口需要重新初始化并绘出首帧；期间冻结
+        // 帧层继续保持覆盖，等视频视图真正呈现一帧实时画面后再揭开，避免视频
+        // 区在首帧就绪前露出一帧黑屏或透明窗口背后的桌面。
+        m_view->setUpdatesEnabled(true);
+        m_view->viewport()->setUpdatesEnabled(true);
+        updateVideoGeometry();
+        m_view->update();
+        m_view->viewport()->update();
+        const int generation = ++m_revealGeneration;
+        m_revealPending = true;
+        m_revealPainted = false;
+        if (auto *gl = qobject_cast<QOpenGLWidget *>(m_view->viewport())) {
+            m_revealConnection = connect(
+                gl, &QOpenGLWidget::frameSwapped, this, [this, generation] {
+                    if (generation != m_revealGeneration || !m_revealPending) {
+                        return;
+                    }
+                    // 只认视频视图真正重绘过之后的帧交换，忽略窗口其他刷新
+                    // 触发的无效 frameSwapped。
+                    if (m_revealPainted) {
+                        finishTransitionReveal();
+                    }
+                });
+            // 视口被遮挡或窗口不可见时 frameSwapped 不会触发，超时兜底。
+            QTimer::singleShot(400, this, [this, generation] {
+                if (generation == m_revealGeneration && m_revealPending) {
+                    finishTransitionReveal();
+                }
+            });
+        } else {
+            // 软件视口直接同步重绘一帧实时画面，随后揭开冻结帧层。
+            m_view->viewport()->repaint();
+            finishTransitionReveal();
+        }
+#else
         layer->clearFrame();
         layer->hide();
         m_view->setUpdatesEnabled(true);
         m_view->viewport()->setUpdatesEnabled(true);
         m_view->update();
         updateVideoGeometry();
+#endif
     }
 }
+
+#ifdef Q_OS_WIN
+void VideoPreviewCard::finishTransitionReveal()
+{
+    m_revealPending = false;
+    m_revealPainted = false;
+    if (m_revealConnection) {
+        disconnect(m_revealConnection);
+        m_revealConnection = QMetaObject::Connection();
+    }
+    if (m_transitionFrozen || !m_freezeLayer) {
+        return;
+    }
+    static_cast<FreezeFrameLayer *>(m_freezeLayer)->clearFrame();
+    m_freezeLayer->hide();
+    if (m_view) {
+        m_view->update();
+    }
+    emit fullscreenRevealFinished();
+}
+#endif
 
 void VideoPreviewCard::updateVideoGeometry()
 {
