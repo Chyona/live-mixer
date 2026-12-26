@@ -72,6 +72,9 @@
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
+#ifdef Q_OS_WIN
+#include <QOpenGLWidget>
+#endif
 #include <QPainter>
 #include <QPainterPath>
 #include <QPolygonF>
@@ -927,6 +930,21 @@ MainWindow::MainWindow(QWidget *parent)
     buildPages();
     wireSignals();
     buildOverlays();
+#ifdef Q_OS_WIN
+    // Windows（Qt 6）在已显示的顶层窗口首次加入 OpenGL 子控件（视频预览的硬件加速
+    // 视口）时，会为了切换到 OpenGL 合成模式而销毁并重建原生窗口，表现为第一次
+    // 打开视频预览时主窗口先消失再出现（闪现）。在窗口显示前先创建一个隐藏的
+    // OpenGL 子控件，让原生窗口从创建起就处于 OpenGL 合成模式，后续加入预览视图
+    // 不再重建窗口。
+    // 显式要求软件渲染视口（排查兼容问题）时不做预热，保持纯软件路径。
+    if (!qEnvironmentVariableIsSet("LIVEMIX_SOFTWARE_VIDEO")) {
+        auto *glWarmup = new QOpenGLWidget(this);
+        glWarmup->setGeometry(0, 0, 1, 1);
+        glWarmup->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        glWarmup->setFocusPolicy(Qt::NoFocus);
+        glWarmup->hide();
+    }
+#endif
     createResizeHandles();
     refreshPrompts();
 

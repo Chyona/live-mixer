@@ -886,11 +886,10 @@ void VideoPreviewCard::setFullscreenTransitionFrozen(bool frozen)
             frame = m_endFrameImage;
         }
         if (frame.isNull()) {
-            if (auto *gl = qobject_cast<QOpenGLWidget *>(m_view->viewport())) {
-                frame = gl->grabFramebuffer();
-            } else {
-                frame = m_view->grab().toImage();
-            }
+            // 不直接抓取 OpenGL 视口的帧缓冲：QOpenGLWidget 还没画过视频帧时
+            // 抓帧会提前初始化它，令视频区域在透明主窗口上短暂露出桌面（闪现）。
+            // 统一用 QGraphicsView 的栅格渲染兜底，没有画面时即黑底静态帧。
+            frame = m_view->grab().toImage();
         }
         layer->setFrame(frame);
         layer->setGeometry(m_videoHost->rect());
