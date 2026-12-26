@@ -26,6 +26,7 @@ set(LIVEMIX_MOC_SERVICES
     ClipTaskRunner
     DraftDownloader
     DraftDownloadManager
+    UpdateService
     VideoExporter
     VideoExportManager
 )
@@ -220,7 +221,7 @@ add_executable(tst_livemix_update
 target_include_directories(tst_livemix_update PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_update PRIVATE
     Qt6::Core Qt6::Gui Qt6::Network Qt6::Widgets Qt6::Test)
-livemix_add_service_moc(tst_livemix_update BackendConnectivity)
+livemix_add_service_moc(tst_livemix_update BackendConnectivity UpdateService)
 
 add_executable(tst_livemix_remote_services
     tst_livemix_remote_services.cpp

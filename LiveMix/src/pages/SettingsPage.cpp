@@ -1168,6 +1168,23 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
     productLayout->addStretch(1);
     aboutNamesLayout->addWidget(productRow);
 
+    // 后台静默下载完成的新版本提示：准备好后显示，下次启动自动安装。
+    auto *updateReadyRow = new QWidget(aboutNames);
+    auto *updateReadyLayout = new QHBoxLayout(updateReadyRow);
+    updateReadyLayout->setContentsMargins(0, 2, 0, 0);
+    updateReadyLayout->setSpacing(6);
+    updateReadyLayout->addWidget(new StatusDotLine(Theme::Success, updateReadyRow), 0,
+                                 Qt::AlignVCenter);
+    m_updateReadyLabel = Ui::label(QString(), 11, 400, Theme::Success, updateReadyRow);
+    m_updateReadyLabel->setWordWrap(true);
+    updateReadyLayout->addWidget(m_updateReadyLabel, 1);
+    updateReadyRow->setVisible(false);
+    m_updateReadyRow = updateReadyRow;
+    aboutNamesLayout->addWidget(updateReadyRow);
+    refreshUpdateStatus();
+    connect(&UpdateService::instance(), &UpdateService::pendingUpdateChanged, this,
+            &SettingsPage::refreshUpdateStatus);
+
     auto *companyRow = new QWidget(aboutNames);
     auto *companyLayout = new QHBoxLayout(companyRow);
     companyLayout->setContentsMargins(0, 0, 0, 0);
@@ -1449,6 +1466,23 @@ SettingsPage::SettingsPage(ConfigStore *configStore, QWidget *parent)
     stack->setCurrentIndex(0);
     // 卡片占满页头之外的剩余高度，滚动交给右侧面板自己处理。
     bodyLayout()->addWidget(outer, 1);
+}
+
+void SettingsPage::refreshUpdateStatus()
+{
+    if (!m_updateReadyRow || !m_updateReadyLabel) {
+        return;
+    }
+    QString version = UpdateService::instance().pendingUpdateVersion();
+    if (version.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        version.remove(0, 1);
+    }
+    const bool ready = !version.isEmpty();
+    if (ready) {
+        m_updateReadyLabel->setText(
+            QStringLiteral("新版本 v%1 已准备好，下次启动时自动安装").arg(version));
+    }
+    m_updateReadyRow->setVisible(ready);
 }
 
 void SettingsPage::setPrompts(const QVector<PromptEntry> &prompts)

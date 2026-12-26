@@ -677,6 +677,20 @@ bool UpdateService::hasPendingUpdate() const
     return QFileInfo::exists(pendingUpdatePath());
 }
 
+QString UpdateService::pendingUpdateVersion() const
+{
+    PendingUpdate pending;
+    if (!readPendingUpdate(&pending)) {
+        return QString();
+    }
+    // 其他平台的残留包或已升级到的版本不应提示“新版本已准备好”。
+    if (pending.platform != currentPlatformKey()
+        || !isNewerVersion(pending.version, currentVersion())) {
+        return QString();
+    }
+    return pending.version;
+}
+
 bool UpdateService::installPendingUpdate()
 {
 #if !defined(Q_OS_WIN) && !defined(Q_OS_MACOS)
@@ -1139,6 +1153,7 @@ void UpdateService::promptManualDownload(const QString &version, QWidget *parent
     }
     if (clicked == skipButton) {
         discardPendingUpdateIfVersion(version);
+        emit pendingUpdateChanged();
     }
     Q_UNUSED(laterButton);
 }
@@ -1194,6 +1209,7 @@ void UpdateService::promptUpdate(const UpdateInfo &info, QWidget *parent)
             m_config->save();
         }
         discardPendingUpdateIfVersion(info.version);
+        emit pendingUpdateChanged();
     }
     Q_UNUSED(laterButton);
 }
@@ -1206,6 +1222,7 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
     // 手动下载优先：中止后台静默下载，并清理旧版本的待安装状态。
     cancelAutoDownload();
     removePendingUpdate(true);
+    emit pendingUpdateChanged();
 
     const QString updatesDir = updatesDirectory();
     QDir().mkpath(updatesDir);
@@ -1563,6 +1580,7 @@ void UpdateService::startAutoDownload(const UpdateInfo &info)
                 m_autoRetryCount = 0;
                 qInfo() << "Update package downloaded for version" << info.version
                         << "; it will be installed on next launch";
+                emit pendingUpdateChanged();
             });
 }
 
