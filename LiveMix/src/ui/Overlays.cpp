@@ -288,6 +288,9 @@ public:
         return content;
     }
 
+    // 卡片已直接改挂到其他父控件时只解除关联，不再把卡片临时变成顶层窗口。
+    void clearContent() { m_content = nullptr; }
+
 protected:
 #ifdef Q_OS_WIN
     bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override
@@ -1202,32 +1205,121 @@ void ModalOverlay::restoreCardToOverlay()
     }
     setFocus();
 #else
+    // macOS 等平台：退出动画结束时全屏窗口还停在弹窗原始位置，弹窗层在全屏
+    // 期间也一直保持可见。这里不再隐藏弹窗层重新抓取模糊背景（隐藏再显示会让
+    // 弹窗短暂消失再出现），也不在卡片呈现在主窗口前隐藏全屏窗口：
+    // 1. 卡片仍在全屏窗口内时切回普通弹窗布局与外观（视频继续由冻结帧层覆盖）；
+    // 2. 用“主窗口弹窗背景 + 卡片”生成与主窗口还原结果逐像素一致的交接快照，
+    //    让全屏窗口继续显示该快照；
+    // 3. 把卡片移回主窗口弹窗层并显示，等视频视图在新窗口呈现首帧实时画面后
+    //    再隐藏全屏窗口，并揭开冻结帧层，避免交接瞬间闪出空帧/背景跳变。
     if (win) {
-#ifdef LIVEMIX_PLATFORM_MACOS
-        MacWindowHelper::restoreWindowLevel(win);
-#endif
         auto *fs = static_cast<PreviewFullscreenWindow *>(win);
-        fs->takeContent();
         if (m_card) {
-            m_card->setParent(this);
-            m_card->hide();
+            m_pendingCollapse = false;
+            m_card->completeDeferredCollapse();
+            m_card->setFullscreenLookProgress(-1.0);
+            m_card->setFixedWidth(m_card->preferredWidth());
+            m_card->setMinimumHeight(0);
+            m_card->setMaximumHeight(QWIDGETSIZE_MAX);
+            if (m_card->layout()) {
+                m_card->layout()->activate();
+            }
+            m_card->adjustSize();
         }
-        win->hide();
-        win->deleteLater();
-    }
-    if (parentWidget()) {
-        setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
-    }
-    hide();
-    refreshBackdrop();
-    show();
-    raise();
-    if (m_card) {
-        finishPendingCollapse();
-        m_card->show();
-        m_card->raise();
+        if (parentWidget()) {
+            setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
+        }
+        QPixmap handoverShot;
+        if (m_card) {
+            const QSize cardSize = m_card->size();
+            const QPoint cardPos(qMax(0, (width() - cardSize.width()) / 2),
+                                 qMax(0, (height() - cardSize.height()) / 2));
+            const QRect cardGlobalRect(mapToGlobal(cardPos), cardSize);
+            // 对齐全屏窗口与主窗口弹窗最终位置/尺寸。
+            if (fs->geometry() != cardGlobalRect) {
+                fs->setGeometry(cardGlobalRect);
+            }
+            if (m_card->geometry() != fs->rect()) {
+                m_card->setGeometry(fs->rect());
+            }
+            m_card->repaint();
+            fs->repaint();
+            if (QWidget *host = parentWidget()) {
+                const QRect hostRect(host->mapFromGlobal(cardGlobalRect.topLeft()),
+                                     cardSize);
+                handoverShot = host->grab(hostRect);
+            }
+            if (!handoverShot.isNull() && handoverShot.deviceIndependentSize().toSize() == cardSize) {
+                QPainter painter(&handoverShot);
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                m_card->render(&painter, QPoint(0, 0));
+                painter.end();
+            } else {
+                handoverShot = fs->grab();
+            }
+        } else {
+            handoverShot = fs->grab();
+        }
+        // 全屏窗口改为显示交接快照：接下来把卡片移出窗口时画面保持不变。
+        fs->setSnapshot(handoverShot);
+        fs->repaint();
+        if (m_card) {
+            // 先隐藏并直接改挂到弹窗层，避免卡片临时变成顶层窗口闪现。
+            m_card->hide();
+            m_card->setParent(this);
+            fs->clearContent();
+            centerCard();
+            show();
+            raise();
+            m_card->show();
+            m_card->raise();
+            m_card->repaint();
+        } else {
+            fs->clearContent();
+            m_pendingCollapse = false;
+        }
+        QPointer<QWidget> guard(win);
+        auto fullscreenHidden = std::make_shared<bool>(false);
+        const auto hideFullscreenWindow = [this, guard, fullscreenHidden] {
+            if (*fullscreenHidden) {
+                return;
+            }
+            *fullscreenHidden = true;
+            if (guard) {
+                guard->hide();
+#ifdef LIVEMIX_PLATFORM_MACOS
+                MacWindowHelper::restoreWindowLevel(guard);
+#endif
+                guard->deleteLater();
+            }
+            setFocus();
+        };
+        if (m_card) {
+            // 全屏窗口继续用交接快照盖住主窗口，等卡片里的实时画面在主窗口
+            // 呈现完成后再隐藏：主窗口露出时视频区已经是可显示的画面，不会再
+            // 出现黑屏或透出桌面。
+            connect(
+                m_card, &ModalCard::fullscreenRevealFinished, this,
+                [hideFullscreenWindow] { hideFullscreenWindow(); },
+                Qt::QueuedConnection);
+            // 未能收到揭帧通知时兜底隐藏（略晚于卡片内部 400ms 揭帧超时）。
+            QTimer::singleShot(500, this,
+                               [hideFullscreenWindow] { hideFullscreenWindow(); });
+            m_card->setFullscreenTransitionFrozen(false);
+        } else {
+            hideFullscreenWindow();
+        }
     } else {
-        m_pendingCollapse = false;
+        if (parentWidget()) {
+            setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
+        }
+        if (m_card) {
+            finishPendingCollapse();
+            m_card->setFullscreenTransitionFrozen(false);
+        } else {
+            m_pendingCollapse = false;
+        }
     }
     setFocus();
 #endif
