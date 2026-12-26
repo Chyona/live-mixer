@@ -30,6 +30,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <functional>
+
 namespace {
 
 QPainterPath roundedRectPath(const QRectF &rect, qreal radius)
@@ -166,12 +168,26 @@ QPixmap blurredBackdrop(QWidget *host, const QSize &size)
 class PreviewFullscreenWindow : public QWidget
 {
 public:
-    explicit PreviewFullscreenWindow(QWidget *content)
+    // owner 仅在 Windows 使用：作为主窗口的附属工具窗口，不单独出现在任务栏
+    // 与 Alt+Tab 中，主窗口最小化时随之隐藏，更接近系统视频窗口的行为。
+    explicit PreviewFullscreenWindow(QWidget *content, QWidget *owner = nullptr)
+#ifdef Q_OS_WIN
+        : QWidget(owner)
+#else
         : QWidget(nullptr)
+#endif
         , m_content(content)
     {
+        Q_UNUSED(owner);
         setWindowTitle(QCoreApplication::applicationName());
-        setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+        Qt::WindowFlags flags =
+            Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint;
+#ifdef Q_OS_WIN
+        if (owner) {
+            flags |= Qt::Tool;
+        }
+#endif
+        setWindowFlags(flags);
         setAttribute(Qt::WA_OpaquePaintEvent, true);
         setAttribute(Qt::WA_NoSystemBackground, true);
         setFocusPolicy(Qt::StrongFocus);
@@ -181,6 +197,36 @@ public:
             m_content->show();
         }
     }
+
+    // 窗口显示后再接管卡片内容（Windows 在快照首帧绘制完成后调用）。
+    void setContent(QWidget *content)
+    {
+        if (!content) {
+            return;
+        }
+        m_content = content;
+        content->setParent(this);
+        content->setGeometry(rect());
+        content->show();
+        content->raise();
+    }
+
+    // 转场交接期间显示一帧静态快照（卡片区域当前画面），避免新窗口首帧或
+    // 旧窗口收尾时出现空白帧。
+    void setSnapshot(const QPixmap &snapshot)
+    {
+        m_snapshot = snapshot;
+        update();
+    }
+
+    void clearSnapshot()
+    {
+        m_snapshot = QPixmap();
+        update();
+    }
+
+    // 快照首帧绘制完成后触发一次。
+    std::function<void()> onFirstSnapshotPainted;
 
     QWidget *takeContent()
     {
@@ -205,10 +251,21 @@ protected:
     {
         QPainter painter(this);
         painter.fillRect(rect(), Qt::black);
+        if (m_snapshot.isNull()) {
+            return;
+        }
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        painter.drawPixmap(rect(), m_snapshot);
+        if (onFirstSnapshotPainted) {
+            auto callback = std::move(onFirstSnapshotPainted);
+            // 这一帧刷新到窗口后再回调，确保快照已经可见，再切换或迁移内容。
+            QTimer::singleShot(0, this, std::move(callback));
+        }
     }
 
 private:
     QPointer<QWidget> m_content;
+    QPixmap m_snapshot;
 };
 
 } // namespace
@@ -497,6 +554,7 @@ void ModalOverlay::showModal(ModalCard *card)
     hide();
     ++m_transitionGeneration;
     m_closeAfterFullscreenExit = false;
+    m_fullscreenHandoverPending = false;
     if (m_fullscreenWindow) {
         // 旧卡片仍在独立全屏窗口中：直接丢弃窗口和卡片（不再等待动画）。
         stopFullscreenAnimation();
@@ -578,16 +636,22 @@ void ModalOverlay::closeModal()
         return;
     }
     if (fullscreenOpen) {
-        // 全屏预览运行在独立顶层窗口里：先收起卡片并缩回原位置，
-        // 动画完成后再销毁窗口，避免动画期间隐藏窗口留下残影。
-        m_closeAfterFullscreenExit = true;
-        if (m_card && m_card->isExpanded()) {
-            m_card->setExpanded(false);
-        } else if (m_fullscreenPhase == FullscreenPhase::Entered
-                   || m_fullscreenPhase == FullscreenPhase::Entering) {
-            startFullscreenAnimation(false);
+        if (m_fullscreenHandoverPending) {
+            // Windows：全屏窗口还在等待首帧、卡片尚未迁移过去；放弃全屏窗口，
+            // 按普通弹窗流程关闭。
+            cancelFullscreenHandover();
+        } else {
+            // 全屏预览运行在独立顶层窗口里：先收起卡片并缩回原位置，
+            // 动画完成后再销毁窗口，避免动画期间隐藏窗口留下残影。
+            m_closeAfterFullscreenExit = true;
+            if (m_card && m_card->isExpanded()) {
+                m_card->setExpanded(false);
+            } else if (m_fullscreenPhase == FullscreenPhase::Entered
+                       || m_fullscreenPhase == FullscreenPhase::Entering) {
+                startFullscreenAnimation(false);
+            }
+            return;
         }
-        return;
     }
     if (m_card && m_card->isExpanded()) {
         m_card->setExpanded(false);
@@ -673,6 +737,9 @@ void ModalOverlay::applyExpandedState(bool expanded)
         m_pendingCollapse = false;
         m_closeAfterFullscreenExit = false;
         if (m_fullscreenWindow) {
+            if (m_fullscreenHandoverPending) {
+                return;
+            }
             // 退出动画途中重新进入全屏：从当前窗口几何反向放大回全屏。
             if (m_fullscreenPhase == FullscreenPhase::Exiting
                 || m_fullscreenPhase == FullscreenPhase::Entering) {
@@ -687,6 +754,13 @@ void ModalOverlay::applyExpandedState(bool expanded)
     // 收起：卡片仍在独立全屏窗口里时保持铺黑，等缩小动画结束后再还原
     // 卡片布局，避免动画过程中内容提前重排出现残影。
     if (m_fullscreenWindow) {
+        if (m_fullscreenHandoverPending) {
+            // Windows：全屏窗口还没画出首帧、卡片仍留在弹窗层里；放弃全屏窗口
+            // 并直接还原卡片布局。
+            cancelFullscreenHandover();
+            finishPendingCollapse();
+            return;
+        }
         m_pendingCollapse = true;
         m_card->beginDeferredCollapse();
         // 收起动画期间同样冻结画面，避免转场中持续刷新视频。
@@ -722,22 +796,38 @@ void ModalOverlay::enterFullscreen()
     // 放大动画期间冻结视频内容，显示当前帧静态画面，避免转场中持续重绘。
     m_card->setFullscreenTransitionFrozen(true);
 
+#ifdef Q_OS_WIN
+    // Windows：新顶层窗口首次显示需要几十毫秒；直接迁走卡片会让主窗口先露出
+    // 一块空白，看起来就是打开全屏时闪一下。先用卡片区域当前画面作为快照显示
+    // 新窗口，等快照画到屏幕上后再把卡片迁进去并开始放大动画。
+    auto *win = new PreviewFullscreenWindow(nullptr, window());
+    win->setSnapshot(grab(m_card->geometry()));
+    m_fullscreenWindow = win;
+    win->installEventFilter(this);
+    installFullscreenShortcuts(win);
+
+    win->setGeometry(startRect);
+    win->show();
+    win->raise();
+    m_fullscreenPhase = FullscreenPhase::Entering;
+    m_fullscreenHandoverPending = true;
+    const int generation = ++m_transitionGeneration;
+    win->onFirstSnapshotPainted = [this, win, generation] {
+        if (generation != m_transitionGeneration || m_fullscreenWindow != win
+            || !m_fullscreenHandoverPending || !m_card) {
+            return;
+        }
+        m_fullscreenHandoverPending = false;
+        auto *fs = static_cast<PreviewFullscreenWindow *>(win);
+        fs->setContent(m_card);
+        fs->clearSnapshot();
+        startFullscreenAnimation(true);
+    };
+#else
     auto *win = new PreviewFullscreenWindow(m_card);
     m_fullscreenWindow = win;
     win->installEventFilter(this);
-
-    auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), win);
-    esc->setContext(Qt::WindowShortcut);
-    connect(esc, &QShortcut::activated, this, [this] {
-        if (m_card && m_card->isExpanded()) {
-            m_card->setExpanded(false);
-            return;
-        }
-        closeModal();
-    });
-    auto *closeShortcut = new QShortcut(QKeySequence::Close, win);
-    closeShortcut->setContext(Qt::WindowShortcut);
-    connect(closeShortcut, &QShortcut::activated, this, &ModalOverlay::closeModal);
+    installFullscreenShortcuts(win);
 
     // 先以卡片原位置显示窗口，再不做系统全屏，直接用窗口几何动画放大到整屏。
     win->setGeometry(startRect);
@@ -747,6 +837,41 @@ void ModalOverlay::enterFullscreen()
     MacWindowHelper::prepareCoverFullscreen(win);
 #endif
     startFullscreenAnimation(true);
+#endif
+}
+
+void ModalOverlay::installFullscreenShortcuts(QWidget *window)
+{
+    auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), window);
+    esc->setContext(Qt::WindowShortcut);
+    connect(esc, &QShortcut::activated, this, [this] {
+        if (m_card && m_card->isExpanded()) {
+            m_card->setExpanded(false);
+            return;
+        }
+        closeModal();
+    });
+    auto *closeShortcut = new QShortcut(QKeySequence::Close, window);
+    closeShortcut->setContext(Qt::WindowShortcut);
+    connect(closeShortcut, &QShortcut::activated, this, &ModalOverlay::closeModal);
+}
+
+void ModalOverlay::cancelFullscreenHandover()
+{
+    if (!m_fullscreenHandoverPending) {
+        return;
+    }
+    m_fullscreenHandoverPending = false;
+    ++m_transitionGeneration;
+    stopFullscreenAnimation();
+    QWidget *win = m_fullscreenWindow;
+    m_fullscreenWindow = nullptr;
+    m_fullscreenPhase = FullscreenPhase::None;
+    if (win) {
+        win->removeEventFilter(this);
+        win->hide();
+        win->deleteLater();
+    }
 }
 
 void ModalOverlay::startFullscreenAnimation(bool entering)
@@ -856,6 +981,55 @@ void ModalOverlay::restoreCardToOverlay()
     QWidget *win = m_fullscreenWindow;
     m_fullscreenWindow = nullptr;
     m_fullscreenPhase = FullscreenPhase::None;
+    m_fullscreenHandoverPending = false;
+#ifdef Q_OS_WIN
+    // Windows：弹窗层在全屏期间一直保持可见，这里不再隐藏弹窗层重新抓取模糊
+    // 背景（隐藏再显示会让弹窗短暂消失再出现）；还原卡片后让全屏窗口保留
+    // 缩回动画结束时的画面，等主窗口完成绘制后再隐藏，避免出现空白帧。
+    if (win) {
+        auto *fs = static_cast<PreviewFullscreenWindow *>(win);
+        // 先抓取缩回动画结束时全屏窗口的画面（此时视频仍由冻结图层覆盖），
+        // 还原后继续显示这帧快照直到主窗口绘制完成，避免交接时露出空白。
+        const QPixmap handoverShot = fs->grab();
+        fs->takeContent();
+        if (m_card) {
+            m_card->setParent(this);
+            m_card->hide();
+        }
+        if (parentWidget()) {
+            setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
+        }
+        if (m_card) {
+            finishPendingCollapse();
+            show();
+            raise();
+            m_card->show();
+            m_card->raise();
+            m_card->repaint();
+            fs->setSnapshot(handoverShot);
+            fs->repaint();
+        } else {
+            m_pendingCollapse = false;
+        }
+        QPointer<QWidget> guard(win);
+        QTimer::singleShot(32, this, [guard] {
+            if (guard) {
+                guard->hide();
+                guard->deleteLater();
+            }
+        });
+    } else {
+        if (parentWidget()) {
+            setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
+        }
+        if (m_card) {
+            finishPendingCollapse();
+        } else {
+            m_pendingCollapse = false;
+        }
+    }
+    setFocus();
+#else
     if (win) {
 #ifdef LIVEMIX_PLATFORM_MACOS
         MacWindowHelper::restoreWindowLevel(win);
@@ -884,6 +1058,7 @@ void ModalOverlay::restoreCardToOverlay()
         m_pendingCollapse = false;
     }
     setFocus();
+#endif
 }
 
 void ModalOverlay::finalizeClose()
@@ -891,10 +1066,21 @@ void ModalOverlay::finalizeClose()
     m_closeAfterFullscreenExit = false;
     m_pendingCollapse = false;
     m_fullscreenPhase = FullscreenPhase::None;
+    m_fullscreenHandoverPending = false;
     ++m_transitionGeneration;
     stopFullscreenAnimation();
     QWidget *win = m_fullscreenWindow;
     m_fullscreenWindow = nullptr;
+#ifdef Q_OS_WIN
+    if (win) {
+        // Windows：先隐藏弹窗层并让主窗口完成页面重绘，再隐藏全屏窗口，
+        // 避免关闭全屏预览时闪出一帧弹窗层的静态背景。
+        hide();
+        if (QWidget *host = parentWidget()) {
+            host->repaint();
+        }
+    }
+#endif
     if (win) {
 #ifdef LIVEMIX_PLATFORM_MACOS
         MacWindowHelper::restoreWindowLevel(win);
