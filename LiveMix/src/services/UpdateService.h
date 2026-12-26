@@ -20,6 +20,8 @@ class QWidget;
 // 用户手动检查时仍沿用原有交互：确认后显示进度下载并立即安装。
 class UpdateService : public QObject
 {
+    Q_OBJECT
+
 public:
     struct UpdateInfo
     {
@@ -35,6 +37,8 @@ public:
 
     // 是否存在已下载完成、等待下次启动安装的更新包。
     bool hasPendingUpdate() const;
+    // 已下载完成、等待下次启动安装的更新版本号；无有效待安装更新时返回空串。
+    QString pendingUpdateVersion() const;
     // 启动时静默安装本地待安装更新包。返回 true 表示安装程序/升级脚本已启动，
     // 调用方应立即退出当前进程，由安装器替换应用并启动新版本；
     // 返回 false 表示无需安装或本次安装未能启动，调用方继续正常启动当前版本。
@@ -42,6 +46,10 @@ public:
 
     // userInitiated=true 时无论是否最新都会给出弹窗反馈，并保持手动确认升级流程。
     void check(bool userInitiated, QWidget *parent = nullptr);
+
+signals:
+    // 待安装更新状态变化（后台下载完成、清除或跳过版本）时发出。
+    void pendingUpdateChanged();
 
 private:
     enum class InstallOutcome

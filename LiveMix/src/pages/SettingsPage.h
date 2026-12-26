@@ -9,6 +9,7 @@
 
 class ConfigStore;
 class InputField;
+class QLabel;
 class QNetworkAccessManager;
 class QWidget;
 class SelectBox;
@@ -32,9 +33,14 @@ signals:
     void settingsSaved();
 
 private:
+    // 按 UpdateService 的待安装更新状态刷新「关于」中的新版本已准备好提示。
+    void refreshUpdateStatus();
+
     ConfigStore *m_config = nullptr;
     QNetworkAccessManager *m_network = nullptr;
     QWidget *m_serviceWarning = nullptr;
+    QWidget *m_updateReadyRow = nullptr;
+    QLabel *m_updateReadyLabel = nullptr;
     SelectBox *m_promptSelect = nullptr;
     InputField *m_draftInput = nullptr;
     // 切换左侧导航与右侧面板；保存为回调以便按索引跳转。

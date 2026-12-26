@@ -21,6 +21,7 @@
 #include <QNetworkRequest>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QSignalSpy>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QTemporaryDir>
@@ -371,12 +372,20 @@ void TestLiveMixUpdate::autoDownloadSuccessPersistsPendingUpdate()
                     QStringLiteral("修复若干问题"));
     const int latestBefore = latestCount();
     const int downloadBefore = downloadCount();
+    QVERIFY(UpdateService::instance().pendingUpdateVersion().isEmpty());
+    QSignalSpy pendingSpy(&UpdateService::instance(),
+                          &UpdateService::pendingUpdateChanged);
 
     UpdateService::instance().check(false, nullptr);
     QVERIFY(waitForCondition([&] { return downloadCount() == downloadBefore + 1; }));
     QVERIFY(waitForCondition([] { return QFileInfo::exists(pendingUpdatePath()); }));
     QVERIFY(waitForCondition([] { return partFiles().isEmpty(); }));
     QVERIFY(UpdateService::instance().hasPendingUpdate());
+    // 新版本准备好后暴露版本号并发出状态变化信号，供设置页「关于」展示提示。
+    QVERIFY(waitForCondition([] {
+        return UpdateService::instance().pendingUpdateVersion() == QStringLiteral("2.2.0");
+    }));
+    QVERIFY(pendingSpy.count() >= 1);
 
     // 版本检查请求携带设备指纹，且走回环 mock。
     const QJsonObject latestRecord = latestRequestRecord();
