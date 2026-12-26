@@ -114,6 +114,8 @@ qt_add_executable(LiveMixStudio
     src/core/NotificationSound.cpp
     src/core/ServiceEndpoints.h
     src/core/ServiceEndpoints.cpp
+    src/core/SingleInstance.h
+    src/core/SingleInstance.cpp
 
     src/api/AsrClient.h
     src/api/AsrClient.cpp

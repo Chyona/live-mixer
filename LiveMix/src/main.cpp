@@ -4,6 +4,7 @@
 #include "core/AppConfig.h"
 #include "core/CrashHandler.h"
 #include "core/Logger.h"
+#include "core/SingleInstance.h"
 #include "oral/OralAdmissionsCli.h"
 #include "services/TelemetryService.h"
 #include "services/UpdateService.h"
@@ -21,6 +22,8 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QTimer>
+
+#include <memory>
 
 namespace {
 
@@ -165,6 +168,21 @@ int main(int argc, char *argv[])
         qInfo() << "Development build detected; auto-update disabled";
     }
 
+    // 单实例保护：正常启动只允许一个主进程；重复启动时通知已有实例把窗口带到前台，
+    // 当前进程直接退出。无界面验收 CLI（前面已返回）与开发预览/截图模式不参与限制，
+    // 避免阻塞测试脚本。开发构建与正式安装版本使用不同分组，方便本地调试。
+    std::unique_ptr<SingleInstanceGuard> singleInstance;
+    if (!previewMode) {
+        singleInstance = std::make_unique<SingleInstanceGuard>();
+        const QString instanceKey = developmentBuild ? QStringLiteral("livemix-studio-dev")
+                                                     : QStringLiteral("livemix-studio");
+        if (singleInstance->acquire(instanceKey) == SingleInstance::Result::Secondary) {
+            qInfo() << "Another LiveMix Studio instance is already running;"
+                       " activation requested, exiting";
+            return 0;
+        }
+    }
+
     // 上次启动时已在后台下载好的更新包：在创建主窗口前静默安装并退出当前进程，
     // 由安装器/升级脚本替换应用后启动新版本；开发预览模式与开发构建跳过以免
     // 误替换或切到旧的已安装版本。
@@ -179,6 +197,9 @@ int main(int argc, char *argv[])
     }
 
     MainWindow window;
+    if (singleInstance && singleInstance->isPrimary()) {
+        singleInstance->setActivationHandler([&window] { window.bringToFront(); });
+    }
     window.initializeBackgroundServices(!previewMode && !developmentBuild);
     window.setPreviewLocalFile(parser.value(localFileOption));
     if (parser.isSet(pageOption)) {
