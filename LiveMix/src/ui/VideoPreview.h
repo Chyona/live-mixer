@@ -65,23 +65,19 @@ private:
     void discardPreloadPlayer();
     void verifyFullPreviewPosition(int attempt);
     void updateVideoGeometry();
-#ifdef Q_OS_WIN
     // 解除全屏转场冻结后，等视频视图画出并呈现首帧实时画面再隐藏冻结帧层。
     void finishTransitionReveal();
-#endif
 
     QMediaPlayer *m_player = nullptr;
     QAudioOutput *m_audio = nullptr;
     QWidget *m_videoHost = nullptr;
     QWidget *m_freezeLayer = nullptr;   // 全屏转场期间覆盖视频区的静态帧层
     bool m_transitionFrozen = false;
-#ifdef Q_OS_WIN
     // 解除冻结后等待视频视图呈现一帧实时画面的状态。
     bool m_revealPending = false;
     bool m_revealPainted = false;
     int m_revealGeneration = 0;
     QMetaObject::Connection m_revealConnection;
-#endif
     GlyphButton *m_expandButton = nullptr;
     // 全屏时「退出全屏」按钮的按下跟踪（松手后延迟触发，与 Esc 路径保持一致）。
     bool m_expandButtonPressed = false;
