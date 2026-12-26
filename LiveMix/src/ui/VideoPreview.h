@@ -65,12 +65,23 @@ private:
     void discardPreloadPlayer();
     void verifyFullPreviewPosition(int attempt);
     void updateVideoGeometry();
+#ifdef Q_OS_WIN
+    // 解除全屏转场冻结后，等视频视图画出并呈现首帧实时画面再隐藏冻结帧层。
+    void finishTransitionReveal();
+#endif
 
     QMediaPlayer *m_player = nullptr;
     QAudioOutput *m_audio = nullptr;
     QWidget *m_videoHost = nullptr;
     QWidget *m_freezeLayer = nullptr;   // 全屏转场期间覆盖视频区的静态帧层
     bool m_transitionFrozen = false;
+#ifdef Q_OS_WIN
+    // 解除冻结后等待视频视图呈现一帧实时画面的状态。
+    bool m_revealPending = false;
+    bool m_revealPainted = false;
+    int m_revealGeneration = 0;
+    QMetaObject::Connection m_revealConnection;
+#endif
     GlyphButton *m_expandButton = nullptr;
     // 完整预览在后台预加载到的第二个播放器；切换时直接交换输出，避免换源卡顿。
     QMediaPlayer *m_preloadPlayer = nullptr;

@@ -42,10 +42,15 @@ public:
     // 全屏窗口原生进入/退出动画期间冻结内容刷新（视频预览显示静态帧），
     // 避免转场动画期间持续绘制导致掉帧和系统快照不一致。
     virtual void setFullscreenTransitionFrozen(bool frozen);
+    // Windows 全屏转场期间逐帧指定卡片外观进度（1 全屏铺黑 … 0 普通弹窗圆角卡片），
+    // 使转场首尾与静止状态外观一致；传入负数恢复由展开状态自动决定。
+    void setFullscreenLookProgress(qreal progress);
 
 signals:
     void closeRequested();
     void expandedChanged(bool expanded);
+    // Windows 退出全屏交接：卡片实时画面已在主窗口呈现，可隐藏全屏窗口。
+    void fullscreenRevealFinished();
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -64,6 +69,8 @@ private:
     bool m_collapsePending = false;
     // 模态层要求等待全屏窗口退出原生全屏后再应用收起布局。
     bool m_deferredCollapse = false;
+    // 全屏转场外观进度覆盖值（0~1）；负数时由展开状态自动决定。
+    qreal m_fullscreenLookOverride = -1.0;
 };
 
 // 图片素材的应用内预览：等比适配弹窗，并在底栏显示尺寸与体积。

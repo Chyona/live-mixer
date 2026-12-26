@@ -17,6 +17,9 @@
 #include <QLayout>
 #include <QLineEdit>
 #include <QMouseEvent>
+#ifdef Q_OS_WIN
+#include <QOpenGLWidget>
+#endif
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -30,6 +33,8 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <memory>
 
 namespace {
 
@@ -206,6 +211,11 @@ public:
         if (owner) {
             flags |= Qt::Tool;
         }
+        // Windows：全屏预览窗口不参与激活（WS_EX_NOACTIVATE）。否则点击全屏窗口内
+        // 的「退出全屏」按钮或双击视频时，系统会先激活这个无边框全屏窗口、令主窗口
+        // 失活，退出时再切回主窗口，触发系统全屏切换合成导致整屏闪一下；保持主窗口
+        // 一直是活动窗口，与 Esc 退出路径一致，就不会闪屏。
+        flags |= Qt::WindowDoesNotAcceptFocus;
 #endif
         setWindowFlags(flags);
         setAttribute(Qt::WA_OpaquePaintEvent, true);
@@ -216,6 +226,18 @@ public:
             m_content->setGeometry(rect());
             m_content->show();
         }
+#ifdef Q_OS_WIN
+        // 与主窗口一致：窗口创建时就带有 OpenGL 子控件，从创建起保持 OpenGL
+        // 合成模式；退出全屏交接时卡片移出本窗口不会因合成模式切换而重建原生
+        // 窗口，避免窗口收尾画面闪出空白或桌面。
+        if (!qEnvironmentVariableIsSet("LIVEMIX_SOFTWARE_VIDEO")) {
+            auto *glWarmup = new QOpenGLWidget(this);
+            glWarmup->setGeometry(0, 0, 1, 1);
+            glWarmup->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            glWarmup->setFocusPolicy(Qt::NoFocus);
+            glWarmup->hide();
+        }
+#endif
     }
 
     // 转场交接期间显示一帧静态快照（整屏画面），避免新窗口首帧或旧窗口收尾
@@ -408,24 +430,49 @@ void ModalCard::setFullscreenTransitionFrozen(bool)
 {
 }
 
+void ModalCard::setFullscreenLookProgress(qreal progress)
+{
+    const qreal next = progress < 0.0 ? -1.0 : qBound<qreal>(0.0, progress, 1.0);
+    if (next == m_fullscreenLookOverride) {
+        return;
+    }
+    m_fullscreenLookOverride = next;
+    update();
+}
+
 void ModalCard::expansionChanged(bool)
 {
 }
 
 void ModalCard::paintEvent(QPaintEvent *)
 {
+    // look = 1：全屏预览外观，整块铺黑与视频黑边融为一体，不留圆角与边框；
+    // look = 0：普通弹窗外观（圆角卡片与描边）。默认跟随展开状态，Windows 全屏
+    // 转场期间由动画逐帧驱动，让转场起点/终点与卡片静止时的外观完全一致。
+    qreal look = m_fullscreenLookOverride;
+    if (look < 0.0) {
+        look = (m_expanded || (m_collapsePending && m_deferredCollapse)) ? 1.0 : 0.0;
+    }
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    if (m_expanded || (m_collapsePending && m_deferredCollapse)) {
-        // 全屏预览（包括等待全屏窗口退出动画期间）：整块铺黑与视频
-        // 黑边融为一体，不留圆角与边框。
+    if (look >= 1.0) {
         painter.fillRect(rect(), Qt::black);
         return;
     }
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    const qreal modal = 1.0 - look;
     const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-    painter.setPen(QPen(Theme::BorderStrong, 1.0));
-    painter.setBrush(Theme::Surface1);
-    painter.drawPath(roundedRectPath(r, Theme::windowCornerRadius()));
+    const QColor fill = QColor::fromRgbF(Theme::Surface1.redF() * modal,
+                                         Theme::Surface1.greenF() * modal,
+                                         Theme::Surface1.blueF() * modal);
+    QColor border = Theme::BorderStrong;
+    border.setAlphaF(border.alphaF() * modal);
+    if (border.alpha() > 0) {
+        painter.setPen(QPen(border, 1.0));
+    } else {
+        painter.setPen(Qt::NoPen);
+    }
+    painter.setBrush(fill);
+    painter.drawPath(roundedRectPath(r, Theme::windowCornerRadius() * modal));
 }
 
 // -----------------------------------------------------------------------------
@@ -812,6 +859,9 @@ void ModalOverlay::enterFullscreen()
     win->setGeometry(endRect);
     m_card->setGeometry(
         QRect(startRect.topLeft() - endRect.topLeft(), startRect.size()));
+    // 首帧保持普通弹窗外观，与进入全屏前屏幕上的卡片一致，再由放大动画
+    // 逐帧过渡到全屏铺黑。
+    m_card->setFullscreenLookProgress(0.0);
     m_card->show();
     m_card->raise();
     m_fullscreenPhase = FullscreenPhase::Entering;
@@ -875,6 +925,13 @@ void ModalOverlay::startFullscreenAnimation(bool entering)
         m_fullscreenStartRect.size());
     const QRect current = m_card->geometry();
     const QRect target = entering ? fullLocal : startLocal;
+    // 卡片外观随缩放进度在「普通弹窗」与「全屏铺黑」之间过渡：放大时从弹窗
+    // 外观开始，缩回时以弹窗外观收尾，转场首尾与静止状态完整衔接。
+    const auto lookForWidth = [startLocal, fullLocal](int width) {
+        const qreal span = qMax(1, fullLocal.width() - startLocal.width());
+        return qBound<qreal>(0.0, qreal(width - startLocal.width()) / span, 1.0);
+    };
+    m_card->setFullscreenLookProgress(lookForWidth(current.width()));
 #else
     const QRect current = m_fullscreenWindow->geometry();
     const QRect target = entering ? m_fullscreenEndRect : m_fullscreenStartRect;
@@ -909,11 +966,12 @@ void ModalOverlay::startFullscreenAnimation(bool entering)
     m_fullscreenAnimation = animation;
 #ifdef Q_OS_WIN
     // Windows：卡片尺寸每变一帧都同步完成内部布局（视频区、冻结帧层等），
-    // 避免子控件仍按上一帧位置绘制导致画面错位。
+    // 避免子控件仍按上一帧位置绘制导致画面错位，并同步更新卡片外观进度。
     connect(animation, &QPropertyAnimation::valueChanged, this,
-            [this](const QVariant &) {
+            [this, lookForWidth](const QVariant &) {
                 if (m_card) {
                     activateLayoutsRecursively(m_card);
+                    m_card->setFullscreenLookProgress(lookForWidth(m_card->width()));
                 }
             });
 #endif
@@ -929,6 +987,15 @@ void ModalOverlay::startFullscreenAnimation(bool entering)
                 } else {
                     completeExitFullscreen();
                 }
+#ifdef Q_OS_WIN
+                if (m_card && m_fullscreenPhase != FullscreenPhase::Entering
+                    && m_fullscreenPhase != FullscreenPhase::Exiting) {
+                    // 转场真正结束：恢复由展开状态决定外观（应为与转场终点一致的
+                    // 全屏铺黑或普通弹窗外观）；若已反向开始新动画，则保留其按当前
+                    // 几何设置的进度，避免外观跳变。
+                    m_card->setFullscreenLookProgress(-1.0);
+                }
+#endif
             });
     animation->start();
 }
@@ -988,46 +1055,96 @@ void ModalOverlay::restoreCardToOverlay()
     m_fullscreenPhase = FullscreenPhase::None;
 #ifdef Q_OS_WIN
     // Windows：弹窗层在全屏期间一直保持可见，这里不再隐藏弹窗层重新抓取模糊
-    // 背景（隐藏再显示会让弹窗短暂消失再出现）；还原卡片后让全屏窗口保留
-    // 缩回动画结束时的画面，等主窗口完成绘制后再隐藏，避免出现空白帧。
+    // 背景（隐藏再显示会让弹窗短暂消失再出现）。退出动画结束时卡片刚好缩回
+    // 弹窗原始位置：先把卡片切回普通弹窗布局与外观（该位置下展开态与弹窗态
+    // 的内容尺寸一致，不会产生位置跳变），再抓取整屏交接快照，让全屏窗口的
+    // 收尾画面与主窗口还原出的弹窗完全一致；视频继续由冻结帧层覆盖，等主窗口
+    // 卡片显示并隐藏全屏窗口后再恢复实时画面，避免交接瞬间样式跳变或 OpenGL
+    // 视口闪出空白帧。
     if (win) {
         auto *fs = static_cast<PreviewFullscreenWindow *>(win);
-        // 先抓取缩回动画结束时全屏窗口的画面（此时视频仍由冻结图层覆盖），
-        // 还原后继续显示这帧快照直到主窗口绘制完成，避免交接时露出空白。
-        const QPixmap handoverShot = fs->grab();
-        fs->takeContent();
         if (m_card) {
-            m_card->setParent(this);
-            m_card->hide();
+            m_pendingCollapse = false;
+            m_card->completeDeferredCollapse();
+            m_card->setFullscreenLookProgress(-1.0);
+            m_card->setFixedWidth(m_card->preferredWidth());
+            m_card->setMinimumHeight(0);
+            m_card->setMaximumHeight(QWIDGETSIZE_MAX);
+            if (m_card->layout()) {
+                m_card->layout()->activate();
+            }
+            m_card->adjustSize();
         }
         if (parentWidget()) {
             setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
         }
+        QPixmap handoverShot;
         if (m_card) {
-            finishPendingCollapse();
+            // 卡片仍在全屏窗口内：把它摆到与主窗口弹窗居中后完全相同的位置，
+            // 保证全屏窗口收尾画面与主窗口显示出的弹窗逐像素对齐。
+            const QSize cardSize = m_card->size();
+            const QPoint cardPos(qMax(0, (width() - cardSize.width()) / 2),
+                                 qMax(0, (height() - cardSize.height()) / 2));
+            const QPoint fsOrigin = fs->mapToGlobal(QPoint(0, 0));
+            m_card->setGeometry(QRect(mapToGlobal(cardPos) - fsOrigin, cardSize));
+            m_card->repaint();
+            fs->repaint();
+        }
+        handoverShot = fs->grab();
+        // 全屏窗口改为显示整屏交接快照：接下来把卡片移出窗口时画面保持不变。
+        fs->setSnapshot(handoverShot);
+        fs->repaint();
+        if (m_card) {
+            // 先隐藏再移出全屏窗口，避免可见卡片被改成无父级顶层窗口而闪现。
+            m_card->hide();
+        }
+        fs->takeContent();
+        if (m_card) {
+            m_card->setParent(this);
+            centerCard();
             show();
             raise();
             m_card->show();
             m_card->raise();
             m_card->repaint();
-            fs->setSnapshot(handoverShot);
-            fs->repaint();
         } else {
             m_pendingCollapse = false;
         }
         QPointer<QWidget> guard(win);
-        QTimer::singleShot(32, this, [guard] {
+        auto fullscreenHidden = std::make_shared<bool>(false);
+        const auto hideFullscreenWindow = [this, guard, fullscreenHidden] {
+            if (*fullscreenHidden) {
+                return;
+            }
+            *fullscreenHidden = true;
             if (guard) {
                 guard->hide();
                 guard->deleteLater();
             }
-        });
+            setFocus();
+        };
+        if (m_card) {
+            // 全屏窗口继续用整屏快照盖住主窗口，等卡片里的实时画面在主窗口
+            // 呈现完成后再隐藏：主窗口露出时视频区已经是可显示的画面，不会再
+            // 出现黑屏或透出桌面。
+            connect(
+                m_card, &ModalCard::fullscreenRevealFinished, this,
+                [hideFullscreenWindow] { hideFullscreenWindow(); },
+                Qt::QueuedConnection);
+            // 未能收到揭帧通知时兜底隐藏（略晚于卡片内部 400ms 揭帧超时）。
+            QTimer::singleShot(500, this,
+                               [hideFullscreenWindow] { hideFullscreenWindow(); });
+            m_card->setFullscreenTransitionFrozen(false);
+        } else {
+            hideFullscreenWindow();
+        }
     } else {
         if (parentWidget()) {
             setGeometry(parentWidget()->rect().adjusted(1, 1, -1, -1));
         }
         if (m_card) {
             finishPendingCollapse();
+            m_card->setFullscreenTransitionFrozen(false);
         } else {
             m_pendingCollapse = false;
         }
