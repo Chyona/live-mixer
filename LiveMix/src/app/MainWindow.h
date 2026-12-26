@@ -72,7 +72,7 @@ private:
     void buildPages();
     void wireSignals();
     void buildOverlays();
-    // preserveScroll：保留目标页面当前滚动位置（例如从结果页返回视频库），
+    // preserveScroll：保留目标页面当前浏览位置（例如返回视频库），
     // 普通导航仍回到页面顶部。
     void navigateToPage(const QString &pageId, bool preserveScroll);
     void createResizeHandles();
@@ -88,7 +88,7 @@ private:
     // 批量导入本地视频（页面拖放与弹窗多选）：异步探测并逐个入库，结束后统一刷新。
     void importLocalVideos(const QStringList &filePaths,
                            const QString &note = QString());
-    // preserveScroll：刷新后恢复视频库滚动位置；进入页面时传 false 回到顶部。
+    // preserveScroll：刷新后按锚点卡片恢复视频库浏览位置；需要回到顶部时传 false。
     void refreshMaterialLibrary(bool preserveScroll = true);
     void openResultsForSource(qint64 sourceId);
     void refreshResults();

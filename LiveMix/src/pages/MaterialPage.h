@@ -5,6 +5,7 @@
 #include "../ui/WindowChrome.h"
 
 #include <QHash>
+#include <QPair>
 #include <QVector>
 
 class QDragEnterEvent;
@@ -23,7 +24,7 @@ class MaterialPage : public Page
 public:
     explicit MaterialPage(QWidget *parent = nullptr);
 
-    // preserveScroll：重建卡片后恢复滚动位置；进入页面等需要回到顶部时传 false。
+    // preserveScroll：更新卡片后按锚定卡片恢复浏览位置；需要回到顶部时传 false。
     void setSources(const QVector<MediaSource> &sources, bool preserveScroll = true);
     // 每个源视频的活跃任务摘要：原地更新已有卡片的状态区与主操作，
     // 不重建卡片以避免封面重新加载和滚动位置跳动。
@@ -35,8 +36,11 @@ public:
     void updateRecordingProgress(qint64 sourceId, qint64 durationMs);
     void updateDownloadProgress(qint64 sourceId, qint64 receivedBytes, qint64 totalBytes);
     void updateDownloadStatus(qint64 sourceId, const QString &text);
-    // 把视频库滚动到指定素材卡片，便于用户查看刚开始的录制/下载。
-    void revealSource(qint64 sourceId);
+    // 把视频库定位到指定素材卡片并短暂高亮，便于查看刚开始的录制/下载，
+    // 或从成片结果页返回时直接找到来源视频。
+    void revealSource(qint64 sourceId, bool highlight = true);
+    // 放弃待执行的定位并回到顶部（侧栏重复点击当前页时使用）。
+    void resetView();
     // 批量导入进度：total <= 0 表示隐藏；导入期间页面暂不接受新的拖放。
     void setImportProgress(int finished, int total);
     bool importInProgress() const { return m_importInProgress; }
@@ -68,9 +72,23 @@ private:
         QString title;
     };
 
-    void rebuildCards(bool preserveScroll = true);
-    // 重建后布局尚未生效，延迟到下一轮事件循环再恢复滚动条数值。
-    void scheduleScrollRestore(int scrollValue);
+    struct ViewAnchor
+    {
+        qint64 sourceId = -1;
+        int offset = 0;
+        int scrollValue = 0;
+    };
+
+    // 按 diff 增量同步卡片：保留未变化的卡片实例，只重建结构变化的卡片，
+    // 避免整页重建造成的封面重新加载、焦点丢失和滚动跳动。
+    void syncCards(bool preserveScroll);
+    // 记录视口顶部第一张可见卡片及其相对偏移，列表上方增删条目后仍能定位到同一张卡片。
+    ViewAnchor captureViewAnchor() const;
+    // 布局生效后再恢复浏览位置，并把显式定位的目标卡片滚入视口并高亮。
+    void schedulePositionRestore();
+    void applyPendingPosition();
+    // 设置当前选中的源视频卡片（-1 表示取消选中）；选中高亮会持续保留。
+    void setSelectedSource(qint64 sourceId);
     void applyFilter();
     void updateDropPrompt(const QStringList &paths);
 
@@ -83,7 +101,18 @@ private:
     QVector<PendingSource> m_pendingSources;
     QHash<qint64, SourceActiveTask> m_activeTasks;
     QHash<qint64, QWidget *> m_cards;
+    QHash<qint64, QWidget *> m_pendingCards;
+    // 卡片结构签名：决定卡片构造参数；草稿数与任务状态可原地更新，不参与签名。
+    QHash<qint64, QString> m_cardSignatures;
+    QHash<qint64, QString> m_pendingSignatures;
+    QVector<QPair<bool, qint64>> m_cardOrder;
     QString m_filter;
     int m_scrollRestoreGeneration = 0;
+    int m_restoreScrollValue = 0;
+    qint64 m_restoreSourceId = -1;
+    int m_restoreOffset = 0;
+    qint64 m_pendingRevealSourceId = -1;
+    bool m_pendingRevealHighlight = false;
+    qint64 m_selectedSourceId = -1;
     bool m_importInProgress = false;
 };

@@ -1771,8 +1771,8 @@ void MainWindow::wireSignals()
             });
 
     connect(m_results, &ResultsPage::backRequested, this, [this] {
-        // 从结果页返回时保留视频库进入前的滚动位置，直播素材较多时可直接回到原卡片。
-        navigateToPage(QStringLiteral("material"), true);
+        // 与侧栏「源视频库」入口保持一致：恢复离开前的视图并定位到当前源视频卡片。
+        navigateTo(QStringLiteral("material"));
     });
     connect(m_results, &ResultsPage::restartRequested, this, [this] {
         openStartPipeline(m_resultsSourceId >= 0 ? m_resultsSourceId : m_lastSourceId);
@@ -1919,6 +1919,23 @@ void MainWindow::buildOverlays()
 
 void MainWindow::navigateTo(const QString &pageId)
 {
+    if (pageId == QLatin1String("material") && m_stack && m_material) {
+        if (m_stack->currentWidget() == m_material) {
+            // 已停留在源视频库时再次点侧栏入口：回到顶部并取消待执行的定位。
+            m_material->resetView();
+            return;
+        }
+        const bool fromResults = m_results && m_stack->currentWidget() == m_results;
+        const qint64 focusSourceId =
+            fromResults && m_resultsSourceId >= 0 ? m_resultsSourceId : -1;
+        // 视频库按离开前的锚点卡片恢复浏览位置；从成片结果页返回时（无论点
+        // 「返回视频库」还是侧栏「源视频库」）再定位并高亮当前源视频卡片。
+        navigateToPage(QStringLiteral("material"), true);
+        if (focusSourceId >= 0) {
+            m_material->revealSource(focusSourceId);
+        }
+        return;
+    }
     navigateToPage(pageId, false);
 }
 
@@ -1938,7 +1955,7 @@ void MainWindow::navigateToPage(const QString &pageId, bool preserveScroll)
         refreshTasks();
     } else if (pageId == QLatin1String("material")) {
         // 草稿数量会随成片任务变化，进入视频库时重新读取以更新卡片入口。
-        // 从结果页返回时恢复进入前的滚动位置；普通入口仍回到顶部。
+        // 保留浏览位置时按锚点卡片恢复；需要重置时回到顶部。
         refreshMaterialLibrary(preserveScroll);
     }
 
