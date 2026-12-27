@@ -124,6 +124,17 @@ QString packageExtension()
 #endif
 }
 
+// 服务端返回的版本号可能自带 v 前缀（如 v2.1.21），应用自身版本号不带前缀。
+// 展示前统一去掉前缀，避免拼接「v%1」时出现 vv2.1.21。
+QString versionWithoutPrefix(const QString &version)
+{
+    QString result = version.trimmed();
+    if (result.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        result.remove(0, 1);
+    }
+    return result;
+}
+
 QString updatesDirectory()
 {
     QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
@@ -775,7 +786,8 @@ bool UpdateService::installPendingUpdate()
     }
 
     // 从校验安装包开始就显示轻量提示窗口，覆盖哈希校验与安装准备阶段。
-    UpdateSplash splash(QStringLiteral("正在安装更新 v%1…").arg(pending.version),
+    UpdateSplash splash(QStringLiteral("正在安装更新 v%1…")
+                            .arg(versionWithoutPrefix(pending.version)),
                         QStringLiteral("正在准备安装，完成后将自动启动新版本"));
     splash.show();
     const qint64 splashShownAt = QDateTime::currentMSecsSinceEpoch();
@@ -1129,9 +1141,9 @@ void UpdateService::promptManualDownload(const QString &version, QWidget *parent
         return;
     }
     QMessageBox box(QMessageBox::Information, QStringLiteral("发现新版本"),
-                    QStringLiteral("发现新版本 %1，但当前平台缺少可用的安装包或下载地址配置有误，"
+                    QStringLiteral("发现新版本 v%1，但当前平台缺少可用的安装包或下载地址配置有误，"
                                    "无法自动升级。\n\n请前往官网手动下载新版本安装包。")
-                        .arg(version),
+                        .arg(versionWithoutPrefix(version)),
                     QMessageBox::NoButton, parent);
     QPushButton *downloadButton = box.addButton(QStringLiteral("前往官网下载"),
                                                QMessageBox::AcceptRole);
@@ -1186,8 +1198,9 @@ void UpdateService::promptUpdate(const UpdateInfo &info, QWidget *parent)
         ? QStringLiteral("暂无更新说明")
         : info.releaseNotes;
     QMessageBox box(QMessageBox::Question, QStringLiteral("发现新版本"),
-                    QStringLiteral("发现新版本 %1（当前 v%2）\n\n%3")
-                        .arg(info.version, currentVersion(), notes),
+                    QStringLiteral("发现新版本 v%1（当前 v%2）\n\n%3")
+                        .arg(versionWithoutPrefix(info.version),
+                             versionWithoutPrefix(currentVersion()), notes),
                     QMessageBox::NoButton, parent);
     QPushButton *updateButton = box.addButton(QStringLiteral("立即更新"),
                                               QMessageBox::AcceptRole);
@@ -1244,8 +1257,9 @@ void UpdateService::startDownload(const UpdateInfo &info, QWidget *parent)
     m_downloadCancelled = false;
     m_hash.reset();
 
-    auto *progress = new QProgressDialog(QStringLiteral("正在下载更新 %1…").arg(info.version),
-                                         QStringLiteral("取消"), 0, 100, parent);
+    auto *progress = new QProgressDialog(
+        QStringLiteral("正在下载更新 v%1…").arg(versionWithoutPrefix(info.version)),
+        QStringLiteral("取消"), 0, 100, parent);
     progress->setWindowTitle(QStringLiteral("软件更新"));
     progress->setWindowModality(Qt::WindowModal);
     progress->setMinimumDuration(0);
