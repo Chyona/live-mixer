@@ -857,6 +857,7 @@ private slots:
     void windowsBrokenZipPackageShowsManualFallback();
     void windowsPendingInstallCooldownSkipsAndAbandons();
     void windowsPendingInstallRetryEdgeCases();
+    void cleanupOrphanedUpdateFilesRemovesResiduals();
 
 private:
     void configureUpdate(const QString &version, const QString &package,
@@ -1686,6 +1687,21 @@ void TestLiveMixUpdate::windowsInstallerContractMatchesClient()
              "必须先通知旧客户端退出，再切换安装目录");
     QVERIFY(updateCpp.contains(
         QStringLiteral("waitForInstaller(startedPid, kWindowsInstallerWaitTimeoutMs)")));
+
+    // 升级残留清理约定：安装器失败分支与卸载程序清理暂存/备份目录（可延迟到重启），
+    // 客户端启动时调用孤儿文件清理。
+    QVERIFY(nsi.contains(QStringLiteral("RMDir /r /REBOOTOK \"$R8\"")));
+    QVERIFY(nsi.contains(QStringLiteral("RMDir /r /REBOOTOK \"$R7\"")));
+    QVERIFY(nsi.contains(QStringLiteral("RMDir /r /REBOOTOK \"$INSTDIR.livemix-new\"")));
+    QVERIFY(nsi.contains(QStringLiteral("RMDir /r /REBOOTOK \"$INSTDIR.livemix-old\"")));
+    const QString mainCpp = QString::fromUtf8(
+        readFile(QDir(livemixDir).filePath(QStringLiteral("src/main.cpp"))));
+    QVERIFY(!mainCpp.isEmpty());
+    QVERIFY(mainCpp.contains(QStringLiteral("cleanupOrphanedUpdateFiles()")));
+
+    // macOS 升级脚本兜底不能删除待安装元数据，否则安装包会成为永不清理的孤儿文件。
+    QVERIFY2(!updateCpp.contains(QStringLiteral("rm -f \\\"$PENDING\\\"")),
+             "更新失败兜底不应删除 pending-update.json，应保留待安装状态以便重试与清理");
 }
 
 void TestLiveMixUpdate::windowsReadyHandshakeKeepsSplashAndRequestsExit()
@@ -2481,6 +2497,71 @@ void TestLiveMixUpdate::windowsPendingInstallRetryEdgeCases()
 #else
     QSKIP("Windows 专用升级安装状态机用例");
 #endif
+}
+
+void TestLiveMixUpdate::cleanupOrphanedUpdateFilesRemovesResiduals()
+{
+#ifdef Q_OS_WIN
+    if (otherLiveMixStudioProcessRunning()) {
+        QSKIP("本机正在运行 LiveMixStudio，跳过更新残留清理用例");
+    }
+#elif defined(Q_OS_MACOS)
+    if (QProcess::execute(QStringLiteral("/usr/bin/pgrep"),
+                          {QStringLiteral("-x"), QStringLiteral("LiveMixStudio")}) == 0) {
+        QSKIP("本机正在运行 LiveMixStudio，跳过更新残留清理用例");
+    }
+#endif
+    if (currentPlatformKey().isEmpty()) {
+        QSKIP("当前平台不支持自动更新");
+    }
+    QDir(updatesDir()).removeRecursively();
+    QVERIFY(QDir().mkpath(updatesDir()));
+
+    // 有效待安装状态：对应的安装包必须保留。
+    const QString keepName =
+        QStringLiteral("LiveMixStudio-2.2.0-setup") + packageExtension();
+    const QString keepPath = QDir(updatesDir()).filePath(keepName);
+    QVERIFY(writeTextFile(keepPath, "pending-package"));
+    writePendingMetadata(pendingMetadata(QStringLiteral("2.2.0"), keepName,
+                                         sha256Hex("pending-package")));
+
+    // 升级残留：旧安装包、半成品下载、解压目录、临时状态文件及嵌套解压内容。
+    const QString orphanPackage = QDir(updatesDir()).filePath(
+        QStringLiteral("LiveMixStudio-2.1.9-setup") + packageExtension());
+    const QString partPath = QDir(updatesDir()).filePath(
+        QStringLiteral("LiveMixStudio-2.2.1-setup") + packageExtension()
+        + QStringLiteral(".part"));
+    const QString extractedDir = QDir(updatesDir()).filePath(QStringLiteral("extracted"));
+    const QString extractedFile =
+        QDir(extractedDir).filePath(QStringLiteral("sub/LiveMixStudioSetup.exe"));
+    const QString statusPath =
+        QDir(updatesDir()).filePath(QStringLiteral("install-status.txt"));
+    QVERIFY(writeTextFile(orphanPackage, "old-package"));
+    QVERIFY(writeTextFile(partPath, "partial-download"));
+    QVERIFY(writeTextFile(extractedFile, "setup-executable"));
+    QVERIFY(writeTextFile(statusPath, "ready\n"));
+
+    UpdateService::instance().cleanupOrphanedUpdateFiles();
+
+    QVERIFY(QFileInfo::exists(keepPath));
+    QVERIFY(QFileInfo::exists(pendingUpdatePath()));
+    QVERIFY(!QFileInfo::exists(orphanPackage));
+    QVERIFY(!QFileInfo::exists(partPath));
+    QVERIFY(!QFileInfo::exists(extractedDir));
+    QVERIFY(!QFileInfo::exists(statusPath));
+
+    // 元数据损坏时，对应安装包按孤儿清理，损坏的元数据一并移除。
+    QVERIFY(writeTextFile(pendingUpdatePath(), "{bad"));
+    UpdateService::instance().cleanupOrphanedUpdateFiles();
+    QVERIFY(!QFileInfo::exists(pendingUpdatePath()));
+    QVERIFY(!QFileInfo::exists(keepPath));
+
+    // 无待安装元数据时（如手动「立即更新」下载的安装包）同样清理。
+    const QString manualPackage = QDir(updatesDir()).filePath(
+        QStringLiteral("LiveMixStudio-2.2.2-setup") + packageExtension());
+    QVERIFY(writeTextFile(manualPackage, "manual-package"));
+    UpdateService::instance().cleanupOrphanedUpdateFiles();
+    QVERIFY(!QFileInfo::exists(manualPackage));
 }
 
 int main(int argc, char **argv)

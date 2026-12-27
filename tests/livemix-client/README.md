@@ -21,7 +21,7 @@ tests/livemix-client/
   livemix_probe.cpp           # 进程级测试探针（仅测试使用）
   fake_installer.cpp          # Windows 升级测试专用：模拟静默安装器暂存准备与命名事件握手
   tst_livemix_clip_queue.cpp  # 一键成片任务队列 / 并发 / 取消
-  tst_livemix_update.cpp      # 自动升级检查 / 静默下载 / SHA256 / Windows 暂存切换握手与失败兜底
+  tst_livemix_update.cpp      # 自动升级检查 / 静默下载 / SHA256 / Windows 暂存切换握手与失败兜底 / 升级残留清理
   tst_livemix_remote_services.cpp # 固定域名 TLS 代理拦截：素材/剪映小助手/草稿下载/成片导出
   tst_livemix_ui.cpp          # offscreen 弹窗与视频预览状态（全屏/错误/结束态重播）
   fixtures/                   # 测试专用 CA 与固定域名服务器证书（仅测试使用）
@@ -150,13 +150,13 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `core/CrashHandler` | 真实 SIGSEGV / SIGABRT / 未捕获异常 / qFatal 写出崩溃文件、字段校验、fatal 附带近期日志、qFatal 不重复生成 SIGABRT 记录 |
 | `core/ClientIdentity` | 首次生成与 0600 权限、持久化复用、损坏内容修复、合法旧格式保留、8 线程并发返回同一指纹 |
 
-### tst_livemix_update（22 个函数，需本地 mock，offscreen）
+### tst_livemix_update（23 个函数，需本地 mock，offscreen）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
-| `services/UpdateService` | 静默检查携带指纹、新版本静默下载与 SHA256 落盘待安装元数据/安装包、重复检查幂等、同/旧/预发布/跳过版本、带 `v` 前缀版本下载与展示去重（发现新版本/缺少安装包/检查失败/下载进度/安装提示）、SHA 不匹配、HTTP 500、截断下载、404/坏 JSON/非 0 code/缺版本/缺平台包/500 响应处理、待安装元数据损坏/平台不符/版本不新/非法文件名/非法 SHA/冷却期/尝试次数上限、`pendingUpdateVersion` 过滤非法/旧版本/其他平台元数据、安装包缺失/篡改/空包、达到最大尝试次数放弃 |
+| `services/UpdateService` | 静默检查携带指纹、新版本静默下载与 SHA256 落盘待安装元数据/安装包、重复检查幂等、同/旧/预发布/跳过版本、带 `v` 前缀版本下载与展示去重（发现新版本/缺少安装包/检查失败/下载进度/安装提示）、SHA 不匹配、HTTP 500、截断下载、404/坏 JSON/非 0 code/缺版本/缺平台包/500 响应处理、待安装元数据损坏/平台不符/版本不新/非法文件名/非法 SHA/冷却期/尝试次数上限、`pendingUpdateVersion` 过滤非法/旧版本/其他平台元数据、安装包缺失/篡改/空包、达到最大尝试次数放弃、启动时孤儿清理（保留有效待安装包，清理旧安装包/半成品 `.part`/解压目录/临时状态/损坏元数据/手动下载残留） |
 | `UpdateService`（Windows 升级模拟，`fake_installer.exe`） | 暂存目录 zip 更新包解压并优先选择 setup 安装器、损坏 zip / 缺少安装器包的官网兜底与清理、未知格式包丢弃、伪装 MZ 启动失败保留待安装状态、命名事件就绪握手后返回退出并全程保持更新提示、安装器失败握手恢复为可重试状态、安装器异常退出弹出官网兜底弹窗并上报、残留 ready/failed 握手事件先重置、冷却期跳过与过期重试、系统时间回拨、上次安装进程异常中断恢复、安装进程存活时等待不并发、检测到 `LiveMixStudio.exe` 旧实例时推迟安装且退出后重试、`install.lock` 释放 |
-| `scripts/LiveMixStudio.nsi`（只读契约校验） | 安装器与客户端握手事件名（`LiveMixStudioUpdateSwapReady` / `LiveMixStudioUpdateSwapFailed`）、官网兜底地址一致；暂存目录 `.livemix-new`/`.livemix-old`、关键文件校验（`LiveMixStudio.exe`/`Qt6Core.dll`/`platforms/qwindows.dll`/`Uninstall.exe`）、先通知就绪再切换目录、失败信号与回滚结构 |
+| `scripts/LiveMixStudio.nsi`（只读契约校验） | 安装器与客户端握手事件名（`LiveMixStudioUpdateSwapReady` / `LiveMixStudioUpdateSwapFailed`）、官网兜底地址一致；暂存目录 `.livemix-new`/`.livemix-old`、关键文件校验（`LiveMixStudio.exe`/`Qt6Core.dll`/`platforms/qwindows.dll`/`Uninstall.exe`）、先通知就绪再切换目录、失败信号与回滚结构、失败/卸载清理暂存与备份目录（`/REBOOTOK`）、macOS 失败兜底保留待安装元数据 |
 
 > Windows 模拟安装器用例通过 `ShellExecuteExW`（`runas` + `/S`）启动测试专用
 > `fake_installer.exe`，由与安装包同目录的 `fake-installer.ini` 控制就绪/失败/直接退出等行为；

@@ -655,6 +655,44 @@ bool isPackagedAppBundle(const QString &appPath)
         && QFileInfo::exists(
                QDir(contents).filePath(QStringLiteral("PlugIns/platforms/libqcocoa.dylib")));
 }
+
+// 升级助手被强杀或断电时可能遗留完整的新/旧应用副本、更新脚本目录与挂载点，
+// 启动时统一清理，避免长期占用磁盘或残留挂载的 dmg。
+void cleanupStaleMacUpdateResiduals()
+{
+    QDir dir(QCoreApplication::applicationDirPath());
+    QString appPath;
+    for (int i = 0; i < 6; ++i) {
+        if (dir.dirName().endsWith(QStringLiteral(".app"))) {
+            appPath = dir.absolutePath();
+            break;
+        }
+        if (!dir.cdUp()) {
+            break;
+        }
+    }
+    if (!appPath.isEmpty()) {
+        QDir(appPath + QStringLiteral(".updating")).removeRecursively();
+        QDir(appPath + QStringLiteral(".old")).removeRecursively();
+    }
+
+    const QDir tmpDir(QStringLiteral("/tmp"));
+    const QFileInfoList entries = tmpDir.entryInfoList(
+        {QStringLiteral("livemix-update-*"), QStringLiteral("livemix-mount-*")},
+        QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::NoSort);
+    for (const QFileInfo &entry : entries) {
+        const QString path = entry.absoluteFilePath();
+        if (entry.fileName().startsWith(QStringLiteral("livemix-mount-"))) {
+            QProcess detach;
+            detach.start(QStringLiteral("/usr/bin/hdiutil"),
+                         {QStringLiteral("detach"), path, QStringLiteral("-force")});
+            if (detach.waitForStarted(1000)) {
+                detach.waitForFinished(3000);
+            }
+        }
+        QDir(path).removeRecursively();
+    }
+}
 #endif
 
 #if defined(Q_OS_WIN)
@@ -1023,6 +1061,61 @@ bool UpdateService::installPendingUpdate()
     pending.installerPid = 0;
     writePendingUpdate(pending);
     return false;
+#endif
+}
+
+void UpdateService::cleanupOrphanedUpdateFiles()
+{
+    const QString updatesDir = updatesDirectory();
+    if (!QDir(updatesDir).exists() || hasOtherRunningInstance()) {
+        return;
+    }
+    QLockFile lock(QDir(updatesDir).filePath(QStringLiteral("install.lock")));
+    if (!lock.tryLock(0)) {
+        // 另一个实例正在准备/执行安装，避免误删正在使用的文件。
+        return;
+    }
+
+    // 只有待安装元数据有效时才保留其指向的安装包；元数据损坏/非法时
+    // 一并清理，对应的安装包按孤儿文件处理。
+    PendingUpdate pending;
+    const bool pendingValid =
+        readPendingUpdate(&pending) && isSafePackageFileName(pending.fileName);
+    if (!pendingValid && QFileInfo::exists(pendingUpdatePath())) {
+        QFile::remove(pendingUpdatePath());
+    }
+    const QString keepFileName = pendingValid ? pending.fileName : QString();
+
+    const QDir dir(updatesDir);
+    const QFileInfoList entries = dir.entryInfoList(
+        QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System,
+        QDir::NoSort);
+    for (const QFileInfo &entry : entries) {
+        const QString name = entry.fileName();
+        if (name == QLatin1String("pending-update.json")
+            || name == QLatin1String("install.lock") || name == keepFileName) {
+            continue;
+        }
+        // 只处理升级流程产生的已知文件，避免误删意外放入该目录的其它文件。
+        const bool package = name.startsWith(QStringLiteral("LiveMixStudio-"))
+            && (name.endsWith(QStringLiteral(".exe")) || name.endsWith(QStringLiteral(".dmg"))
+                || name.endsWith(QStringLiteral(".bin"))
+                || name.endsWith(QStringLiteral(".zip")));
+        const bool part = name.endsWith(QStringLiteral(".part"));
+        const bool extracted = entry.isDir() && name == QLatin1String("extracted");
+        const bool status = name == QLatin1String("install-status.txt")
+            || name == QLatin1String("install-status.txt.tmp");
+        if (!package && !part && !extracted && !status) {
+            continue;
+        }
+        if (entry.isDir()) {
+            QDir(entry.absoluteFilePath()).removeRecursively();
+        } else {
+            QFile::remove(entry.absoluteFilePath());
+        }
+    }
+#if defined(Q_OS_MACOS)
+    cleanupStaleMacUpdateResiduals();
 #endif
 }
 
@@ -1838,6 +1931,7 @@ UpdateService::InstallOutcome UpdateService::beginInstall(const UpdateInfo &info
         }
         if (!extracted) {
             QFile::remove(filePath);
+            QDir(extractDir).removeRecursively();
             const QString message = QStringLiteral("解压更新包失败");
             failUpdate(dialogParent, message, error,
                        QStringLiteral("%1：%2").arg(message, error));
@@ -2053,7 +2147,6 @@ UpdateService::InstallOutcome UpdateService::beginInstall(const UpdateInfo &info
             "    /bin/mv \"$APP.old\" \"$APP\" >/dev/null 2>&1\n"
             "  fi\n"
             "  /bin/rm -rf \"$APP.updating\" >/dev/null 2>&1\n"
-            "  /bin/rm -f \"$PENDING\" >/dev/null 2>&1\n"
             "  /usr/bin/open -n \"$APP\" >/dev/null 2>&1\n"
             "  /bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
             "  exit 1\n"
@@ -2065,7 +2158,6 @@ UpdateService::InstallOutcome UpdateService::beginInstall(const UpdateInfo &info
             "  write_status \"failed:$CODE\"\n"
             "  /bin/rm -rf \"$APP.updating\" >/dev/null 2>&1\n"
             "  if ! /bin/kill -0 \"$PID\" 2>/dev/null; then\n"
-            "    /bin/rm -f \"$PENDING\" >/dev/null 2>&1\n"
             "    /usr/bin/open -n \"$APP\" >/dev/null 2>&1\n"
             "  fi\n"
             "  /bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
@@ -2232,7 +2324,6 @@ UpdateService::InstallOutcome UpdateService::beginInstall(const UpdateInfo &info
         "    /bin/mv \"$APP.old\" \"$APP\" >/dev/null 2>&1\n"
         "  fi\n"
         "  /bin/rm -rf \"$APP.updating\" >/dev/null 2>&1\n"
-        "  /bin/rm -f \"$PENDING\" >/dev/null 2>&1\n"
         "  if [ \"$SILENT\" = \"1\" ]; then\n"
         "    /usr/bin/open -n \"$APP\" >/dev/null 2>&1\n"
         "  else\n"
