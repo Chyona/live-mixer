@@ -19,7 +19,9 @@ tests/livemix-client/
   tst_livemix_telemetry.cpp   # 心跳 / 上报队列 / 脱敏 / 去重 / 崩溃上报 / 连通性
   tst_livemix_process.cpp     # 子进程日志 / 真实崩溃信号 / 设备指纹
   livemix_probe.cpp           # 进程级测试探针（仅测试使用）
-  tst_livemix_update.cpp      # 自动升级检查 / 静默下载 / SHA256 / 待安装校验
+  fake_installer.cpp          # Windows 升级测试专用：模拟静默安装器暂存准备与命名事件握手
+  tst_livemix_clip_queue.cpp  # 一键成片任务队列 / 并发 / 取消
+  tst_livemix_update.cpp      # 自动升级检查 / 静默下载 / SHA256 / Windows 暂存切换握手与失败兜底
   tst_livemix_remote_services.cpp # 固定域名 TLS 代理拦截：素材/剪映小助手/草稿下载/成片导出
   tst_livemix_ui.cpp          # offscreen 弹窗与视频预览状态（全屏/错误/结束态重播）
   fixtures/                   # 测试专用 CA 与固定域名服务器证书（仅测试使用）
@@ -45,7 +47,7 @@ CMAKE_PREFIX_PATH=/path/to/qt tests/livemix-client/run-tests.sh
 
 脚本会自动：检查环境无私钥 → 清理测试专属标准路径 → 在随机空闲端口启动本地 mock 网关与
 本地 TLS MITM 代理（导出 `MOCK_HTTPS_PROXY` / `MOCK_CA_CERT`）→ 配置并编译独立测试工程
-（含测试探针）→ 运行全部 10 个测试套件 → 校验累计 mock 账本无未匹配路由且 Host 全为回环 →
+（含测试探针与 Windows 模拟安装器）→ 运行全部 11 个测试套件 → 校验累计 mock 账本无未匹配路由且 Host 全为回环 →
 清理临时目录与测试专属标准路径。
 
 稳定性循环验证：
@@ -67,10 +69,11 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 ## 当前测试覆盖
 
 以下“测试函数”不含各套件的 `initTestCase` / `cleanupTestCase` 等 Qt Test 生命周期钩子；
-全量合计 **163 个测试函数 / 184 passed**（mock、TLS 代理、本机 ffmpeg 均可用时；Windows 上若
-本机正在运行 `LiveMixStudio.exe`，更新套件 1 条待安装校验用例会按设计跳过）。
+全量合计 **198 个测试函数 / 220 passed**（mock、TLS 代理、本机 ffmpeg 均可用时；Windows 上若
+本机正在运行 `LiveMixStudio.exe`，更新套件的待安装校验与安装模拟用例会按设计跳过；Windows
+更新套件的模拟安装器启动/握手用例需要管理员权限，未提权时会自动跳过）。
 
-### tst_livemix_core（19 个函数，纯逻辑，无网络）
+### tst_livemix_core（21 个函数，纯逻辑，无网络）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
@@ -82,7 +85,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `core/MediaUtils` | 时长/字节格式、目录包含判断、递归目录大小、HLS `#EXTINF` 总时长、文件名清理、权限错误文案识别 |
 | `data/LlmModels` | 文档模型清单数量与 ID 唯一性、自动默认模型解析（空串回退 qwen3.8-flash）、厂商别名搜索文本 |
 
-### tst_livemix_api（10 个函数，需本地 mock）
+### tst_livemix_api（13 个函数，需本地 mock）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
@@ -91,7 +94,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `api/LlmClient` | 流式 SSE 选片与 token 用量、中英字幕翻译、非法 JSON 优雅失败 |
 | `oral/OralAsrClient` | 同步 ASR multipart 上传与转写解析、模型未开通类错误分类 |
 
-### tst_livemix_persistence（29 个函数，无网络）
+### tst_livemix_persistence（33 个函数，无网络）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
@@ -101,6 +104,12 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `core/CacheCleaner` | 上限 ≤0 不清理、未超限不删除、按最旧优先删除并保留 10 分钟保护期、仅清理 24 小时未变更任务目录并移除空目录 |
 | `data/MediaRepository` | 新库 schema 与高版本库拒绝、关闭状态安全失败、素材导入/更新/删除、外键级联、录制/下载中断恢复（HLS 时长、MP4 临时文件、幂等）、草稿与导出路径、任务进度钳制与中断恢复、提示词 CRUD、ASR 整段/分片缓存隔离与损坏、不校验指纹的直播全文读取、旧 schema 迁移、8 线程并发打开读取、4 写 + 4 读线程并发读写 |
 | `model/PromptCatalog` | 内置+用户提示词顺序、摘要截断、数据库不可用回退内置 |
+
+### tst_livemix_clip_queue（12 个函数，无网络，需 SQLite）
+
+| 模块（LiveMix/src） | 覆盖内容 |
+|---|---|
+| `services/ClipTaskManager` / `ClipTaskRunner` | FIFO 排队与自动续跑、并发上限与同源互斥、参数快照与运行时配置、进度/事件/草稿归属、失败与重试、取消排队与取消运行、退出中断恢复、参数校验、事件缓存任务隔离、队列位置更新、并发度归一化与全局并发预算 |
 
 ### tst_livemix_logic（30 个函数，ffmpeg 缺失时媒体用例自动跳过）
 
@@ -141,11 +150,19 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 | `core/CrashHandler` | 真实 SIGSEGV / SIGABRT / 未捕获异常 / qFatal 写出崩溃文件、字段校验、fatal 附带近期日志、qFatal 不重复生成 SIGABRT 记录 |
 | `core/ClientIdentity` | 首次生成与 0600 权限、持久化复用、损坏内容修复、合法旧格式保留、8 线程并发返回同一指纹 |
 
-### tst_livemix_update（8 个函数，需本地 mock，offscreen）
+### tst_livemix_update（22 个函数，需本地 mock，offscreen）
 
 | 模块（LiveMix/src） | 覆盖内容 |
 |---|---|
-| `services/UpdateService` | 静默检查携带指纹、新版本静默下载与 SHA256 落盘待安装元数据/安装包、重复检查幂等、同/旧/预发布/跳过版本、SHA 不匹配、HTTP 500、截断下载、404/坏 JSON/非 0 code/缺版本/缺平台包/500 响应处理、待安装元数据损坏/平台不符/版本不新/非法文件名/非法 SHA/冷却期、安装包缺失/篡改/空包、达到最大尝试次数放弃 |
+| `services/UpdateService` | 静默检查携带指纹、新版本静默下载与 SHA256 落盘待安装元数据/安装包、重复检查幂等、同/旧/预发布/跳过版本、带 `v` 前缀版本下载与展示去重（发现新版本/缺少安装包/检查失败/下载进度/安装提示）、SHA 不匹配、HTTP 500、截断下载、404/坏 JSON/非 0 code/缺版本/缺平台包/500 响应处理、待安装元数据损坏/平台不符/版本不新/非法文件名/非法 SHA/冷却期/尝试次数上限、`pendingUpdateVersion` 过滤非法/旧版本/其他平台元数据、安装包缺失/篡改/空包、达到最大尝试次数放弃 |
+| `UpdateService`（Windows 升级模拟，`fake_installer.exe`） | 暂存目录 zip 更新包解压并优先选择 setup 安装器、损坏 zip / 缺少安装器包的官网兜底与清理、未知格式包丢弃、伪装 MZ 启动失败保留待安装状态、命名事件就绪握手后返回退出并全程保持更新提示、安装器失败握手恢复为可重试状态、安装器异常退出弹出官网兜底弹窗并上报、残留 ready/failed 握手事件先重置、冷却期跳过与过期重试、系统时间回拨、上次安装进程异常中断恢复、安装进程存活时等待不并发、检测到 `LiveMixStudio.exe` 旧实例时推迟安装且退出后重试、`install.lock` 释放 |
+| `scripts/LiveMixStudio.nsi`（只读契约校验） | 安装器与客户端握手事件名（`LiveMixStudioUpdateSwapReady` / `LiveMixStudioUpdateSwapFailed`）、官网兜底地址一致；暂存目录 `.livemix-new`/`.livemix-old`、关键文件校验（`LiveMixStudio.exe`/`Qt6Core.dll`/`platforms/qwindows.dll`/`Uninstall.exe`）、先通知就绪再切换目录、失败信号与回滚结构 |
+
+> Windows 模拟安装器用例通过 `ShellExecuteExW`（`runas` + `/S`）启动测试专用
+> `fake_installer.exe`，由与安装包同目录的 `fake-installer.ini` 控制就绪/失败/直接退出等行为；
+> 握手事件为会话级命名对象，因此相关用例使用全局命名互斥体串行执行，兼容 `run-soak.sh --parallel`。
+> 15 分钟级安装器等待超时（`kWindowsInstallerWaitTimeoutMs`）与真实 NSIS 安装器目录切换/回滚仍需
+> 实机安装包手工验证（见 TEST-PLAN.md 第 8 节）。
 
 ### tst_livemix_remote_services（12 个函数，需本地 mock + TLS 代理）
 
@@ -210,6 +227,7 @@ mock 文件与草稿文件列表、云渲染状态、按草稿失败注入、文
 
 - 客户端完整页面交互与主窗口流程（offscreen 已覆盖弹窗展开与视频预览状态）。
 - 完整多阶段流水线串联（直播切片/智能口播/智能混剪/数字人端到端）与录音实时流重连。
-- 真实安装包覆盖安装、多开互斥与取消授权等升级安装阶段。
+- 真实 NSIS 安装包（需 `makensis` 构建）的实机目录切换/回滚、真实多开互斥与取消 UAC 授权；
+  Windows 升级客户端侧握手/失败兜底已由模拟安装器覆盖。
 - 真实应用进程的长时间资源采样（可由 `run-soak.sh` 在多轮测试层面提供部分保障）。
 - 系统级权限（TCC）、磁盘写满、4GB+ 视频与超长 ASR 音频等边界场景。

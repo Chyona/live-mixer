@@ -206,6 +206,13 @@ add_executable(tst_livemix_process
 target_link_libraries(tst_livemix_process PRIVATE Qt6::Core Qt6::Test)
 add_dependencies(tst_livemix_process livemix_probe)
 
+if(WIN32)
+    # 测试专用：模拟 Windows 静默安装器的暂存准备与命名事件握手（仅测试使用）。
+    # 不依赖 Qt；静态链接运行库，复制到任意目录（更新缓存/临时目录）都能独立运行。
+    add_executable(fake_installer fake_installer.cpp)
+    set_target_properties(fake_installer PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
 add_executable(tst_livemix_update
     tst_livemix_update.cpp
     ${LIVEMIX_SRC}/core/AppConfig.cpp
@@ -222,6 +229,13 @@ target_include_directories(tst_livemix_update PRIVATE "${LIVEMIX_SRC}")
 target_link_libraries(tst_livemix_update PRIVATE
     Qt6::Core Qt6::Gui Qt6::Network Qt6::Widgets Qt6::Test)
 livemix_add_service_moc(tst_livemix_update BackendConnectivity UpdateService)
+# 只读校验安装器脚本与客户端约定的握手事件名/兜底地址，不修改 LiveMix 源码。
+get_filename_component(LIVEMIX_LIVEMIX_DIR "${LIVEMIX_SRC}" DIRECTORY)
+target_compile_definitions(tst_livemix_update PRIVATE
+    "LIVEMIX_LIVEMIX_DIR=\"${LIVEMIX_LIVEMIX_DIR}\"")
+if(WIN32)
+    add_dependencies(tst_livemix_update fake_installer)
+endif()
 
 add_executable(tst_livemix_remote_services
     tst_livemix_remote_services.cpp
