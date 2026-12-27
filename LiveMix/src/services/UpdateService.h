@@ -43,6 +43,9 @@ public:
     // 调用方应立即退出当前进程，由安装器替换应用并启动新版本；
     // 返回 false 表示无需安装或本次安装未能启动，调用方继续正常启动当前版本。
     bool installPendingUpdate();
+    // 清理升级过程可能遗留的孤儿安装包、解压目录、半成品下载与临时状态文件，
+    // 保留当前待安装元数据指向的安装包；有其它实例运行或正在安装时不做处理。
+    void cleanupOrphanedUpdateFiles();
 
     // userInitiated=true 时无论是否最新都会给出弹窗反馈，并保持手动确认升级流程。
     void check(bool userInitiated, QWidget *parent = nullptr);

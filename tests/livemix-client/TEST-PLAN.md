@@ -24,7 +24,7 @@
 | **D3 崩溃恢复与进程健壮性** | 中断录制/下载/任务恢复、配置与缓存目录探测、真实 SIGSEGV/SIGABRT/terminate/qFatal 崩溃记录、日志分日落盘/30 份轮转/不可写目录降级、设备指纹损坏修复与并发 | `tst_livemix_persistence`、`tst_livemix_process` + `livemix_probe` |
 | **D4 网络容错与故障注入** | 请求超时、hang 取消、连接中断、响应截断、非 JSON、429 Retry-After 重试、5xx 离线切换、SSE 截断、下载 404/截断/取消、生图 503 重试/504 不重试 | `tst_livemix_resilience`、`tst_livemix_api` |
 | **D5 遥测与后台链路** | 上报开关与手动反馈、去重窗口、敏感信息脱敏与日志压缩边界、离线队列落盘/上限/损坏清理/恢复补发、400 隔离、429 退避、500 离线、心跳负载、崩溃记录消费、多线程并发上报、连通性状态机 | `tst_livemix_telemetry` |
-| **D6 自动升级** | 版本比较（含预发布/跳过）、带 `v` 前缀版本与展示去重、静默下载、SHA256 校验、HTTP 错误/截断拒绝落盘、幂等、待安装元数据/平台/版本/冷却/次数/安装包完整性校验；Windows 暂存目录 zip 更新包解压与安装器选择、命名事件就绪/失败握手、异常退出与残留事件重置、安装器启动失败/损坏包官网兜底、旧实例/安装存活/冷却/重试与锁释放状态机、安装器脚本与客户端握手契约 | `tst_livemix_update` + `fake_installer.exe` |
+| **D6 自动升级** | 版本比较（含预发布/跳过）、带 `v` 前缀版本与展示去重、静默下载、SHA256 校验、HTTP 错误/截断拒绝落盘、幂等、待安装元数据/平台/版本/冷却/次数/安装包完整性校验；Windows 暂存目录 zip 更新包解压与安装器选择、命名事件就绪/失败握手、异常退出与残留事件重置、安装器启动失败/损坏包官网兜底、旧实例/安装存活/冷却/重试与锁释放状态机、启动时升级残留清理（孤儿安装包/解压目录/半成品/临时状态）、安装器脚本与客户端握手及清理契约 | `tst_livemix_update` + `fake_installer.exe` |
 | **D7 本地媒体与外部进程** | ffprobe 探测、ffmpeg 提音频/裁剪/多区间拼接/截帧、HLS 转封装/复用/遗留 part 转正/完整性、无音轨与中文/Emoji 路径、ASR PCM 分片边界/上下文/二分/中止、WAV 写出、混剪抽帧/拼接 | `tst_livemix_logic`（缺少 ffmpeg 时跳过相关用例） |
 | **D8 并发与长时稳定** | 多线程 HTTP 并发、4 写 + 4 读线程并发读写同一 SQLite、6 线程并发下载、8 线程并发上报、8 线程并发生成指纹、30 秒音频降噪、随机化 fuzz、55 条离线队列上限、完整套件循环验证 | `tst_livemix_resilience`、`tst_livemix_persistence`、`tst_livemix_telemetry`、`tst_livemix_logic`、`tst_livemix_process`、`run-soak.sh` |
 | **D9 独立性与防扣费** | 真实密钥环境检查、mock 仅回环、请求账本未匹配路由审计、累计 Host 审计、更新测试强制指向 mock、固定域名 TLS 代理白名单 | `guard-no-billing.sh`、`run-tests.sh`、mock `lifetime_*` |
@@ -43,10 +43,10 @@
 | `tst_livemix_resilience` | 25 | 27 | HttpClient/AsrClient/LlmClient/OralAsrClient/OralCoverClient 故障注入矩阵、并发请求与并发下载 |
 | `tst_livemix_telemetry` | 11 | 13 | 上报队列/去重/脱敏/限流/隔离/心跳/崩溃消费/多线程并发上报/BackendConnectivity |
 | `tst_livemix_process` | 10 | 12 | 日志落盘与轮转、fatal hook、真实信号崩溃报告、设备指纹 |
-| `tst_livemix_update` | 22 | 24 | 版本检查、静默下载、校验、版本前缀展示、待安装元数据与安装包校验；Windows 暂存目录 zip 更新包、命名事件握手、失败兜底弹窗/上报、冷却/重试/多实例/锁状态机、NSIS 脚本握手契约（offscreen） |
+| `tst_livemix_update` | 23 | 25 | 版本检查、静默下载、校验、版本前缀展示、待安装元数据与安装包校验、启动时升级残留孤儿清理；Windows 暂存目录 zip 更新包、命名事件握手、失败兜底弹窗/上报、冷却/重试/多实例/锁状态机、NSIS 脚本握手与残留清理契约（offscreen） |
 | `tst_livemix_remote_services` | 12 | 14 | TLS 代理拦截固定域名后的 AssetsClient、CapCutMateClient、DraftDownloader/Manager、VideoExporter/Manager |
 | `tst_livemix_ui` | 9 | 11 | offscreen ModalCard / VideoPreviewCard 全屏、错误提示、结束态与重播状态、ModelSelect |
-| **合计** | **198** | **220** | 220 通过 / 0 失败 / 0 跳过（mock、TLS 代理、本机 ffmpeg 均可用时；Windows 需管理员权限且未运行 LiveMixStudio.exe 时） |
+| **合计** | **199** | **221** | 221 通过 / 0 失败 / 0 跳过（mock、TLS 代理、本机 ffmpeg 均可用时；Windows 需管理员权限且未运行 LiveMixStudio.exe 时） |
 
 \* Qt Test 统计包含每个套件的 `initTestCase` / `cleanupTestCase`。`tst_livemix_update` 与
 `tst_livemix_ui` 在 `QT_QPA_PLATFORM=offscreen` 下运行（用例自身设置）。

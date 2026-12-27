@@ -136,6 +136,11 @@ Section "LiveMix Studio" SecMain
       RMDir /r "$INSTDIR"
       Rename "$R8" "$INSTDIR"
   recover_done:
+  ; 仅在目标目录可用时清理上次中断可能遗留的旧版本备份目录，
+  ; 避免恢复失败时误删回滚所需的旧版本。
+  IfFileExists "$INSTDIR\LiveMixStudio.exe" 0 recover_cleanup_done
+    RMDir /r /REBOOTOK "$R8"
+  recover_cleanup_done:
 
   ; 清理上次残留的暂存目录，确保暂存目录只包含本次新版本文件。
   StrCpy $R9 0
@@ -224,7 +229,7 @@ Section "LiveMix Studio" SecMain
   Goto section_end
 
 staging_failed:
-  RMDir /r "$R7"
+  RMDir /r /REBOOTOK "$R7"
   Goto install_failed
 
 swap_abort:
@@ -234,7 +239,7 @@ swap_abort:
     IfFileExists "$R8\LiveMixStudio.exe" 0 swap_abort_recovered
       Rename "$R8" "$INSTDIR"
   swap_abort_recovered:
-  RMDir /r "$R7"
+  RMDir /r /REBOOTOK "$R7"
   Goto install_failed
 
 install_failed:
@@ -260,6 +265,9 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\LiveMix Studio"
 
   RMDir /r "$INSTDIR"
+  ; 清理升级异常中断可能遗留在安装目录同级的暂存/备份目录。
+  RMDir /r /REBOOTOK "$INSTDIR.livemix-new"
+  RMDir /r /REBOOTOK "$INSTDIR.livemix-old"
 
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LiveMixStudio"
   DeleteRegKey HKLM "Software\LiveMix Studio"
