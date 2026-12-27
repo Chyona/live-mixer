@@ -20,10 +20,10 @@ inline QString website()
     return QStringLiteral("https://gogoshine.com");
 }
 
-// 手动下载安装包页面：自动升级不可用或失败时引导用户前往。
+// 自动升级不可用或失败时的兜底入口：官网首页，供用户手动下载并安装最新包。
 inline QString downloadPage()
 {
-    return QStringLiteral("https://www.gogoshine.com/livemix");
+    return QStringLiteral("https://www.gogoshine.com/");
 }
 
 inline QString repo()

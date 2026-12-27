@@ -28,6 +28,12 @@ Unicode true
   !define OUT_FILE "LiveMixStudio-${APP_VERSION}-win64-setup.exe"
 !endif
 
+; 自动升级失败时的兜底引导地址。
+!define LIVE_UPDATE_URL "https://www.gogoshine.com/"
+; 与客户端 UpdateService.cpp 约定的安装握手事件名，必须保持兼容，便于后续版本继续升级。
+!define SWAP_READY_EVENT "LiveMixStudioUpdateSwapReady"
+!define SWAP_FAILED_EVENT "LiveMixStudioUpdateSwapFailed"
+
 Name "LiveMix Studio"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\LiveMix Studio"
@@ -57,8 +63,16 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (c) LiveMix"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-; 静默自动升级时等待旧版本进程退出，避免覆盖正在运行的可执行文件。
-; 用户重复点击启动时可能出现短暂的提示窗口进程，最长等待 120 秒。
+; 升级时以旧版本记录的安装目录为准，兼容用户自定义安装路径。
+Function .onInit
+  SetRegView 64
+  ReadRegStr $0 HKLM "Software\LiveMix Studio" "InstallDir"
+  StrCmp $0 "" init_dir_done
+  StrCpy $INSTDIR $0
+  init_dir_done:
+FunctionEnd
+
+; 等待旧版本进程退出；超时后强制结束，避免目录替换被长期占用而卡住升级。
 Function WaitForOldAppExit
   StrCpy $0 0
   wait_loop:
@@ -67,10 +81,40 @@ Function WaitForOldAppExit
     Pop $2
     StrCmp $1 "0" 0 wait_done
     IntOp $0 $0 + 1
-    IntCmp $0 240 wait_done
+    IntCmp $0 240 force_kill
     Sleep 500
     Goto wait_loop
+  force_kill:
+    nsExec::ExecToStack 'cmd /c taskkill /F /IM LiveMixStudio.exe >nul 2>&1'
+    Pop $1
+    Pop $2
+    Sleep 1000
   wait_done:
+FunctionEnd
+
+; 新版本文件已完整就绪，通知等待中的旧客户端可以退出以进行目录切换。
+Function SignalSwapReady
+  System::Call 'kernel32::OpenEventW(i 0x0002, i 0, w "${SWAP_READY_EVENT}") p .r0'
+  StrCmp $0 "0" ready_done
+  StrCmp $0 "" ready_done
+  System::Call 'kernel32::SetEvent(p $0)'
+  System::Call 'kernel32::CloseHandle(p $0)'
+  ready_done:
+FunctionEnd
+
+; 本次安装失败，通知等待中的客户端继续启动旧版本并结束等待。
+Function SignalSwapFailed
+  System::Call 'kernel32::OpenEventW(i 0x0002, i 0, w "${SWAP_FAILED_EVENT}") p .r0'
+  StrCmp $0 "0" failed_done
+  StrCmp $0 "" failed_done
+  System::Call 'kernel32::SetEvent(p $0)'
+  System::Call 'kernel32::CloseHandle(p $0)'
+  failed_done:
+FunctionEnd
+
+; 静默安装时也直接弹出系统提示，兜底引导用户手动下载最新安装包。
+Function ShowManualDownloadFallback
+  System::Call 'user32::MessageBoxW(p 0, w "自动更新失败，已恢复当前版本。请前往官网 ${LIVE_UPDATE_URL} 下载并安装最新版本安装包。", w "LiveMix Studio 更新失败", i 0x00050030)'
 FunctionEnd
 
 ; 安装器以管理员权限运行，直接启动会让应用继承管理员令牌，导致从资源管理器
@@ -83,27 +127,74 @@ Section "LiveMix Studio" SecMain
   SetShellVarContext all
   SetRegView 64
 
-  IfSilent silent_install
-    Goto wait_done
-  silent_install:
-    Call WaitForOldAppExit
-  wait_done:
+  StrCpy $R7 "$INSTDIR.livemix-new"
+  StrCpy $R8 "$INSTDIR.livemix-old"
 
-  ; 覆盖升级时清理旧版插件目录，避免残留的 Qt 插件/DLL 与新版本混用。
-  RMDir /r "$INSTDIR\platforms"
-  RMDir /r "$INSTDIR\imageformats"
-  RMDir /r "$INSTDIR\multimedia"
-  RMDir /r "$INSTDIR\styles"
-  RMDir /r "$INSTDIR\sqldrivers"
-  RMDir /r "$INSTDIR\networkinformation"
-  RMDir /r "$INSTDIR\tls"
-  RMDir /r "$INSTDIR\generic"
-  RMDir /r "$INSTDIR\iconengines"
+  ; 恢复上次异常中断残留：目标目录缺失但备份完整时先还原旧版本。
+  IfFileExists "$INSTDIR\LiveMixStudio.exe" recover_done
+    IfFileExists "$R8\LiveMixStudio.exe" 0 recover_done
+      RMDir /r "$INSTDIR"
+      Rename "$R8" "$INSTDIR"
+  recover_done:
 
-  SetOutPath "$INSTDIR"
+  ; 清理上次残留的暂存目录，确保暂存目录只包含本次新版本文件。
+  StrCpy $R9 0
+  clean_stage_retry:
+    RMDir /r "$R7"
+    IfFileExists "$R7\*.*" 0 clean_stage_ok
+    IntOp $R9 $R9 + 1
+    IntCmp $R9 3 staging_failed
+    Sleep 500
+    Goto clean_stage_retry
+  clean_stage_ok:
+
+  ; 先完整解压到独立暂存目录，耗时阶段保持原安装目录完整可用，避免中途启动缺失 DLL。
+  SetOutPath "$R7"
   File /r "${APP_SOURCE_DIR}\*"
+  WriteUninstaller "$R7\Uninstall.exe"
 
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ; 校验关键文件齐全后才进行目录切换，任何缺失都保留当前版本。
+  IfFileExists "$R7\LiveMixStudio.exe" 0 staging_failed
+  IfFileExists "$R7\Qt6Core.dll" 0 staging_failed
+  IfFileExists "$R7\platforms\qwindows.dll" 0 staging_failed
+  IfFileExists "$R7\Uninstall.exe" 0 staging_failed
+
+  ; 新版本已准备完成，通知等待中的旧客户端退出，再等待所有旧进程结束。
+  Call SignalSwapReady
+  Call WaitForOldAppExit
+
+  ; 同盘目录快速切换，失败时回滚并重试，保证原版本始终可运行。
+  StrCpy $R9 0
+  swap_retry:
+    IfFileExists "$INSTDIR\*.*" 0 swap_target_absent
+      RMDir /r "$R8"
+      ClearErrors
+      Rename "$INSTDIR" "$R8"
+      IfErrors swap_retry_wait
+    swap_target_absent:
+    ; 清理可能残留的空目录，避免阻碍新目录就位。
+    RMDir "$INSTDIR"
+    ClearErrors
+    Rename "$R7" "$INSTDIR"
+    IfErrors swap_promote_failed
+    Goto swap_done
+
+  swap_promote_failed:
+    ; 新目录未能就位：若旧目录已备份则立即回滚，保证旧版本可运行。
+    IfFileExists "$R8\LiveMixStudio.exe" 0 swap_retry_wait
+      Rename "$R8" "$INSTDIR"
+    Goto swap_retry_wait
+
+  swap_retry_wait:
+    IntOp $R9 $R9 + 1
+    IntCmp $R9 5 swap_abort
+    Call WaitForOldAppExit
+    Sleep 1000
+    Goto swap_retry
+
+  swap_done:
+  ; 删除旧版本备份；被占用时交给重启后清理，不阻断升级。
+  RMDir /r /REBOOTOK "$R8"
 
   CreateDirectory "$SMPROGRAMS\LiveMix Studio"
   CreateShortcut "$SMPROGRAMS\LiveMix Studio\LiveMix Studio.lnk" "$INSTDIR\LiveMixStudio.exe"
@@ -130,6 +221,34 @@ Section "LiveMix Studio" SecMain
   silent_relaunch:
     Call LaunchLiveMixStudio
   relaunch_done:
+  Goto section_end
+
+staging_failed:
+  RMDir /r "$R7"
+  Goto install_failed
+
+swap_abort:
+  ; 目标目录缺失时从备份还原旧版本，再清理暂存目录。
+  IfFileExists "$INSTDIR\LiveMixStudio.exe" swap_abort_recovered
+    RMDir /r "$INSTDIR"
+    IfFileExists "$R8\LiveMixStudio.exe" 0 swap_abort_recovered
+      Rename "$R8" "$INSTDIR"
+  swap_abort_recovered:
+  RMDir /r "$R7"
+  Goto install_failed
+
+install_failed:
+  ; 失败时通知等待中的客户端结束等待，并直接给出官网手动下载兜底提示（静默安装也可见）。
+  Call SignalSwapFailed
+  Call ShowManualDownloadFallback
+  ; 若旧版本仍完整可用则重新拉起，避免用户停在无窗口状态；重复启动由单实例保护兜住。
+  IfFileExists "$INSTDIR\LiveMixStudio.exe" 0 failure_done
+    Call LaunchLiveMixStudio
+  failure_done:
+  SetErrorLevel 1
+  Quit
+
+section_end:
 SectionEnd
 
 Section "Uninstall"

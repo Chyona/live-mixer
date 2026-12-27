@@ -489,11 +489,129 @@ void showInstallInProgressSplash()
         QThread::msleep(30);
     }
 #else
-    // Windows 安装器会在覆盖前等待所有 LiveMixStudio.exe 退出，
-    // 提示窗口只短暂展示，不能长时间占用进程。
+    // Windows 安装器会在目录切换前等待所有 LiveMixStudio.exe 退出，
+    // 重复启动的提示窗口只短暂展示，避免长时间占用进程。
     pumpUiEvents(1200);
 #endif
 }
+
+// 自动升级最终失败时的兜底提示：显式给出官网地址，用户可手动下载并安装最新包。
+void showManualDownloadFallbackDialog()
+{
+    auto *box = new QMessageBox(
+        QMessageBox::Warning, QStringLiteral("更新失败"),
+        QStringLiteral("自动更新失败，请前往官网 %1 下载并安装最新版本安装包。")
+            .arg(Brand::downloadPage()),
+        QMessageBox::NoButton, nullptr);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setWindowModality(Qt::ApplicationModal);
+    box->setWindowFlag(Qt::WindowStaysOnTopHint, true);
+    QPushButton *downloadButton = box->addButton(QStringLiteral("前往官网下载"),
+                                                 QMessageBox::AcceptRole);
+    QPushButton *closeButton = box->addButton(QStringLiteral("关闭"),
+                                              QMessageBox::RejectRole);
+    QObject::connect(downloadButton, &QPushButton::clicked, [] {
+        QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
+    });
+    box->setDefaultButton(closeButton);
+    box->show();
+    box->raise();
+    box->activateWindow();
+}
+
+#if defined(Q_OS_WIN)
+// 安装握手事件名必须与 LiveMixStudio.nsi 中的 SWAP_READY_EVENT / SWAP_FAILED_EVENT
+// 保持一致，后续版本继续沿用，以便平滑升级。
+constexpr wchar_t kUpdateSwapReadyEventName[] = L"LiveMixStudioUpdateSwapReady";
+constexpr wchar_t kUpdateSwapFailedEventName[] = L"LiveMixStudioUpdateSwapFailed";
+constexpr qint64 kWindowsInstallerWaitTimeoutMs = 15LL * 60 * 1000;
+
+// Windows 新版安装器先把文件解压到暂存目录，准备完成后再通过命名事件通知当前进程退出并切换目录。
+// 等待期间保持提示窗口并处理事件循环，用户在更新完成前重复双击会由单实例保护拦截。
+class WindowsUpdateHandshake
+{
+public:
+    enum class WaitResult
+    {
+        Ready,
+        Failed,
+        Exited,
+        TimedOut,
+    };
+
+    WindowsUpdateHandshake()
+    {
+        m_ready = CreateEventW(nullptr, TRUE, FALSE, kUpdateSwapReadyEventName);
+        m_failed = CreateEventW(nullptr, TRUE, FALSE, kUpdateSwapFailedEventName);
+        if (m_ready) {
+            ResetEvent(m_ready);
+        }
+        if (m_failed) {
+            ResetEvent(m_failed);
+        }
+        if (!m_ready || !m_failed) {
+            close();
+        }
+    }
+
+    ~WindowsUpdateHandshake() { close(); }
+
+    WindowsUpdateHandshake(const WindowsUpdateHandshake &) = delete;
+    WindowsUpdateHandshake &operator=(const WindowsUpdateHandshake &) = delete;
+
+    bool isValid() const { return m_ready && m_failed; }
+
+    WaitResult waitForInstaller(qint64 installerPid, qint64 timeoutMs) const
+    {
+        if (!isValid()) {
+            return WaitResult::TimedOut;
+        }
+        HANDLE handles[2] = {m_ready, m_failed};
+        const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + timeoutMs;
+        while (true) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            DWORD wait = WaitForMultipleObjects(2, handles, FALSE, 0);
+            if (wait == WAIT_OBJECT_0) {
+                return WaitResult::Ready;
+            }
+            if (wait == WAIT_OBJECT_0 + 1) {
+                return WaitResult::Failed;
+            }
+            if (installerPid > 0 && !isProcessAlive(installerPid)) {
+                // 安装器可能在退出前刚发出结果事件，再检查一次避免误判。
+                wait = WaitForMultipleObjects(2, handles, FALSE, 0);
+                if (wait == WAIT_OBJECT_0) {
+                    return WaitResult::Ready;
+                }
+                if (wait == WAIT_OBJECT_0 + 1) {
+                    return WaitResult::Failed;
+                }
+                return WaitResult::Exited;
+            }
+            if (QDateTime::currentMSecsSinceEpoch() >= deadline) {
+                return WaitResult::TimedOut;
+            }
+            QThread::msleep(30);
+        }
+    }
+
+private:
+    void close()
+    {
+        if (m_ready) {
+            CloseHandle(m_ready);
+            m_ready = nullptr;
+        }
+        if (m_failed) {
+            CloseHandle(m_failed);
+            m_failed = nullptr;
+        }
+    }
+
+    HANDLE m_ready = nullptr;
+    HANDLE m_failed = nullptr;
+};
+#endif
 
 QString currentVersion()
 {
@@ -766,6 +884,7 @@ bool UpdateService::installPendingUpdate()
                           .arg(pending.attempts)
                           .arg(pending.lastAttemptAt));
         removePendingUpdate(true);
+        showManualDownloadFallbackDialog();
         return false;
     }
 
@@ -835,11 +954,59 @@ bool UpdateService::installPendingUpdate()
     info.url = pending.url;
     info.sha256 = pending.sha256;
     qint64 startedPid = 0;
+#if defined(Q_OS_WIN)
+    WindowsUpdateHandshake handshake;
+#endif
     const InstallOutcome outcome = beginInstall(info, filePath, nullptr, true, &startedPid);
     if (outcome == InstallOutcome::Started) {
         if (startedPid > 0) {
             recordPendingInstallerPid(startedPid);
         }
+#if defined(Q_OS_WIN)
+        // 新版安装器会先解压到暂存目录再通知进程退出切换；等待期间保持提示窗口不退出。
+        if (handshake.isValid() && startedPid > 0) {
+            const WindowsUpdateHandshake::WaitResult waitResult =
+                handshake.waitForInstaller(startedPid, kWindowsInstallerWaitTimeoutMs);
+            if (waitResult == WindowsUpdateHandshake::WaitResult::Ready) {
+                qInfo() << "Update installer is ready to swap; exiting for installation:"
+                        << pending.version;
+                return true;
+            }
+            auto finishFailedAttempt = [&] {
+                pending.state = QStringLiteral("downloaded");
+                pending.installerPid = 0;
+                if (pending.attempts >= kMaxPendingInstallAttempts) {
+                    reportFailure(QStringLiteral("自动更新多次安装失败，已放弃该更新包"),
+                                  QStringLiteral("version=%1; attempts=%2")
+                                      .arg(pending.version)
+                                      .arg(pending.attempts));
+                    removePendingUpdate(true);
+                } else {
+                    writePendingUpdate(pending);
+                }
+            };
+            if (waitResult == WindowsUpdateHandshake::WaitResult::Failed) {
+                qWarning() << "Update installer reported failure before swap; version"
+                           << pending.version;
+                // 安装器已直接弹出官网手动下载兜底提示，此处恢复状态后继续启动当前版本。
+                finishFailedAttempt();
+                return false;
+            }
+            const bool timedOut =
+                waitResult == WindowsUpdateHandshake::WaitResult::TimedOut;
+            const QString reason =
+                timedOut ? QStringLiteral("安装程序超时未完成")
+                         : QStringLiteral("安装程序异常退出");
+            reportFailure(QStringLiteral("自动更新：%1").arg(reason),
+                          QStringLiteral("version=%1; installerPid=%2")
+                              .arg(pending.version)
+                              .arg(startedPid));
+            finishFailedAttempt();
+            // 安装器未给出任何提示即失败或超时：由客户端兜底引导手动下载最新包。
+            showManualDownloadFallbackDialog();
+            return false;
+        }
+#endif
         const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - splashShownAt;
         if (elapsed < kInstallSplashMinVisibleMs) {
             pumpUiEvents(static_cast<int>(kInstallSplashMinVisibleMs - elapsed));
@@ -1142,8 +1309,8 @@ void UpdateService::promptManualDownload(const QString &version, QWidget *parent
     }
     QMessageBox box(QMessageBox::Information, QStringLiteral("发现新版本"),
                     QStringLiteral("发现新版本 v%1，但当前平台缺少可用的安装包或下载地址配置有误，"
-                                   "无法自动升级。\n\n请前往官网手动下载新版本安装包。")
-                        .arg(versionWithoutPrefix(version)),
+                                   "无法自动升级。\n\n请前往官网 %2 下载并安装最新版本安装包。")
+                        .arg(versionWithoutPrefix(version), Brand::downloadPage()),
                     QMessageBox::NoButton, parent);
     QPushButton *downloadButton = box.addButton(QStringLiteral("前往官网下载"),
                                                QMessageBox::AcceptRole);
@@ -1177,8 +1344,8 @@ void UpdateService::promptCheckFailure(const QString &reason, QWidget *parent)
     }
     QMessageBox box(QMessageBox::Warning, QStringLiteral("检查更新"),
                     QStringLiteral("检查更新失败：%1\n\n暂时无法获取最新版本信息，"
-                                   "可前往官网手动下载最新版本安装包升级。")
-                        .arg(reason),
+                                   "可前往官网 %2 下载并安装最新版本安装包升级。")
+                        .arg(reason, Brand::downloadPage()),
                     QMessageBox::NoButton, parent);
     QPushButton *downloadButton = box.addButton(QStringLiteral("前往官网下载"),
                                                QMessageBox::AcceptRole);
@@ -1738,7 +1905,8 @@ UpdateService::InstallOutcome UpdateService::beginInstall(const UpdateInfo &info
             QMessageBox::information(
                 parent, QStringLiteral("无法自动安装"),
                 QStringLiteral("当前运行环境不是 .app 应用包，无法自动覆盖安装。"
-                               "请在浏览器中打开官网手动下载安装包。"));
+                               "请前往官网 %1 下载并安装最新版本安装包。")
+                    .arg(Brand::downloadPage()));
             QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
         }
         return InstallOutcome::Failed;
@@ -1750,7 +1918,8 @@ UpdateService::InstallOutcome UpdateService::beginInstall(const UpdateInfo &info
             QMessageBox::information(
                 parent, QStringLiteral("无法自动安装"),
                 QStringLiteral("当前为开发构建，不支持自动覆盖安装。"
-                               "请在浏览器中打开官网手动下载安装包。"));
+                               "请前往官网 %1 下载并安装最新版本安装包。")
+                    .arg(Brand::downloadPage()));
             QDesktopServices::openUrl(QUrl(Brand::downloadPage()));
         }
         return InstallOutcome::Failed;
@@ -2071,7 +2240,7 @@ UpdateService::InstallOutcome UpdateService::beginInstall(const UpdateInfo &info
         "  fi\n"
         "  if [ \"$SILENT\" = \"0\" ]; then\n"
         "    ( /usr/bin/osascript -e 'display dialog \"自动升级失败，已恢复并重新打开旧版本。"
-        "请前往 %5 手动下载新版本。\" buttons {\"知道了\"} "
+        "请前往官网 %5 下载并安装最新版本安装包。\" buttons {\"知道了\"} "
         "default button 1 with title \"LiveMix Studio\"' >/dev/null 2>&1 & )\n"
         "  fi\n"
         "  /bin/rm -rf \"$UPDATEDIR\" >/dev/null 2>&1\n"
@@ -2155,11 +2324,12 @@ void UpdateService::failUpdate(QWidget *parent, const QString &reportMessage,
     // 先上报再弹窗：即使用户不关闭弹窗或直接退出，错误也已经进入发送队列。
     reportFailure(reportMessage, detail);
     if (!parent) {
+        showManualDownloadFallbackDialog();
         return;
     }
     QMessageBox box(QMessageBox::Warning, QStringLiteral("更新失败"),
-                    QStringLiteral("%1\n\n可以前往官网手动下载新版本安装包。")
-                        .arg(displayMessage),
+                    QStringLiteral("%1\n\n自动更新失败，请前往官网 %2 下载并安装最新版本安装包。")
+                        .arg(displayMessage, Brand::downloadPage()),
                     QMessageBox::NoButton, parent);
     QPushButton *manualButton = box.addButton(QStringLiteral("前往官网下载"),
                                               QMessageBox::AcceptRole);
