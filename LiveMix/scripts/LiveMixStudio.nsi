@@ -127,6 +127,10 @@ Section "LiveMix Studio" SecMain
   SetShellVarContext all
   SetRegView 64
 
+  ; 安装器可能继承旧客户端或资源管理器的当前工作目录，先切到 $TEMP，
+  ; 避免后续清理/重命名目录时因目录仍被作为工作目录占用而失败。
+  SetOutPath "$TEMP"
+
   StrCpy $R7 "$INSTDIR.livemix-new"
   StrCpy $R8 "$INSTDIR.livemix-old"
 
@@ -157,6 +161,11 @@ Section "LiveMix Studio" SecMain
   SetOutPath "$R7"
   File /r "${APP_SOURCE_DIR}\*"
   WriteUninstaller "$R7\Uninstall.exe"
+
+  ; NSIS 的 SetOutPath 会把安装器进程的当前工作目录切到 $R7，而 Windows 不允许
+  ; 重命名或删除仍作为某进程当前工作目录的目录：不先切回 $TEMP，后续把暂存目录
+  ; 重命名为安装目录会一直失败，失败分支的 RMDir 也删不掉暂存目录。
+  SetOutPath "$TEMP"
 
   ; 校验关键文件齐全后才进行目录切换，任何缺失都保留当前版本。
   IfFileExists "$R7\LiveMixStudio.exe" 0 staging_failed

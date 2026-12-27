@@ -1685,6 +1685,32 @@ void TestLiveMixUpdate::windowsInstallerContractMatchesClient()
     QVERIFY(readySignalIndex > 0);
     QVERIFY2(renameIndex > readySignalIndex,
              "必须先通知旧客户端退出，再切换安装目录");
+
+    // NSIS 的 SetOutPath 会把安装器进程的当前工作目录切到输出目录，而 Windows
+    // 不允许重命名或删除仍作为当前工作目录的目录。解压到暂存目录后必须先用
+    // SetOutPath "$TEMP" 把工作目录移出 $R7，否则 Rename "$R7" "$INSTDIR"
+    // 必然因共享冲突失败，失败分支的 RMDir 也删不掉暂存目录。
+    const int sectionStartIndex =
+        nsi.indexOf(QStringLiteral("Section \"LiveMix Studio\" SecMain"));
+    const int stageSetOutIndex = nsi.indexOf(QStringLiteral("SetOutPath \"$R7\""));
+    const int resetCwdIndex =
+        nsi.indexOf(QStringLiteral("SetOutPath \"$TEMP\""), stageSetOutIndex + 1);
+    const int firstStageCheckIndex = nsi.indexOf(
+        QStringLiteral("IfFileExists \"$R7\\LiveMixStudio.exe\" 0 staging_failed"));
+    const int promoteIndex = nsi.indexOf(QStringLiteral("Rename \"$R7\" \"$INSTDIR\""));
+    QVERIFY(sectionStartIndex >= 0);
+    QVERIFY(stageSetOutIndex > sectionStartIndex);
+    const int initialTempIndex =
+        nsi.indexOf(QStringLiteral("SetOutPath \"$TEMP\""), sectionStartIndex);
+    QVERIFY2(initialTempIndex > sectionStartIndex && initialTempIndex < stageSetOutIndex,
+             "安装开始时必须先切到 $TEMP，避免继承的工作目录阻碍清理/重命名安装目录");
+    QVERIFY2(resetCwdIndex > stageSetOutIndex,
+             "解压到暂存目录后必须用 SetOutPath $TEMP 移出安装器工作目录，"
+             "否则目录切换会因 CWD 被占用而失败");
+    QVERIFY2(firstStageCheckIndex > resetCwdIndex,
+             "必须在关键文件校验（失败会跳转 staging_failed 清理暂存目录）之前切走工作目录");
+    QVERIFY2(promoteIndex > resetCwdIndex,
+             "必须在暂存目录切换之前切走工作目录");
     QVERIFY(updateCpp.contains(
         QStringLiteral("waitForInstaller(startedPid, kWindowsInstallerWaitTimeoutMs)")));
 
