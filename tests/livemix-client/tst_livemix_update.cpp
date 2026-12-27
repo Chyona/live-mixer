@@ -1490,7 +1490,10 @@ void TestLiveMixUpdate::updateVersionDisplayAvoidsDuplicatePrefix()
         UpdateService::instance().check(true, &parent);
     });
     QVERIFY2(updateDialog.seen, "应弹出「发现新版本」对话框");
+    // macOS 上 QMessageBox 不保留窗口标题（平台惯例），仅在保留标题的平台校验。
+#ifndef Q_OS_MACOS
     QCOMPARE(updateDialog.title, QStringLiteral("发现新版本"));
+#endif
     QVERIFY2(updateDialog.text.contains(
                  QStringLiteral("发现新版本 v2.2.0（当前 v2.1.0）")),
              qPrintable(updateDialog.text));
@@ -1577,8 +1580,10 @@ void TestLiveMixUpdate::updateVersionDisplayAvoidsDuplicatePrefix()
              qPrintable(progress->labelText()));
     QVERIFY2(clickProgressCancelButton(progress), "下载进度弹窗应提供取消按钮");
     QVERIFY(waitForCondition([&] {
+        const QString extension = packageExtension();
         const QStringList leftovers = QDir(updatesDir()).entryList(
-            {QStringLiteral("*.exe"), QStringLiteral("*.exe.part")}, QDir::Files);
+            {QStringLiteral("*") + extension, QStringLiteral("*") + extension + QStringLiteral(".part")},
+            QDir::Files);
         return leftovers.isEmpty() && !QFileInfo::exists(pendingUpdatePath())
             && visibleProgressDialog() == nullptr;
     }, 5000));
@@ -1603,17 +1608,17 @@ void TestLiveMixUpdate::autoDownloadWithVPrefixedVersion()
     QVERIFY(UpdateService::instance().hasPendingUpdate());
 
     const QJsonObject pending = readPending();
+    const QString expectedFileName =
+        QStringLiteral("LiveMixStudio-v2.2.0-setup") + packageExtension();
     QCOMPARE(pending.value(QStringLiteral("version")).toString(),
              QStringLiteral("v2.2.0"));
-    QCOMPARE(pending.value(QStringLiteral("fileName")).toString(),
-             QStringLiteral("LiveMixStudio-v2.2.0-setup.exe"));
+    QCOMPARE(pending.value(QStringLiteral("fileName")).toString(), expectedFileName);
     QCOMPARE(pending.value(QStringLiteral("platform")).toString(), currentPlatformKey());
     QCOMPARE(pending.value(QStringLiteral("state")).toString(),
              QStringLiteral("downloaded"));
     QCOMPARE(pending.value(QStringLiteral("sha256")).toString().toLower(),
              sha256Hex(package));
-    const QString packagePath =
-        QDir(updatesDir()).filePath(QStringLiteral("LiveMixStudio-v2.2.0-setup.exe"));
+    const QString packagePath = QDir(updatesDir()).filePath(expectedFileName);
     QVERIFY(QFileInfo::exists(packagePath));
     QCOMPARE(readFile(packagePath), package);
     QCOMPARE(UpdateService::instance().pendingUpdateVersion(), QStringLiteral("v2.2.0"));
