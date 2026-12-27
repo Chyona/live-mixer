@@ -186,14 +186,18 @@ int main(int argc, char *argv[])
     // 上次启动时已在后台下载好的更新包：在创建主窗口前静默安装并退出当前进程，
     // 由安装器/升级脚本替换应用后启动新版本；开发预览模式与开发构建跳过以免
     // 误替换或切到旧的已安装版本。
-    if (!previewMode && !developmentBuild
-        && UpdateService::instance().hasPendingUpdate()) {
-        ConfigStore startupConfig;
-        startupConfig.load();
-        Telemetry::start(&startupConfig);
-        if (UpdateService::instance().installPendingUpdate()) {
-            return 0;
+    if (!previewMode && !developmentBuild) {
+        if (UpdateService::instance().hasPendingUpdate()) {
+            ConfigStore startupConfig;
+            startupConfig.load();
+            Telemetry::start(&startupConfig);
+            if (UpdateService::instance().installPendingUpdate()) {
+                return 0;
+            }
         }
+        // 升级完成后新版本首次启动时清理旧安装包、解压目录等残留，
+        // 同时回收异常中断或手动升级留下的孤儿文件，避免长期占用磁盘。
+        UpdateService::instance().cleanupOrphanedUpdateFiles();
     }
 
     MainWindow window;
