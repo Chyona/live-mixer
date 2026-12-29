@@ -75,6 +75,7 @@ private slots:
     void videoPreviewSeekSliderMapsClickInMilliseconds();
     void llmModelSelectDefaultsToAutoAndSelectsByKeyboard();
     void llmModelSelectSearchFiltersAndEscClosesPopup();
+    void llmModelSelectReopenKeepsListLaidOut();
 
 private:
     QTemporaryDir *m_dir = nullptr;
@@ -548,6 +549,68 @@ void TestLiveMixUi::llmModelSelectSearchFiltersAndEscClosesPopup()
     QCOMPARE(spy.count(), 1);
     QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("qwen3.8-flash"));
     QVERIFY(visibleModelPopup() == nullptr);
+}
+
+void TestLiveMixUi::llmModelSelectReopenKeepsListLaidOut()
+{
+    LlmModelSelect select;
+    select.resize(404, 35);
+    select.show();
+    QTest::qWait(20);
+
+    select.openPopup();
+    QTest::qWait(20);
+    QWidget *popup = visibleModelPopup();
+    QVERIFY(popup != nullptr);
+    auto *autoRow = findPopupRow(popup, QStringLiteral("自动"));
+    QVERIFY(autoRow != nullptr);
+    QVERIFY(autoRow->isVisible());
+    QVERIFY(autoRow->width() > 0);
+
+    // 不选择直接关闭后再次打开：列表行必须保留有效宽度，不能显示成空列表。
+    auto *search = popup->findChild<QLineEdit *>();
+    QVERIFY(search != nullptr);
+    QTest::keyClick(search, Qt::Key_Escape);
+    QTest::qWait(20);
+    QVERIFY(visibleModelPopup() == nullptr);
+
+    select.openPopup();
+    QTest::qWait(20);
+    popup = visibleModelPopup();
+    QVERIFY(popup != nullptr);
+    autoRow = findPopupRow(popup, QStringLiteral("自动"));
+    QVERIFY(autoRow != nullptr);
+    QVERIFY(!autoRow->isHidden());
+    QVERIFY(autoRow->width() > 0);
+    QAbstractButton *flash = findPopupRow(popup, QStringLiteral("DeepSeek-V4.1-Flash"));
+    QVERIFY(flash != nullptr);
+    QVERIFY(!flash->isHidden());
+    QVERIFY(flash->width() > 0);
+
+    // 搜索过滤后关闭再打开：搜索词清空、全部模型恢复且布局正常。
+    search = popup->findChild<QLineEdit *>();
+    QVERIFY(search != nullptr);
+    search->setText(QStringLiteral("deepseek"));
+    QTest::qWait(20);
+    QTest::keyClick(search, Qt::Key_Escape);
+    QTest::qWait(20);
+    QVERIFY(visibleModelPopup() == nullptr);
+
+    select.openPopup();
+    QTest::qWait(20);
+    popup = visibleModelPopup();
+    QVERIFY(popup != nullptr);
+    search = popup->findChild<QLineEdit *>();
+    QVERIFY(search != nullptr);
+    QVERIFY(search->text().isEmpty());
+    autoRow = findPopupRow(popup, QStringLiteral("自动"));
+    QVERIFY(autoRow != nullptr);
+    QVERIFY(!autoRow->isHidden());
+    QVERIFY(autoRow->width() > 0);
+    QAbstractButton *gpt = findPopupRow(popup, QStringLiteral("gpt-6-luna"));
+    QVERIFY(gpt != nullptr);
+    QVERIFY(!gpt->isHidden());
+    QVERIFY(gpt->width() > 0);
 }
 
 int main(int argc, char **argv)

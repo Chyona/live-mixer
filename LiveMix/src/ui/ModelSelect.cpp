@@ -642,8 +642,13 @@ void ModelSelectPopup::updateFilter(const QString &query)
                               ? QStringLiteral("%1 个模型").arg(totalModels)
                               : QStringLiteral("%1/%2").arg(visibleModels).arg(totalModels));
 
-    m_listLayout->activate();
-    m_list->adjustSize();
+    // 弹窗隐藏时不要重新布局：隐藏状态下 sizeHint 宽度只包含布局边距，
+    // adjustSize 会把列表压缩成 0 宽，再次打开时模型行宽度为 0 显示成空列表。
+    m_listLayout->invalidate();
+    if (m_list->isVisible()) {
+        m_listLayout->activate();
+        m_list->adjustSize();
+    }
 }
 
 void ModelSelectPopup::handleQueryChanged(const QString &text)
