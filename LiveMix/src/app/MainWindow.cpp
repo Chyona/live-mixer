@@ -13,6 +13,7 @@
 #include "../media/FfmpegLocator.h"
 #include "../media/FfmpegUtils.h"
 #include "../media/MediaProbe.h"
+#include "../media/MergeService.h"
 #include "../media/RecordingService.h"
 #include "../model/PromptCatalog.h"
 #include "../services/ClipTaskManager.h"
@@ -39,6 +40,7 @@
 #include "../ui/Controls.h"
 #include "../ui/DraftDownloadDialog.h"
 #include "../ui/Icons.h"
+#include "../ui/MergeDialog.h"
 #include "../ui/ModelSelect.h"
 #include "../ui/VideoExportDialog.h"
 #include "../ui/Overlays.h"
@@ -85,6 +87,7 @@
 #include <QShortcut>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStorageInfo>
 #include <QSystemTrayIcon>
 #include <QTextDocument>
 #include <QThread>
@@ -92,6 +95,8 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWindow>
+
+#include <algorithm>
 
 #include <functional>
 
@@ -911,9 +916,20 @@ MainWindow::MainWindow(QWidget *parent)
                 QStringLiteral("startup"), QStringLiteral("恢复中断录制记录失败"),
                 recoveryError, QString(), QStringLiteral("recover_recordings"));
         }
+        QString mergeRecoveryError;
+        if (!m_repository->recoverInterruptedMerges(&mergeRecoveryError)) {
+            qWarning() << "Failed to recover interrupted merges:" << mergeRecoveryError;
+            Telemetry::reportRuntimeError(
+                QStringLiteral("startup"), QStringLiteral("恢复中断合并任务失败"),
+                mergeRecoveryError, QString(), QStringLiteral("recover_merges"));
+        }
     }
     m_recording = std::make_unique<RecordingService>(m_configStore.get(),
                                                      m_repository.get());
+    m_merge = std::make_unique<MergeService>(m_configStore.get(), m_repository.get());
+    if (databaseOpened) {
+        m_merge->cleanupLeftovers();
+    }
     m_clipTasks = std::make_unique<ClipTaskManager>(
         m_repository.get(), m_configStore.get(),
         [](const LiveClipRequest &request, QObject *) -> ClipTaskRunner * {
@@ -1067,6 +1083,10 @@ MainWindow::~MainWindow()
     if (m_recording) {
         m_recording->shutdown();
     }
+
+    if (m_merge) {
+        m_merge->shutdown();
+    }
 }
 
 void MainWindow::initializeBackgroundServices(bool enableUpdateCheck)
@@ -1104,6 +1124,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
     if (m_recording) {
         m_recording->stopAllAndWait(4000);
+    }
+    if (m_merge) {
+        m_merge->shutdown();
     }
     QWidget::closeEvent(event);
 }
@@ -1736,7 +1759,62 @@ void MainWindow::wireSignals()
     });
     connect(m_material, &MaterialPage::deleteSourceRequested, this,
             &MainWindow::deleteSource);
+    connect(m_material, &MaterialPage::mergeRequested, this,
+            &MainWindow::openMergeDialog);
+    connect(m_material, &MaterialPage::mergeCancelRequested, this,
+            [this](qint64 sourceId) {
+                if (!m_merge || !m_merge->cancelMerge(sourceId)) {
+                    showToast(QStringLiteral("未找到正在进行的合并任务。"));
+                }
+            });
+    connect(m_material, &MaterialPage::mergeRetryRequested, this,
+            &MainWindow::retryMerge);
+    connect(m_material, &MaterialPage::showMergeSourcesRequested, this,
+            &MainWindow::openMergeSourcesDialog);
     connect(m_material, &MaterialPage::toastRequested, this, &MainWindow::showToast);
+
+    if (m_merge) {
+        connect(m_merge.get(), &MergeService::mergeProgress, this,
+                [this](qint64 sourceId, int percent) {
+                    if (m_material) {
+                        m_material->updateMergeProgress(sourceId, percent);
+                    }
+                });
+        connect(m_merge.get(), &MergeService::mergeFinished, this,
+                [this](qint64 sourceId, bool success, bool cancelled,
+                       const QString &message) {
+                    if (cancelled) {
+                        refreshMaterialLibrary();
+                        showToast(QStringLiteral("已取消合并，原素材已恢复。"));
+                        return;
+                    }
+                    refreshMaterialLibrary();
+                    if (success) {
+                        QString title;
+                        if (m_repository && m_repository->isOpen()) {
+                            QString error;
+                            const MediaSource source = m_repository->source(sourceId, &error);
+                            title = source.title;
+                        }
+                        if (m_stack && m_material && m_stack->currentWidget() == m_material) {
+                            m_material->revealSource(sourceId);
+                        }
+                        showToast(title.isEmpty()
+                                      ? QStringLiteral("合并完成")
+                                      : QStringLiteral("已合并为「%1」").arg(title));
+                        refreshResults();
+                        refreshTasks();
+                        return;
+                    }
+                    QString detail = message;
+                    if (detail.size() > 120) {
+                        detail = detail.left(117) + QStringLiteral("…");
+                    }
+                    showToast(detail.isEmpty()
+                                  ? QStringLiteral("合并失败")
+                                  : QStringLiteral("合并失败：%1").arg(detail));
+                });
+    }
 
     connect(m_recording.get(), &RecordingService::sourceAdded, this,
             [this](qint64 sourceId, qint64 pendingId) {
@@ -3925,10 +4003,161 @@ void MainWindow::updateDraftStatusBar()
                               indicator->draftRowId);
 }
 
+void MainWindow::openMergeDialog(const QVector<qint64> &sourceIds)
+{
+    if (!m_repository || !m_repository->isOpen()) {
+        showToast(QStringLiteral("本地数据库不可用，无法合并素材。"));
+        return;
+    }
+    if (m_merge && m_merge->hasActiveMerge()) {
+        showToast(QStringLiteral("已有合并任务正在进行，请等待完成后再试。"));
+        return;
+    }
+    QVector<MediaSource> sources;
+    sources.reserve(sourceIds.size());
+    for (qint64 sourceId : sourceIds) {
+        QString error;
+        const MediaSource source = m_repository->source(sourceId, &error);
+        if (source.id < 0 || !source.isReady()) {
+            showToast(error.isEmpty() ? QStringLiteral("部分素材状态已变化，请刷新后重试。")
+                                      : error);
+            refreshMaterialLibrary();
+            return;
+        }
+        sources.append(source);
+    }
+    if (sources.size() < 2) {
+        showToast(QStringLiteral("至少选择 2 段素材进行合并"));
+        return;
+    }
+    // 默认按录制/导入时间正序：先录制的素材排在前面，确认弹窗中仍可调整。
+    std::sort(sources.begin(), sources.end(),
+              [](const MediaSource &left, const MediaSource &right) {
+                  if (left.createdAtMs != right.createdAtMs) {
+                      return left.createdAtMs < right.createdAtMs;
+                  }
+                  return left.id < right.id;
+              });
+
+    qint64 requiredBytes = 0;
+    for (const MediaSource &source : sources) {
+        requiredBytes += qMax<qint64>(0, source.sizeBytes);
+    }
+    qint64 availableBytes = -1;
+    const AppConfig config = m_configStore ? m_configStore->config() : AppConfig();
+    QString dirPath = config.storage.recordingDir.trimmed();
+    if (dirPath.isEmpty()) {
+        dirPath = QDir(QStandardPaths::writableLocation(QStandardPaths::MoviesLocation))
+                      .filePath(QStringLiteral("LiveMix/Recordings"));
+    }
+    QDir probeDir(dirPath);
+    while (!probeDir.exists() && !probeDir.isRoot()) {
+        if (!probeDir.cdUp()) {
+            break;
+        }
+    }
+    if (probeDir.exists()) {
+        const QStorageInfo storage(probeDir.absolutePath());
+        if (storage.isValid() && storage.isReady()) {
+            availableBytes = storage.bytesAvailable();
+        }
+    }
+
+    auto *dialog = new MergeDialog(sources, requiredBytes, availableBytes);
+    connect(dialog, &MergeDialog::mergeConfirmed, this,
+            [this](const QVector<qint64> &orderedIds, const QString &title) {
+                if (m_modalOverlay) {
+                    m_modalOverlay->closeModal();
+                }
+                startMerge(orderedIds, title);
+            });
+    if (m_modalOverlay) {
+        m_modalOverlay->showModal(dialog);
+    }
+}
+
+void MainWindow::startMerge(const QVector<qint64> &sourceIds, const QString &title)
+{
+    if (!m_merge) {
+        showToast(QStringLiteral("合并服务不可用。"));
+        return;
+    }
+    const MergeService::StartResult result = m_merge->startMerge(sourceIds, title);
+    if (!result.ok) {
+        showToast(result.error.isEmpty() ? QStringLiteral("开始合并失败。") : result.error);
+        refreshMaterialLibrary();
+        return;
+    }
+    if (m_material) {
+        m_material->exitSelectionMode();
+    }
+    refreshMaterialLibrary();
+    if (m_material && m_stack && m_stack->currentWidget() == m_material) {
+        m_material->revealSource(result.sourceId, false);
+    }
+}
+
+void MainWindow::retryMerge(qint64 sourceId)
+{
+    if (!m_merge) {
+        showToast(QStringLiteral("合并服务不可用。"));
+        return;
+    }
+    const MergeService::StartResult result = m_merge->retryMerge(sourceId);
+    if (!result.ok) {
+        showToast(result.error.isEmpty() ? QStringLiteral("重试合并失败。") : result.error);
+        refreshMaterialLibrary();
+        return;
+    }
+    refreshMaterialLibrary();
+    if (m_material && m_stack && m_stack->currentWidget() == m_material) {
+        m_material->revealSource(result.sourceId, false);
+    }
+}
+
+void MainWindow::openMergeSourcesDialog(qint64 sourceId)
+{
+    if (!m_repository || !m_repository->isOpen() || !m_modalOverlay) {
+        return;
+    }
+    QString error;
+    const MediaSource source = m_repository->source(sourceId, &error);
+    if (source.id < 0) {
+        showToast(error);
+        return;
+    }
+    QVector<MediaSource> children;
+    for (qint64 childId : source.mergedFrom) {
+        QString childError;
+        const MediaSource child = m_repository->source(childId, &childError);
+        if (child.id >= 0) {
+            children.append(child);
+        }
+    }
+    if (children.isEmpty()) {
+        showToast(QStringLiteral("未找到原素材记录。"));
+        return;
+    }
+    auto *dialog = new MergeSourcesDialog(children);
+    connect(dialog, &MergeSourcesDialog::previewRequested, this, [this](qint64 childId) {
+        if (m_modalOverlay) {
+            m_modalOverlay->closeModal();
+        }
+        openVideoPreview(childId);
+    });
+    m_modalOverlay->showModal(dialog);
+}
+
 void MainWindow::deleteSource(qint64 sourceId)
 {
     if (m_recording && m_recording->isRecording(sourceId)) {
         showToast(QStringLiteral("录制进行中，请先停止录制。"));
+        return;
+    }
+    if ((m_merge && m_merge->isMerging(sourceId))
+        || (m_repository && m_repository->isOpen()
+            && m_repository->source(sourceId).isMerging())) {
+        showToast(QStringLiteral("合并进行中，请先取消合并。"));
         return;
     }
     if (!m_repository || !m_repository->isOpen()) {
@@ -3936,6 +4165,7 @@ void MainWindow::deleteSource(qint64 sourceId)
         return;
     }
     QString error;
+    const MediaSource source = m_repository->source(sourceId, &error);
     if (!m_repository->removeSource(sourceId, &error)) {
         Telemetry::reportRuntimeError(QStringLiteral("persistence"),
                                       QStringLiteral("删除源视频失败"), error,
@@ -3943,6 +4173,13 @@ void MainWindow::deleteSource(qint64 sourceId)
                                       QStringLiteral("delete_source"));
         showToast(QStringLiteral("删除失败：%1").arg(error));
         return;
+    }
+    const bool wasMerged = source.isMerged();
+    if (wasMerged && !source.localPath.trimmed().isEmpty()) {
+        // 合并结果由应用生成，删除时一并清理；原素材文件不受影响。
+        QFile::remove(source.localPath);
+        QFile::remove(source.localPath + QStringLiteral(".part"));
+        QFile::remove(source.localPath + QStringLiteral(".concat.txt"));
     }
     if (sourceId == m_resultsSourceId) {
         m_resultsSourceId = -1;
@@ -3952,7 +4189,8 @@ void MainWindow::deleteSource(qint64 sourceId)
     // 草稿、ASR 缓存与任务记录通过外键级联删除，相关页面需要同步刷新。
     refreshResults();
     refreshTasks();
-    showToast(QStringLiteral("已从视频库移除，本地文件保留。"));
+    showToast(wasMerged ? QStringLiteral("已删除合并视频，原素材已恢复到视频库。")
+                        : QStringLiteral("已从视频库移除，本地文件保留。"));
 }
 
 void MainWindow::openVideoPreview(qint64 sourceId)

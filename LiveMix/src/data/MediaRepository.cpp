@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSet>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
@@ -16,7 +17,7 @@
 
 namespace {
 
-constexpr int kSchemaVersion = 8;
+constexpr int kSchemaVersion = 9;
 
 // SQLite NOT NULL TEXT columns reject a null QString, but Qt's default
 // constructed QString is null. Normalize empty user-facing text to "".
@@ -370,6 +371,19 @@ bool MediaRepository::ensureSchema(QString *error)
         QStringLiteral(
             "CREATE INDEX IF NOT EXISTS idx_media_sources_status_created "
             "ON media_sources(status, created_at_ms DESC)"),
+        // 合并素材与子素材的归属关系：parent_id 为合并结果，child_id 按 position
+        // 顺序拼接。子素材有记录时折叠进合并素材，不单独出现在视频库列表；
+        // 删除合并素材会级联删除关联，子素材自动恢复为独立卡片。
+        QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS source_merge_links ("
+            "parent_id INTEGER NOT NULL REFERENCES media_sources(id) ON DELETE CASCADE,"
+            "child_id INTEGER NOT NULL UNIQUE REFERENCES media_sources(id) ON DELETE CASCADE,"
+            "position INTEGER NOT NULL,"
+            "PRIMARY KEY (parent_id, child_id)"
+            ")"),
+        QStringLiteral(
+            "CREATE INDEX IF NOT EXISTS idx_source_merge_links_parent "
+            "ON source_merge_links(parent_id, position)"),
         QStringLiteral(
             "CREATE INDEX IF NOT EXISTS idx_recording_sessions_source "
             "ON recording_sessions(source_id, status)"),
@@ -589,7 +603,7 @@ bool MediaRepository::ensureSchema(QString *error)
     }
 
     QString versionError;
-    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 8"), &versionError)) {
+    if (!execSchema(m_db, QStringLiteral("PRAGMA user_version = 9"), &versionError)) {
         m_db.rollback();
         if (error) {
             *error = QStringLiteral("写入数据库版本失败：%1").arg(versionError);
@@ -619,6 +633,7 @@ QVector<MediaSource> MediaRepository::sources(QString *error) const
 
     QSqlQuery query(m_db);
     query.setForwardOnly(true);
+    // 已折叠进合并素材的子素材不单独出现在视频库列表，由合并素材卡片代表。
     const QString sql = QStringLiteral(
         "SELECT id, title, source_kind, source_uri, local_path, note, status,"
         " duration_ms, size_bytes, probe_json, error_message,"
@@ -626,6 +641,7 @@ QVector<MediaSource> MediaRepository::sources(QString *error) const
         " (SELECT COUNT(*) FROM clip_drafts"
         "  WHERE clip_drafts.source_id = media_sources.id) AS draft_count"
         " FROM media_sources"
+        " WHERE id NOT IN (SELECT child_id FROM source_merge_links)"
         " ORDER BY CASE status WHEN 'recording' THEN 0 WHEN 'ready' THEN 1 ELSE 2 END,"
         " created_at_ms DESC");
     if (!query.exec(sql)) {
@@ -634,8 +650,26 @@ QVector<MediaSource> MediaRepository::sources(QString *error) const
         }
         return result;
     }
+    QHash<qint64, QVector<qint64>> mergedChildren;
+    QSqlQuery linkQuery(m_db);
+    linkQuery.setForwardOnly(true);
+    if (!linkQuery.exec(QStringLiteral(
+            "SELECT parent_id, child_id FROM source_merge_links"
+            " ORDER BY parent_id ASC, position ASC"))) {
+        if (error) {
+            *error = QStringLiteral("读取合并素材关系失败：%1")
+                         .arg(linkQuery.lastError().text());
+        }
+        return result;
+    }
+    while (linkQuery.next()) {
+        mergedChildren[linkQuery.value(0).toLongLong()].append(
+            linkQuery.value(1).toLongLong());
+    }
     while (query.next()) {
-        result.append(sourceFromQuery(query));
+        MediaSource source = sourceFromQuery(query);
+        source.mergedFrom = mergedChildren.value(source.id);
+        result.append(source);
     }
     return result;
 }
@@ -879,7 +913,11 @@ bool MediaRepository::removeSource(qint64 sourceId, QString *error)
     }
 
     QSqlQuery statusQuery(m_db);
-    statusQuery.prepare(QStringLiteral("SELECT status FROM media_sources WHERE id = ?"));
+    statusQuery.prepare(QStringLiteral(
+        "SELECT status,"
+        " EXISTS(SELECT 1 FROM source_merge_links"
+        "        WHERE source_merge_links.parent_id = media_sources.id)"
+        " FROM media_sources WHERE id = ?"));
     statusQuery.addBindValue(sourceId);
     if (!statusQuery.exec() || !statusQuery.next()) {
         if (error) {
@@ -889,7 +927,9 @@ bool MediaRepository::removeSource(qint64 sourceId, QString *error)
     }
     if (statusQuery.value(0).toString() == QLatin1String("recording")) {
         if (error) {
-            *error = QStringLiteral("录制进行中，请先停止录制。");
+            *error = statusQuery.value(1).toInt() > 0
+                ? QStringLiteral("合并进行中，请先取消合并。")
+                : QStringLiteral("录制进行中，请先停止录制。");
         }
         return false;
     }
@@ -910,6 +950,296 @@ bool MediaRepository::removeSource(qint64 sourceId, QString *error)
         return false;
     }
     return true;
+}
+
+qint64 MediaRepository::createMergeSource(const QString &title,
+                                          const QVector<qint64> &childIds,
+                                          const QString &outputPath, qint64 createdAtMs,
+                                          QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return -1;
+    }
+    if (childIds.size() < 2) {
+        if (error) {
+            *error = QStringLiteral("至少选择 2 段素材进行合并。");
+        }
+        return -1;
+    }
+    if (title.trimmed().isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("合并后的视频名称不能为空。");
+        }
+        return -1;
+    }
+    if (outputPath.trimmed().isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("合并输出路径无效。");
+        }
+        return -1;
+    }
+    QSet<qint64> seen;
+    for (qint64 childId : childIds) {
+        if (seen.contains(childId)) {
+            if (error) {
+                *error = QStringLiteral("不能重复选择同一段素材。");
+            }
+            return -1;
+        }
+        seen.insert(childId);
+    }
+
+    if (!m_db.transaction()) {
+        if (error) {
+            *error = QStringLiteral("无法开始数据库事务：%1").arg(m_db.lastError().text());
+        }
+        return -1;
+    }
+
+    for (qint64 childId : childIds) {
+        QSqlQuery childQuery(m_db);
+        childQuery.prepare(QStringLiteral(
+            "SELECT status,"
+            " (SELECT COUNT(*) FROM source_merge_links"
+            "  WHERE source_merge_links.child_id = media_sources.id)"
+            " FROM media_sources WHERE id = ?"));
+        childQuery.addBindValue(childId);
+        if (!childQuery.exec() || !childQuery.next()) {
+            if (error) {
+                *error = QStringLiteral("部分素材已不存在，请刷新后重试。");
+            }
+            m_db.rollback();
+            return -1;
+        }
+        if (childQuery.value(0).toString() != QLatin1String("ready")) {
+            if (error) {
+                *error = QStringLiteral("仅已完成的素材可以合并。");
+            }
+            m_db.rollback();
+            return -1;
+        }
+        if (childQuery.value(1).toInt() > 0) {
+            if (error) {
+                *error = QStringLiteral("部分素材已被合并，请刷新后重试。");
+            }
+            m_db.rollback();
+            return -1;
+        }
+    }
+
+    QSqlQuery sourceQuery(m_db);
+    sourceQuery.prepare(QStringLiteral(
+        "INSERT INTO media_sources"
+        " (title, source_kind, source_uri, local_path, note, status,"
+        "  duration_ms, size_bytes, probe_json, error_message,"
+        "  created_at_ms, updated_at_ms)"
+        " VALUES (?, ?, ?, ?, '', 'recording', 0, 0, '', '', ?, ?)"));
+    sourceQuery.addBindValue(textOrEmpty(title.trimmed()));
+    sourceQuery.addBindValue(kindToDb(SourceKind::Local));
+    sourceQuery.addBindValue(textOrEmpty(outputPath));
+    sourceQuery.addBindValue(textOrEmpty(outputPath));
+    sourceQuery.addBindValue(createdAtMs);
+    sourceQuery.addBindValue(createdAtMs);
+    if (!sourceQuery.exec()) {
+        if (error) {
+            *error = QStringLiteral("创建合并素材记录失败：%1")
+                         .arg(sourceQuery.lastError().text());
+        }
+        m_db.rollback();
+        return -1;
+    }
+    const qint64 parentId = sourceQuery.lastInsertId().toLongLong();
+
+    for (int position = 0; position < childIds.size(); ++position) {
+        QSqlQuery linkQuery(m_db);
+        linkQuery.prepare(QStringLiteral(
+            "INSERT INTO source_merge_links (parent_id, child_id, position)"
+            " VALUES (?, ?, ?)"));
+        linkQuery.addBindValue(parentId);
+        linkQuery.addBindValue(childIds.at(position));
+        linkQuery.addBindValue(position);
+        if (!linkQuery.exec()) {
+            if (error) {
+                *error = QStringLiteral("保存合并素材关系失败：%1")
+                             .arg(linkQuery.lastError().text());
+            }
+            m_db.rollback();
+            return -1;
+        }
+    }
+
+    if (!m_db.commit()) {
+        if (error) {
+            *error = QStringLiteral("提交合并素材失败：%1").arg(m_db.lastError().text());
+        }
+        m_db.rollback();
+        return -1;
+    }
+    return parentId;
+}
+
+bool MediaRepository::finishMergeSource(qint64 sourceId, qint64 durationMs,
+                                        qint64 sizeBytes, const QString &probeJson,
+                                        QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "UPDATE media_sources"
+        " SET status = 'ready', duration_ms = ?, size_bytes = ?, probe_json = ?,"
+        "     error_message = '', updated_at_ms = ?"
+        " WHERE id = ? AND status = 'recording'"
+        "   AND EXISTS(SELECT 1 FROM source_merge_links"
+        "              WHERE source_merge_links.parent_id = media_sources.id)"));
+    query.addBindValue(qMax<qint64>(0, durationMs));
+    query.addBindValue(qMax<qint64>(0, sizeBytes));
+    query.addBindValue(textOrEmpty(probeJson));
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("更新合并素材失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (query.numRowsAffected() <= 0) {
+        if (error) {
+            *error = QStringLiteral("未找到正在合并的素材。");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool MediaRepository::failMergeSource(qint64 sourceId, const QString &errorMessage,
+                                      QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "UPDATE media_sources"
+        " SET status = 'failed', error_message = ?, updated_at_ms = ?"
+        " WHERE id = ? AND status = 'recording'"
+        "   AND EXISTS(SELECT 1 FROM source_merge_links"
+        "              WHERE source_merge_links.parent_id = media_sources.id)"));
+    query.addBindValue(textOrEmpty(errorMessage));
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("更新合并状态失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (query.numRowsAffected() <= 0) {
+        if (error) {
+            *error = QStringLiteral("未找到正在合并的素材。");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool MediaRepository::restartMergeSource(qint64 sourceId, QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "UPDATE media_sources"
+        " SET status = 'recording', duration_ms = 0, size_bytes = 0, error_message = '',"
+        "     updated_at_ms = ?"
+        " WHERE id = ? AND status = 'failed'"
+        "   AND EXISTS(SELECT 1 FROM source_merge_links"
+        "              WHERE source_merge_links.parent_id = media_sources.id)"));
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("重置合并任务失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (query.numRowsAffected() <= 0) {
+        if (error) {
+            *error = QStringLiteral("只有失败的合并素材可以重试。");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool MediaRepository::discardMergeSource(qint64 sourceId, QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "DELETE FROM media_sources"
+        " WHERE id = ?"
+        "   AND EXISTS(SELECT 1 FROM source_merge_links"
+        "              WHERE source_merge_links.parent_id = media_sources.id)"));
+    query.addBindValue(sourceId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("移除合并素材失败：%1").arg(query.lastError().text());
+        }
+        return false;
+    }
+    if (query.numRowsAffected() <= 0) {
+        if (error) {
+            *error = QStringLiteral("未找到要取消的合并素材。");
+        }
+        return false;
+    }
+    return true;
+}
+
+QVector<qint64> MediaRepository::mergeChildIds(qint64 parentId, QString *error) const
+{
+    QVector<qint64> result;
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return result;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "SELECT child_id FROM source_merge_links WHERE parent_id = ?"
+        " ORDER BY position ASC"));
+    query.addBindValue(parentId);
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("读取合并素材关系失败：%1").arg(query.lastError().text());
+        }
+        return result;
+    }
+    while (query.next()) {
+        result.append(query.value(0).toLongLong());
+    }
+    return result;
 }
 
 MediaSource MediaRepository::source(qint64 sourceId, QString *error) const
@@ -942,7 +1272,18 @@ MediaSource MediaRepository::source(qint64 sourceId, QString *error) const
         }
         return MediaSource();
     }
-    return sourceFromQuery(query);
+    MediaSource source = sourceFromQuery(query);
+    QSqlQuery linkQuery(m_db);
+    linkQuery.prepare(QStringLiteral(
+        "SELECT child_id FROM source_merge_links WHERE parent_id = ?"
+        " ORDER BY position ASC"));
+    linkQuery.addBindValue(sourceId);
+    if (linkQuery.exec()) {
+        while (linkQuery.next()) {
+            source.mergedFrom.append(linkQuery.value(0).toLongLong());
+        }
+    }
+    return source;
 }
 
 QVector<PromptEntry> MediaRepository::userPrompts(QString *error) const
@@ -1975,6 +2316,33 @@ bool MediaRepository::recoverInterrupted(QString *error)
             *error = QStringLiteral("提交恢复结果失败：%1").arg(m_db.lastError().text());
         }
         m_db.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool MediaRepository::recoverInterruptedMerges(QString *error)
+{
+    if (!m_db.isOpen()) {
+        if (error) {
+            *error = QStringLiteral("数据库尚未打开。");
+        }
+        return false;
+    }
+    QSqlQuery query(m_db);
+    query.prepare(QStringLiteral(
+        "UPDATE media_sources"
+        " SET status = 'failed', error_message = ?, updated_at_ms = ?"
+        " WHERE status = 'recording'"
+        "   AND EXISTS(SELECT 1 FROM source_merge_links"
+        "              WHERE source_merge_links.parent_id = media_sources.id)"));
+    query.addBindValue(QStringLiteral("上次合并意外中断，可重试。"));
+    query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+    if (!query.exec()) {
+        if (error) {
+            *error = QStringLiteral("恢复中断合并任务失败：%1")
+                         .arg(query.lastError().text());
+        }
         return false;
     }
     return true;

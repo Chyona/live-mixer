@@ -20,9 +20,11 @@
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
@@ -31,12 +33,14 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSet>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QVariantAnimation>
 
+#include <algorithm>
 #include <functional>
 
 #ifdef Q_OS_WIN
@@ -91,6 +95,9 @@ private:
 
 QString sourceChipLabel(const MediaSource &source)
 {
+    if (source.isMerged()) {
+        return QStringLiteral("合并 · %1 段").arg(source.mergedFrom.size());
+    }
     if (source.kind == SourceKind::Local) {
         return QStringLiteral("本地导入");
     }
@@ -108,14 +115,19 @@ bool matchesFilter(const MediaSource &source, const QString &filter)
 // 决定卡片结构的字段；草稿数与活跃任务可原地更新，不参与签名。
 QString sourceCardSignature(const MediaSource &source)
 {
-    return QStringLiteral("%1|%2|%3|%4|%5|%6|%7")
+    QString mergeKey;
+    for (qint64 childId : source.mergedFrom) {
+        mergeKey += QString::number(childId) + QLatin1Char(',');
+    }
+    return QStringLiteral("%1|%2|%3|%4|%5|%6|%7|%8")
         .arg(static_cast<int>(source.kind))
         .arg(static_cast<int>(source.status))
         .arg(source.title)
         .arg(source.sourceUri)
         .arg(source.localPath)
         .arg(source.durationMs)
-        .arg(source.errorMessage);
+        .arg(source.errorMessage)
+        .arg(mergeKey);
 }
 
 // 删除卡片前先清掉其内部焦点：焦点控件被销毁时 QScrollArea 会自动滚动到
@@ -129,6 +141,21 @@ void clearFocusInside(QWidget *widget)
     if (focus && (focus == widget || widget->isAncestorOf(focus))) {
         focus->clearFocus();
     }
+}
+
+// 判断全局坐标是否落在某个可见素材卡片内（选择态点击空白退出时使用）。
+bool globalPointInsideSourceCard(const QHash<qint64, QWidget *> &cards,
+                                 const QPoint &globalPos)
+{
+    for (QWidget *widget : cards) {
+        if (!widget || !widget->isVisible()) {
+            continue;
+        }
+        if (widget->rect().contains(widget->mapFromGlobal(globalPos))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 QStringList localFilePaths(const QMimeData *mimeData)
@@ -544,6 +571,57 @@ private:
     qreal m_level = 0.0;
 };
 
+// 卡片左上角的多选勾选框：hover 或选择态显示。
+class SelectCheckBox : public QAbstractButton
+{
+public:
+    explicit SelectCheckBox(QWidget *parent = nullptr)
+        : QAbstractButton(parent)
+    {
+        setFixedSize(22, 22);
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::NoFocus);
+        setCheckable(true);
+        connect(this, &QAbstractButton::toggled, this, [this](bool) { update(); });
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF circle = QRectF(rect()).adjusted(1.5, 1.5, -1.5, -1.5);
+        const qreal alpha = isEnabled() ? 1.0 : 0.45;
+        if (isChecked()) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(Theme::alpha(Theme::Primary, alpha));
+            painter.drawEllipse(circle);
+            const QRectF glyph(circle.center().x() - 6.0, circle.center().y() - 6.0, 12.0,
+                               12.0);
+            Icons::paint(&painter, glyph, Icons::Glyph::Check,
+                         QColor(255, 255, 255, int(255 * alpha)), 2.2);
+        } else {
+            painter.setPen(QPen(QColor(255, 255, 255, int(205 * alpha)), 1.5));
+            painter.setBrush(QColor(0, 0, 0, int(135 * alpha)));
+            painter.drawEllipse(circle);
+        }
+    }
+};
+
+struct MaterialCardCallbacks
+{
+    std::function<void()> openResults;
+    std::function<void()> startPipeline;
+    std::function<void(qint64)> openTask;
+    std::function<void()> previewVideo;
+    std::function<void()> stopRecording;
+    std::function<void()> remove;
+    std::function<void()> toggleSelect;
+    std::function<void()> cancelMerge;
+    std::function<void()> retryMerge;
+    std::function<void()> viewMergedSources;
+};
+
 class MaterialCard : public Card
 {
 public:
@@ -551,22 +629,28 @@ public:
     using TaskCallback = std::function<void(qint64)>;
 
     MaterialCard(const MediaSource &source, const SourceActiveTask *activeTask,
-                 QWidget *parent, Callback openResults, Callback startPipeline,
-                 TaskCallback openTask, Callback previewVideo, Callback stopRecording,
-                 Callback remove, bool pending = false)
+                 QWidget *parent, MaterialCardCallbacks callbacks, bool pending = false)
         : Card(Theme::Surface1, Theme::Border, 10, parent)
-        , m_recording(source.isRecording())
+        , m_recording(source.isRecording() && !source.isMerging())
+        , m_merging(source.isMerging())
+        , m_mergeFailed(source.isMergeFailed())
+        , m_merged(source.isMerged())
+        , m_selectable(source.isReady())
         , m_download(source.isOnlineDownload())
         , m_pending(pending)
         , m_canDelete(!source.isRecording() && !pending)
         , m_hasDrafts(source.draftCount > 0)
         , m_draftCount(source.draftCount)
-        , m_openResults(std::move(openResults))
-        , m_startPipeline(std::move(startPipeline))
-        , m_openTask(std::move(openTask))
-        , m_previewVideo(std::move(previewVideo))
-        , m_stopRecording(std::move(stopRecording))
-        , m_remove(std::move(remove))
+        , m_openResults(std::move(callbacks.openResults))
+        , m_startPipeline(std::move(callbacks.startPipeline))
+        , m_openTask(std::move(callbacks.openTask))
+        , m_previewVideo(std::move(callbacks.previewVideo))
+        , m_stopRecording(std::move(callbacks.stopRecording))
+        , m_remove(std::move(callbacks.remove))
+        , m_toggleSelect(std::move(callbacks.toggleSelect))
+        , m_cancelMerge(std::move(callbacks.cancelMerge))
+        , m_retryMerge(std::move(callbacks.retryMerge))
+        , m_viewMergedSources(std::move(callbacks.viewMergedSources))
     {
         if (activeTask && activeTask->isValid()
             && (activeTask->status == ClipTaskStatus::Running
@@ -580,17 +664,20 @@ public:
         contentLayout()->setSpacing(0);
         m_highlightOverlay = new MaterialHighlightOverlay(this);
 
-        m_thumb = new MediaThumbnail(m_recording ? MediaThumbnail::Recording
-                                                 : MediaThumbnail::Cool,
-                                     this);
+        const MediaThumbnail::Mode thumbMode =
+            (m_recording || m_merging) ? MediaThumbnail::Recording
+                                       : MediaThumbnail::Cool;
+        m_thumb = new MediaThumbnail(thumbMode, this);
         m_thumb->setTopRadius(9);
-        if (m_recording) {
+        if (m_merging) {
+            m_thumb->setRecordingLabel(QStringLiteral("合并中 · 0%"));
+        } else if (m_recording) {
             m_thumb->setRecordingLabel(
                 m_pending
                     ? QStringLiteral("REC · 连接中")
                     : (m_download ? QStringLiteral("DL · 0%")
                                   : QStringLiteral("REC · 00:00")));
-        } else {
+        } else if (!m_mergeFailed) {
             m_thumb->setDuration(MediaUtils::formatDuration(source.durationMs));
         }
         m_thumb->installEventFilter(this);
@@ -612,7 +699,11 @@ public:
         auto *metaLayout = new QHBoxLayout(metaRow);
         metaLayout->setContentsMargins(0, 0, 0, 0);
         metaLayout->setSpacing(6);
-        if (m_recording) {
+        if (m_merging) {
+            auto *mergingChip = new Chip(QStringLiteral("合并中"), Chip::Run, metaRow);
+            mergingChip->setBlinking(true);
+            metaLayout->addWidget(mergingChip);
+        } else if (m_recording) {
             auto *live = new Chip(
                 m_pending ? QStringLiteral("正在连接直播")
                           : (m_download ? QStringLiteral("在线下载中")
@@ -622,8 +713,9 @@ public:
             metaLayout->addWidget(live);
         } else if (source.isFailed()) {
             metaLayout->addWidget(new Chip(
-                m_download ? QStringLiteral("下载失败")
-                           : QStringLiteral("录制失败"),
+                m_mergeFailed ? QStringLiteral("合并失败")
+                              : (m_download ? QStringLiteral("下载失败")
+                                            : QStringLiteral("录制失败")),
                 Chip::Error, metaRow));
         } else {
             metaLayout->addWidget(new Chip(sourceChipLabel(source), Chip::Neutral, metaRow));
@@ -647,6 +739,37 @@ public:
             hint->setWordWrap(true);
             bodyLayout->addWidget(hint);
             bodyLayout->addStretch(1);
+        } else if (m_merging) {
+            auto *hint = Ui::label(
+                QStringLiteral("正在合并 %1 段素材，完成后可一键成片。")
+                    .arg(source.mergedFrom.size()),
+                11, 400, Theme::Text3, body);
+            hint->setWordWrap(true);
+            bodyLayout->addWidget(hint);
+            bodyLayout->addStretch(1);
+
+            auto *statusRow = new QWidget(body);
+            auto *statusLayout = new QHBoxLayout(statusRow);
+            statusLayout->setContentsMargins(0, 0, 0, 0);
+            statusLayout->setSpacing(6);
+            m_progressBar = new ProgressBar(statusRow);
+            m_progressBar->setValue(0);
+            m_progressBar->setBarColor(Theme::Primary);
+            statusLayout->addWidget(m_progressBar, 1);
+            m_statusLabel = Ui::label(QStringLiteral("合并中 · 0%"), 11, 400, Theme::Text3,
+                                      statusRow);
+            statusLayout->addWidget(m_statusLabel, 0, Qt::AlignVCenter);
+            bodyLayout->addWidget(statusRow);
+
+            m_stopButton = new Button(QStringLiteral("取消合并"), Button::Danger, this);
+            m_stopButton->setCompact(true);
+            m_stopButton->setCornerRadius(5);
+            m_stopButton->raise();
+            connect(m_stopButton, &QAbstractButton::clicked, this, [this] {
+                if (m_cancelMerge) {
+                    m_cancelMerge();
+                }
+            });
         } else if (m_recording) {
             auto *hint = Ui::label(
                 m_download
@@ -671,13 +794,40 @@ public:
             });
         } else if (source.isFailed()) {
             const QString message = source.errorMessage.isEmpty()
-                ? QStringLiteral("未生成有效文件。")
+                ? (m_mergeFailed ? QStringLiteral("合并未完成。")
+                                 : QStringLiteral("未生成有效文件。"))
                 : source.errorMessage;
             auto *hint = Ui::label(message, 11, 400, Theme::Warn, body);
             hint->setWordWrap(true);
             bodyLayout->addWidget(hint);
             bodyLayout->addStretch(1);
+            if (m_mergeFailed) {
+                auto *retry = new Button(QStringLiteral("重试合并"), Button::Default, body);
+                retry->setLeadingGlyph(Icons::Glyph::Reset);
+                retry->setCompact(true);
+                connect(retry, &QAbstractButton::clicked, this, [this] {
+                    if (m_retryMerge) {
+                        m_retryMerge();
+                    }
+                });
+                bodyLayout->addWidget(retry);
+            }
         } else {
+            if (m_merged) {
+                auto *sourceLink = new LinkLabel(
+                    QStringLiteral("由 %1 段素材组成").arg(source.mergedFrom.size()), body);
+                sourceLink->setPixelSize(11);
+                sourceLink->setTextColor(Theme::Text2);
+                sourceLink->setTrailingGlyph(Icons::Glyph::ChevronRight, 9);
+                sourceLink->setToolTip(QStringLiteral("查看并播放原素材"));
+                connect(sourceLink, &QAbstractButton::clicked, this, [this] {
+                    if (m_viewMergedSources) {
+                        m_viewMergedSources();
+                    }
+                });
+                bodyLayout->addWidget(sourceLink, 0, Qt::AlignLeft);
+                bodyLayout->addSpacing(8);
+            }
             auto *statusRow = new QWidget(body);
             m_statusRow = statusRow;
             auto *statusLayout = new QHBoxLayout(statusRow);
@@ -778,7 +928,9 @@ public:
         m_deleteButton->setGlyphSize(12);
         m_deleteButton->setColors(Qt::white, Qt::white);
         m_deleteButton->setBackgroundColors(QColor(0, 0, 0, 153), Theme::Danger);
-        m_deleteButton->setToolTipText(QStringLiteral("从视频库移除（保留本地文件）"));
+        m_deleteButton->setToolTipText(
+            m_merged ? QStringLiteral("从视频库移除（原素材将恢复）")
+                     : QStringLiteral("从视频库移除（保留本地文件）"));
         m_deleteButton->hide();
         connect(m_deleteButton, &QAbstractButton::clicked, this, [this] {
             if (m_remove) {
@@ -786,7 +938,39 @@ public:
             }
         });
 
+        if (!m_pending && !m_merging) {
+            m_checkBox = new SelectCheckBox(this);
+            m_checkBox->setText(QStringLiteral("选择 %1").arg(source.title));
+            m_checkBox->setAccessibleName(QStringLiteral("选择 %1").arg(source.title));
+            QString checkTip;
+            if (!m_selectable) {
+                if (source.isFailed()) {
+                    checkTip = QStringLiteral("未完成的素材不可合并");
+                } else if (m_download) {
+                    checkTip = QStringLiteral("下载完成后可合并");
+                } else {
+                    checkTip = QStringLiteral("录制完成后可合并");
+                }
+            } else {
+                checkTip = QStringLiteral("选择用于合并");
+            }
+            m_checkBox->setToolTip(checkTip);
+            m_checkBox->setEnabled(m_selectable);
+            m_checkBox->hide();
+            connect(m_checkBox, &QAbstractButton::clicked, this, [this] {
+                if (m_toggleSelect) {
+                    m_toggleSelect();
+                }
+            });
+        }
+
         connect(this, &Card::clicked, this, [this] {
+            if (m_selectionMode) {
+                if (m_selectable && m_toggleSelect) {
+                    m_toggleSelect();
+                }
+                return;
+            }
             if (m_hasActiveTask) {
                 if (m_openTask) {
                     m_openTask(m_activeTask.taskId);
@@ -820,6 +1004,63 @@ public:
         applyTaskState();
     }
 
+    // 多选态：勾选框在 hover 或选择态显示；选择态下整卡点击切换勾选。
+    void setSelectionMode(bool active)
+    {
+        if (m_selectionMode == active) {
+            return;
+        }
+        m_selectionMode = active;
+        if (!m_checkBox) {
+            return;
+        }
+        if (active) {
+            m_checkBox->show();
+            m_checkBox->raise();
+        } else if (!m_hovered) {
+            m_checkBox->hide();
+        }
+    }
+
+    void setChecked(bool checked)
+    {
+        checked = checked && m_selectable;
+        if (m_checked == checked) {
+            return;
+        }
+        m_checked = checked;
+        if (m_checkBox) {
+            m_checkBox->setChecked(checked);
+        }
+        if (!m_highlightOverlay) {
+            return;
+        }
+        if (checked) {
+            applyPersistentHighlight();
+        } else if (!m_selected) {
+            clearHighlightAnimation();
+            m_highlightOverlay->setLevel(0.0);
+            m_highlightOverlay->hide();
+        }
+    }
+
+    void setMergeProgress(int percent)
+    {
+        if (!m_merging) {
+            return;
+        }
+        percent = qBound(0, percent, 100);
+        if (m_thumb) {
+            m_thumb->setRecordingLabel(QStringLiteral("合并中 · %1%").arg(percent));
+        }
+        if (m_progressBar) {
+            m_progressBar->setValue(percent);
+        }
+        if (m_statusLabel) {
+            m_statusLabel->setText(QStringLiteral("合并中 · %1%").arg(percent));
+        }
+    }
+
     // 选中态：淡入描边高亮后持续保留，直到切换到其它卡片或重置视图。
     void setSelected(bool selected)
     {
@@ -830,17 +1071,18 @@ public:
         if (!m_highlightOverlay) {
             return;
         }
-        if (m_highlightAnimation) {
-            m_highlightAnimation->stop();
-            m_highlightAnimation->deleteLater();
-            m_highlightAnimation = nullptr;
-        }
-        m_highlightOverlay->setGeometry(rect());
         if (!selected) {
-            m_highlightOverlay->setLevel(0.0);
-            m_highlightOverlay->hide();
+            if (m_checked) {
+                applyPersistentHighlight();
+            } else {
+                clearHighlightAnimation();
+                m_highlightOverlay->setLevel(0.0);
+                m_highlightOverlay->hide();
+            }
             return;
         }
+        clearHighlightAnimation();
+        m_highlightOverlay->setGeometry(rect());
         m_highlightOverlay->setLevel(0.0);
         m_highlightOverlay->raise();
         m_highlightOverlay->show();
@@ -858,6 +1100,9 @@ public:
         connect(animation, &QVariantAnimation::finished, this, [this, animation] {
             if (m_highlightOverlay) {
                 m_highlightOverlay->setLevel(1.0);
+            }
+            if (m_highlightAnimation == animation) {
+                m_highlightAnimation = nullptr;
             }
             animation->deleteLater();
         });
@@ -901,9 +1146,14 @@ protected:
     void enterEvent(QEnterEvent *event) override
     {
         Card::enterEvent(event);
+        m_hovered = true;
         if (m_canDelete) {
             m_deleteButton->show();
             m_deleteButton->raise();
+        }
+        if (m_checkBox) {
+            m_checkBox->show();
+            m_checkBox->raise();
         }
         positionOverlays();
     }
@@ -911,19 +1161,52 @@ protected:
     void leaveEvent(QEvent *event) override
     {
         Card::leaveEvent(event);
+        m_hovered = false;
         m_deleteButton->hide();
+        if (m_checkBox && !m_selectionMode) {
+            m_checkBox->hide();
+        }
     }
 
     void resizeEvent(QResizeEvent *event) override
     {
         Card::resizeEvent(event);
-        positionOverlays();
         if (m_highlightOverlay) {
             m_highlightOverlay->setGeometry(rect());
             if (m_highlightOverlay->isVisible()) {
                 m_highlightOverlay->raise();
             }
         }
+        positionOverlays();
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        const bool modifierSelect =
+            event->button() == Qt::LeftButton && m_selectable && m_toggleSelect
+            && (event->modifiers().testFlag(Qt::ControlModifier)
+                || event->modifiers().testFlag(Qt::MetaModifier));
+        if (modifierSelect) {
+            m_modifierSelectPending = true;
+            event->accept();
+            return;
+        }
+        m_modifierSelectPending = false;
+        Card::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (m_modifierSelectPending) {
+            m_modifierSelectPending = false;
+            if (event->button() == Qt::LeftButton && rect().contains(event->pos())
+                && m_selectable && m_toggleSelect) {
+                m_toggleSelect();
+            }
+            event->accept();
+            return;
+        }
+        Card::mouseReleaseEvent(event);
     }
 
     bool eventFilter(QObject *watched, QEvent *event) override
@@ -935,6 +1218,39 @@ protected:
     }
 
 private:
+    void clearHighlightAnimation()
+    {
+        if (m_highlightAnimation) {
+            m_highlightAnimation->stop();
+            m_highlightAnimation->deleteLater();
+            m_highlightAnimation = nullptr;
+        }
+    }
+
+    void applyPersistentHighlight()
+    {
+        if (!m_highlightOverlay) {
+            return;
+        }
+        clearHighlightAnimation();
+        m_highlightOverlay->setGeometry(rect());
+        m_highlightOverlay->setLevel(1.0);
+        m_highlightOverlay->show();
+        m_highlightOverlay->raise();
+        if (m_deleteButton) {
+            m_deleteButton->raise();
+        }
+        if (m_stopButton) {
+            m_stopButton->raise();
+        }
+        if (m_playButton) {
+            m_playButton->raise();
+        }
+        if (m_checkBox) {
+            m_checkBox->raise();
+        }
+    }
+
     void handlePrimaryAction()
     {
         if (m_hasActiveTask) {
@@ -1024,6 +1340,10 @@ private:
     {
         m_deleteButton->move(width() - 6 - m_deleteButton->width(), 6);
         m_deleteButton->raise();
+        if (m_checkBox) {
+            m_checkBox->move(8, 8);
+            m_checkBox->raise();
+        }
         if (m_stopButton) {
             const QRect thumb = m_thumb->geometry();
             m_stopButton->adjustSize();
@@ -1041,6 +1361,10 @@ private:
     }
 
     bool m_recording = false;
+    bool m_merging = false;
+    bool m_mergeFailed = false;
+    bool m_merged = false;
+    bool m_selectable = false;
     bool m_download = false;
     bool m_pending = false;
     bool m_canDelete = false;
@@ -1052,12 +1376,17 @@ private:
     Callback m_previewVideo;
     Callback m_stopRecording;
     Callback m_remove;
+    Callback m_toggleSelect;
+    Callback m_cancelMerge;
+    Callback m_retryMerge;
+    Callback m_viewMergedSources;
     bool m_hasActiveTask = false;
     SourceActiveTask m_activeTask;
     MediaThumbnail *m_thumb = nullptr;
     GlyphButton *m_deleteButton = nullptr;
     GlyphButton *m_playButton = nullptr;
     Button *m_stopButton = nullptr;
+    SelectCheckBox *m_checkBox = nullptr;
     QWidget *m_statusRow = nullptr;
     ProgressBar *m_progressBar = nullptr;
     QLabel *m_statusLabel = nullptr;
@@ -1068,6 +1397,10 @@ private:
     MaterialHighlightOverlay *m_highlightOverlay = nullptr;
     QPointer<QVariantAnimation> m_highlightAnimation;
     bool m_selected = false;
+    bool m_checked = false;
+    bool m_selectionMode = false;
+    bool m_hovered = false;
+    bool m_modifierSelectPending = false;
 };
 
 } // namespace
@@ -1078,20 +1411,52 @@ MaterialPage::MaterialPage(QWidget *parent)
     auto *header = new PageHeader(
         QStringLiteral("我的视频"),
         QStringLiteral("录制直播或导入本地视频，AI 自动转写、切片、成片。"), this);
+    m_header = header;
 
     auto *search = new SearchBox(this);
+    m_searchWidget = search;
     m_searchEdit = search->lineEdit();
     // 搜索框默认接收文本拖放，会拦住文件拖入；关闭后拖放事件交给页面统一处理。
     m_searchEdit->setAcceptDrops(false);
     header->addAction(search);
 
+    m_mergeEntryButton = new Button(QStringLiteral("合并素材"), Button::Default, this);
+    m_mergeEntryButton->setToolTip(
+        QStringLiteral("选择 2 段及以上已完成的素材，按顺序合并为一条视频"));
+    connect(m_mergeEntryButton, &QAbstractButton::clicked, this,
+            [this] { enterSelectionMode(); });
+    header->addAction(m_mergeEntryButton);
+
+    m_selectionLabel = Ui::label(QString(), 12, 400, Theme::Text2, this);
+    m_selectionLabel->hide();
+    header->addAction(m_selectionLabel);
+
+    m_mergeConfirmButton =
+        new Button(QStringLiteral("合并为 1 条视频"), Button::Primary, this);
+    m_mergeConfirmButton->hide();
+    connect(m_mergeConfirmButton, &QAbstractButton::clicked, this, [this] {
+        if (m_checkedSources.size() < 2) {
+            return;
+        }
+        emit mergeRequested(orderedCheckedSourceIds());
+    });
+    header->addAction(m_mergeConfirmButton);
+
+    m_mergeCancelButton = new Button(QStringLiteral("取消"), Button::Default, this);
+    m_mergeCancelButton->hide();
+    connect(m_mergeCancelButton, &QAbstractButton::clicked, this,
+            [this] { exitSelectionMode(); });
+    header->addAction(m_mergeCancelButton);
+
     auto *record = new Button(QStringLiteral("录制直播"), Button::DangerSoft, this);
+    m_recordButton = record;
     record->setLeadingGlyph(Icons::Glyph::Record);
     connect(record, &QAbstractButton::clicked, this,
             [this] { emit addSourceRequested(QStringLiteral("link")); });
     header->addAction(record);
 
     auto *import = new Button(QStringLiteral("导入本地视频"), Button::Primary, this);
+    m_importButton = import;
     import->setLeadingGlyph(Icons::Glyph::Plus);
     connect(import, &QAbstractButton::clicked, this,
             [this] { emit addSourceRequested(QStringLiteral("local")); });
@@ -1126,6 +1491,10 @@ MaterialPage::MaterialPage(QWidget *parent)
     m_gridHost->setVisible(false);
     bodyLayout()->addWidget(m_gridHost);
     bodyLayout()->addStretch(1);
+    m_gridHost->installEventFilter(this);
+    if (QWidget *content = contentWidget()) {
+        content->installEventFilter(this);
+    }
 
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
         m_filter = text.trimmed();
@@ -1137,6 +1506,17 @@ MaterialPage::MaterialPage(QWidget *parent)
     m_dropOverlay = new MaterialDropOverlay(this);
     m_dropOverlay->setGeometry(rect());
     m_dropOverlay->hide();
+
+    // Esc 退出合并选择态（焦点在页面内任意子控件时生效）。
+    auto *escShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    escShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escShortcut, &QShortcut::activated, this, [this] {
+        if (m_selectionMode) {
+            exitSelectionMode();
+        }
+    });
+
+    updateSelectionUi();
 }
 
 void MaterialPage::resizeEvent(QResizeEvent *event)
@@ -1235,7 +1615,21 @@ void MaterialPage::updateDropPrompt(const QStringList &paths)
 void MaterialPage::setSources(const QVector<MediaSource> &sources, bool preserveScroll)
 {
     m_sources = sources;
+    if (!m_checkedSources.isEmpty()) {
+        QSet<qint64> valid;
+        for (const MediaSource &source : m_sources) {
+            if (source.isReady() && m_checkedSources.contains(source.id)) {
+                valid.insert(source.id);
+            }
+        }
+        m_checkedSources = valid;
+    }
+    if (m_selectionMode && readySourceCount() < 2) {
+        m_selectionMode = false;
+        m_checkedSources.clear();
+    }
     syncCards(preserveScroll);
+    updateSelectionUi();
 }
 
 void MaterialPage::setActiveTasks(const QVector<SourceActiveTask> &tasks)
@@ -1311,6 +1705,183 @@ void MaterialPage::updateDownloadStatus(qint64 sourceId, const QString &text)
     }
 }
 
+void MaterialPage::updateMergeProgress(qint64 sourceId, int percent)
+{
+    QWidget *widget = m_cards.value(sourceId, nullptr);
+    if (auto *card = dynamic_cast<MaterialCard *>(widget)) {
+        card->setMergeProgress(percent);
+    }
+}
+
+void MaterialPage::exitSelectionMode()
+{
+    if (!m_selectionMode && m_checkedSources.isEmpty()) {
+        return;
+    }
+    m_selectionMode = false;
+    m_checkedSources.clear();
+    updateSelectionUi();
+}
+
+void MaterialPage::enterSelectionMode()
+{
+    if (m_selectionMode) {
+        return;
+    }
+    if (readySourceCount() < 2) {
+        emit toastRequested(QStringLiteral("至少需要 2 段已完成的素材才能合并"));
+        return;
+    }
+    m_selectionMode = true;
+    m_checkedSources.clear();
+    // 选择态隐藏搜索框，同时清空过滤条件，避免被搜索隐藏的卡片无法勾选。
+    if (!m_filter.isEmpty()) {
+        m_filter.clear();
+        if (m_searchEdit) {
+            QSignalBlocker blocker(m_searchEdit);
+            m_searchEdit->clear();
+        }
+        applyFilter();
+    }
+    updateSelectionUi();
+    emit toastRequested(QStringLiteral("请选择要合并的视频（至少 2 段），确认时可调整顺序"));
+}
+
+int MaterialPage::readySourceCount() const
+{
+    int count = 0;
+    for (const MediaSource &source : m_sources) {
+        if (source.isReady()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+QVector<qint64> MaterialPage::orderedCheckedSourceIds() const
+{
+    QVector<const MediaSource *> picked;
+    picked.reserve(m_checkedSources.size());
+    for (const MediaSource &source : m_sources) {
+        if (source.isReady() && m_checkedSources.contains(source.id)) {
+            picked.append(&source);
+        }
+    }
+    // 按录制/导入时间正序，先录制的素材排在前面；时间相同按 ID 兜底。
+    std::sort(picked.begin(), picked.end(),
+              [](const MediaSource *left, const MediaSource *right) {
+                  if (left->createdAtMs != right->createdAtMs) {
+                      return left->createdAtMs < right->createdAtMs;
+                  }
+                  return left->id < right->id;
+              });
+    QVector<qint64> ids;
+    ids.reserve(picked.size());
+    for (const MediaSource *source : picked) {
+        ids.append(source->id);
+    }
+    return ids;
+}
+
+void MaterialPage::toggleSourceChecked(qint64 sourceId)
+{
+    const MediaSource *target = nullptr;
+    for (const MediaSource &source : m_sources) {
+        if (source.id == sourceId) {
+            target = &source;
+            break;
+        }
+    }
+    if (!target || !target->isReady()) {
+        return;
+    }
+    if (!m_selectionMode) {
+        m_selectionMode = true;
+    }
+    if (m_checkedSources.contains(sourceId)) {
+        m_checkedSources.remove(sourceId);
+    } else {
+        m_checkedSources.insert(sourceId);
+    }
+    updateSelectionUi();
+}
+
+void MaterialPage::updateSelectionUi()
+{
+    const int readyCount = readySourceCount();
+    const bool active = m_selectionMode;
+    if (m_searchWidget) {
+        m_searchWidget->setVisible(!active);
+    }
+    if (m_recordButton) {
+        m_recordButton->setVisible(!active);
+    }
+    if (m_importButton) {
+        m_importButton->setVisible(!active);
+    }
+    if (m_mergeEntryButton) {
+        m_mergeEntryButton->setVisible(!active && readyCount >= 2);
+    }
+    if (m_selectionLabel) {
+        m_selectionLabel->setVisible(active);
+        m_selectionLabel->setText(QStringLiteral("已选 %1 项").arg(m_checkedSources.size()));
+    }
+    if (m_mergeConfirmButton) {
+        m_mergeConfirmButton->setVisible(active);
+        const bool enough = m_checkedSources.size() >= 2;
+        m_mergeConfirmButton->setEnabled(enough);
+        m_mergeConfirmButton->setToolTip(
+            enough ? QString() : QStringLiteral("至少选择 2 段素材"));
+    }
+    if (m_mergeCancelButton) {
+        m_mergeCancelButton->setVisible(active);
+    }
+    if (m_header && m_header->actionsLayout()) {
+        m_header->actionsLayout()->activate();
+    }
+    for (auto it = m_cards.cbegin(); it != m_cards.cend(); ++it) {
+        auto *card = dynamic_cast<MaterialCard *>(it.value());
+        if (!card) {
+            continue;
+        }
+        card->setSelectionMode(active);
+        card->setChecked(active && m_checkedSources.contains(it.key()));
+    }
+}
+
+void MaterialPage::keyPressEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Escape && m_selectionMode) {
+        exitSelectionMode();
+        event->accept();
+        return;
+    }
+    Page::keyPressEvent(event);
+}
+
+void MaterialPage::mousePressEvent(QMouseEvent *event)
+{
+    if (m_selectionMode
+        && !globalPointInsideSourceCard(m_cards, event->globalPosition().toPoint())) {
+        exitSelectionMode();
+    }
+    Page::mousePressEvent(event);
+}
+
+bool MaterialPage::eventFilter(QObject *watched, QEvent *event)
+{
+    if (m_selectionMode && event->type() == QEvent::MouseButtonPress
+        && (watched == m_gridHost || watched == contentWidget())) {
+        // 点击网格空白处退出选择态；事件若来自卡片内部（不可点击卡片冒泡）则忽略。
+        const auto *mouseEvent = static_cast<QMouseEvent *>(event);
+        if (!globalPointInsideSourceCard(m_cards,
+                                         mouseEvent->globalPosition().toPoint())) {
+            exitSelectionMode();
+        }
+    }
+    return Page::eventFilter(watched, event);
+}
+
 void MaterialPage::revealSource(qint64 sourceId, bool highlight)
 {
     // 搜索过滤可能把新素材藏起来；定位前清空过滤，确保目标卡片可见。
@@ -1340,6 +1911,9 @@ void MaterialPage::resetView()
     m_restoreSourceId = -1;
     m_restoreOffset = 0;
     m_restoreScrollValue = 0;
+    if (m_selectionMode || !m_checkedSources.isEmpty()) {
+        exitSelectionMode();
+    }
     setSelectedSource(-1);
     schedulePositionRestore();
 }
@@ -1438,8 +2012,8 @@ void MaterialPage::syncCards(bool preserveScroll)
         placeholder.title = pending.title;
         placeholder.kind = SourceKind::Online;
         placeholder.status = SourceStatus::Recording;
-        auto *card = new MaterialCard(placeholder, nullptr, m_gridHost, {}, {}, {}, {},
-                                      {}, {}, true);
+        auto *card = new MaterialCard(placeholder, nullptr, m_gridHost,
+                                      MaterialCardCallbacks{}, true);
         m_pendingCards.insert(pending.pendingId, card);
         m_pendingSignatures.insert(pending.pendingId, pending.title);
         structureChanged = true;
@@ -1458,28 +2032,40 @@ void MaterialPage::syncCards(bool preserveScroll)
         const auto activeIt = m_activeTasks.constFind(source.id);
         const SourceActiveTask *active =
             activeIt != m_activeTasks.constEnd() ? &activeIt.value() : nullptr;
-        auto *card = new MaterialCard(
-            source, active, m_gridHost,
-            [this, id = source.id] {
-                setSelectedSource(id);
-                emit openResultsRequested(id);
-            },
-            [this, id = source.id] {
-                setSelectedSource(id);
-                emit startPipelineRequested(id);
-            },
-            [this, id = source.id](qint64 taskId) {
-                setSelectedSource(id);
-                emit openTaskRequested(taskId);
-            },
-            [this, id = source.id] { emit previewVideoRequested(id); },
-            [this, id = source.id] { emit stopRecordingRequested(id); },
-            [this, id = source.id] {
-                if (m_selectedSourceId == id) {
-                    setSelectedSource(-1);
-                }
-                emit deleteSourceRequested(id);
-            });
+        MaterialCardCallbacks callbacks;
+        callbacks.openResults = [this, id = source.id] {
+            setSelectedSource(id);
+            emit openResultsRequested(id);
+        };
+        callbacks.startPipeline = [this, id = source.id] {
+            setSelectedSource(id);
+            emit startPipelineRequested(id);
+        };
+        callbacks.openTask = [this, id = source.id](qint64 taskId) {
+            setSelectedSource(id);
+            emit openTaskRequested(taskId);
+        };
+        callbacks.previewVideo = [this, id = source.id] {
+            emit previewVideoRequested(id);
+        };
+        callbacks.stopRecording = [this, id = source.id] {
+            emit stopRecordingRequested(id);
+        };
+        callbacks.remove = [this, id = source.id] {
+            if (m_selectedSourceId == id) {
+                setSelectedSource(-1);
+            }
+            emit deleteSourceRequested(id);
+        };
+        callbacks.toggleSelect = [this, id = source.id] { toggleSourceChecked(id); };
+        callbacks.cancelMerge = [this, id = source.id] { emit mergeCancelRequested(id); };
+        callbacks.retryMerge = [this, id = source.id] { emit mergeRetryRequested(id); };
+        callbacks.viewMergedSources = [this, id = source.id] {
+            emit showMergeSourcesRequested(id);
+        };
+        auto *card = new MaterialCard(source, active, m_gridHost, callbacks);
+        card->setSelectionMode(m_selectionMode);
+        card->setChecked(m_selectionMode && m_checkedSources.contains(source.id));
         m_cards.insert(source.id, card);
         m_cardSignatures.insert(source.id, sourceCardSignature(source));
         structureChanged = true;

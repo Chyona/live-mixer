@@ -23,6 +23,7 @@ class MaterialPage;
 class OralPage;
 class MixcutPage;
 class MediaRepository;
+class MergeService;
 class ModalOverlay;
 class Page;
 class PipelinePage;
@@ -109,6 +110,11 @@ private:
     void retryTask(qint64 taskId);
     void cancelTask(qint64 taskId);
     void deleteSource(qint64 sourceId);
+    // 合并素材：确认弹窗 -> 后台合并任务；重试失败合并；查看合并素材的原素材。
+    void openMergeDialog(const QVector<qint64> &sourceIds);
+    void startMerge(const QVector<qint64> &sourceIds, const QString &title);
+    void retryMerge(qint64 sourceId);
+    void openMergeSourcesDialog(qint64 sourceId);
     void applySettings();
     void enforceCacheLimit();
     void ensureTray();
@@ -224,6 +230,7 @@ private:
     std::unique_ptr<ConfigStore> m_configStore;
     std::unique_ptr<MediaRepository> m_repository;
     std::unique_ptr<RecordingService> m_recording;
+    std::unique_ptr<MergeService> m_merge;
     // 必须在 repository / configStore 之后销毁，析构时先 run shutdown 落库。
     std::unique_ptr<ClipTaskManager> m_clipTasks;
 };

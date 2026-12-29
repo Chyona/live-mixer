@@ -127,6 +127,26 @@ public:
 
     bool removeSource(qint64 sourceId, QString *error = nullptr);
 
+    // 合并素材：创建合并中的源视频记录并按顺序绑定子素材（子素材折叠隐藏，
+    // 删除合并记录时通过级联自动恢复显示）。至少需要 2 段已完成的素材。
+    qint64 createMergeSource(const QString &title, const QVector<qint64> &childIds,
+                             const QString &outputPath, qint64 createdAtMs,
+                             QString *error = nullptr);
+    // 合并成功：写入成品路径对应的时长/体积/探测信息并转为 ready。
+    bool finishMergeSource(qint64 sourceId, qint64 durationMs, qint64 sizeBytes,
+                           const QString &probeJson, QString *error = nullptr);
+    // 合并失败：保留记录与子素材绑定，卡片可重试或删除（删除后恢复子素材）。
+    bool failMergeSource(qint64 sourceId, const QString &errorMessage,
+                         QString *error = nullptr);
+    // 重试失败的合并任务：回到合并中状态。
+    bool restartMergeSource(qint64 sourceId, QString *error = nullptr);
+    // 取消合并：删除合并记录，子素材恢复显示。
+    bool discardMergeSource(qint64 sourceId, QString *error = nullptr);
+    // 按拼接顺序返回合并素材的子素材 ID。
+    QVector<qint64> mergeChildIds(qint64 parentId, QString *error = nullptr) const;
+    // 应用退出时把仍处于合并中的素材标记为失败，重启后可重试。
+    bool recoverInterruptedMerges(QString *error = nullptr);
+
     // Marks sessions left in the "recording" state by a previous process as
     // interrupted. Partial recordings are kept and flagged with a warning.
     bool recoverInterrupted(QString *error = nullptr);

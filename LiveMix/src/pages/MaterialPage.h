@@ -6,14 +6,20 @@
 
 #include <QHash>
 #include <QPair>
+#include <QSet>
 #include <QVector>
 
+class Button;
 class QDragEnterEvent;
 class QDragLeaveEvent;
 class QDragMoveEvent;
 class QDropEvent;
+class QEvent;
 class QGridLayout;
+class QKeyEvent;
+class QLabel;
 class QLineEdit;
+class QMouseEvent;
 class QResizeEvent;
 class QWidget;
 
@@ -36,6 +42,10 @@ public:
     void updateRecordingProgress(qint64 sourceId, qint64 durationMs);
     void updateDownloadProgress(qint64 sourceId, qint64 receivedBytes, qint64 totalBytes);
     void updateDownloadStatus(qint64 sourceId, const QString &text);
+    // 合并任务进度：原地更新「合并中」卡片的百分比与进度条。
+    void updateMergeProgress(qint64 sourceId, int percent);
+    // 退出合并多选态（打开确认弹窗并开始合并后调用）。
+    void exitSelectionMode();
     // 把视频库定位到指定素材卡片并短暂高亮，便于查看刚开始的录制/下载，
     // 或从成片结果页返回时直接找到来源视频。
     void revealSource(qint64 sourceId, bool highlight = true);
@@ -54,6 +64,12 @@ signals:
     void previewVideoRequested(qint64 sourceId);
     void stopRecordingRequested(qint64 sourceId);
     void deleteSourceRequested(qint64 sourceId);
+    // 进入合并选择态后点击「合并为 1 条视频」，按录制时间正序传入选中的素材。
+    void mergeRequested(const QVector<qint64> &sourceIds);
+    void mergeCancelRequested(qint64 sourceId);
+    void mergeRetryRequested(qint64 sourceId);
+    // 合并素材卡片上的「由 N 段素材组成」：查看并播放原素材。
+    void showMergeSourcesRequested(qint64 sourceId);
     void toastRequested(const QString &message);
     // 页面级拖放：一次拖入多个本地文件时批量导入。
     void localVideosDropped(const QStringList &paths);
@@ -64,6 +80,9 @@ protected:
     void dragMoveEvent(QDragMoveEvent *event) override;
     void dragLeaveEvent(QDragLeaveEvent *event) override;
     void dropEvent(QDropEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     struct PendingSource
@@ -92,11 +111,26 @@ private:
     void applyFilter();
     void updateDropPrompt(const QStringList &paths);
 
+    // 合并多选：页头按钮进入选择态，卡片勾选框 / Cmd(Ctrl)+点击 / 选择态整卡点击切换。
+    void enterSelectionMode();
+    void toggleSourceChecked(qint64 sourceId);
+    void updateSelectionUi();
+    int readySourceCount() const;
+    QVector<qint64> orderedCheckedSourceIds() const;
+
     QGridLayout *m_grid = nullptr;
+    PageHeader *m_header = nullptr;
     QWidget *m_gridHost = nullptr;
     QWidget *m_emptyState = nullptr;
+    QWidget *m_searchWidget = nullptr;
     QLineEdit *m_searchEdit = nullptr;
     QWidget *m_dropOverlay = nullptr;
+    Button *m_mergeEntryButton = nullptr;
+    QLabel *m_selectionLabel = nullptr;
+    Button *m_mergeConfirmButton = nullptr;
+    Button *m_mergeCancelButton = nullptr;
+    QWidget *m_recordButton = nullptr;
+    QWidget *m_importButton = nullptr;
     QVector<MediaSource> m_sources;
     QVector<PendingSource> m_pendingSources;
     QHash<qint64, SourceActiveTask> m_activeTasks;
@@ -115,4 +149,6 @@ private:
     bool m_pendingRevealHighlight = false;
     qint64 m_selectedSourceId = -1;
     bool m_importInProgress = false;
+    bool m_selectionMode = false;
+    QSet<qint64> m_checkedSources;
 };

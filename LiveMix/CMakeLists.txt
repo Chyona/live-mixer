@@ -152,6 +152,8 @@ qt_add_executable(LiveMixStudio
     src/media/FfmpegUtils.cpp
     src/media/MediaProbe.h
     src/media/MediaProbe.cpp
+    src/media/MergeService.h
+    src/media/MergeService.cpp
     src/media/RecordingService.h
     src/media/RecordingService.cpp
 
@@ -269,6 +271,8 @@ qt_add_executable(LiveMixStudio
     src/ui/Icons.cpp
     src/ui/Controls.h
     src/ui/Controls.cpp
+    src/ui/MergeDialog.h
+    src/ui/MergeDialog.cpp
     src/ui/ModelSelect.h
     src/ui/ModelSelect.cpp
     src/ui/DraftDownloadDialog.h

@@ -233,6 +233,7 @@ private slots:
     void repositorySourcesAndProbeRoundTrip();
     void repositoryRemoveSourceGuardAndCascade();
     void repositoryRecordingLifecycleAndInterruptedRecovery();
+    void repositoryMergeSourcesLifecycle();
     void repositoryClipDraftsAndExportedPath();
     void repositoryClipTasksAndInterruptedRecovery();
     void repositoryClipTaskQueueAndDraftTaskMapping();
@@ -1200,6 +1201,135 @@ void TestLiveMixPersistence::repositoryRecordingLifecycleAndInterruptedRecovery(
     }
 }
 
+void TestLiveMixPersistence::repositoryMergeSourcesLifecycle()
+{
+    if (!ensureSqliteAvailable()) {
+        QSKIP("Qt SQLite 驱动不可用");
+    }
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MediaRepository repo(dir.filePath(QStringLiteral("merge.db")));
+    QString error;
+    QVERIFY2(repo.open(&error), qPrintable(error));
+
+    ProbeInfo probe;
+    probe.ok = true;
+    probe.durationMs = 5000;
+    probe.sizeBytes = 1024;
+    probe.json = QStringLiteral("{}");
+    const qint64 a = repo.importLocalSource(
+        QStringLiteral("素材 A"), dir.filePath(QStringLiteral("a.mp4")), QString(), probe,
+        &error);
+    const qint64 b = repo.importLocalSource(
+        QStringLiteral("素材 B"), dir.filePath(QStringLiteral("b.mp4")), QString(), probe,
+        &error);
+    const qint64 c = repo.importLocalSource(
+        QStringLiteral("素材 C"), dir.filePath(QStringLiteral("c.mp4")), QString(), probe,
+        &error);
+    QVERIFY(a > 0 && b > 0 && c > 0);
+
+    // 至少 2 段且不能重复。
+    QVERIFY(repo.createMergeSource(QStringLiteral("x"), {a}, dir.filePath("m.mp4"), 1000,
+                                   &error)
+            < 0);
+    QVERIFY(error.contains(QStringLiteral("至少")));
+    QVERIFY(repo.createMergeSource(QStringLiteral("x"), {a, a}, dir.filePath("m.mp4"),
+                                   1000, &error)
+            < 0);
+    QVERIFY(error.contains(QStringLiteral("重复")));
+
+    const QString mergeOut = dir.filePath(QStringLiteral("merged-ab.mp4"));
+    const qint64 merged = repo.createMergeSource(
+        QStringLiteral("A + B"), {a, b}, mergeOut, 1000, &error);
+    QVERIFY2(merged > 0, qPrintable(error));
+
+    MediaSource mergedSource = repo.source(merged, &error);
+    QCOMPARE(mergedSource.mergedFrom, (QVector<qint64>{a, b}));
+    QVERIFY(mergedSource.isMerged());
+    QVERIFY(mergedSource.isMerging());
+    QVERIFY(mergedSource.isRecording());
+    QCOMPARE(mergedSource.localPath, mergeOut);
+
+    // 子素材折叠，列表只剩合并素材与 C；子素材仍可按 ID 读取。
+    QStringList titles;
+    const QVector<MediaSource> listed = repo.sources(&error);
+    for (const MediaSource &source : listed) {
+        titles.append(source.title);
+    }
+    QCOMPARE(titles.size(), 2);
+    QVERIFY(titles.contains(QStringLiteral("A + B")));
+    QVERIFY(titles.contains(QStringLiteral("素材 C")));
+    QVERIFY(!titles.contains(QStringLiteral("素材 A")));
+    QCOMPARE(repo.source(a, &error).title, QStringLiteral("素材 A"));
+    QCOMPARE(repo.source(merged, &error).mergedFrom, (QVector<qint64>{a, b}));
+
+    // 合并中的素材不可删除，子素材也不能再被其它合并占用。
+    QVERIFY(!repo.removeSource(merged, &error));
+    QVERIFY(error.contains(QStringLiteral("合并进行中")));
+    QVERIFY(repo.createMergeSource(QStringLiteral("再次"), {a, c},
+                                   dir.filePath("m2.mp4"), 1001, &error)
+            < 0);
+
+    // 完成合并后成为普通 ready 素材。
+    QVERIFY2(repo.finishMergeSource(merged, 12000, 2048, QStringLiteral("{\"ok\":true}"),
+                                    &error),
+             qPrintable(error));
+    mergedSource = repo.source(merged, &error);
+    QVERIFY(mergedSource.isReady());
+    QVERIFY(mergedSource.isMerged());
+    QCOMPARE(mergedSource.durationMs, qint64(12000));
+    QCOMPARE(mergedSource.sizeBytes, qint64(2048));
+
+    // 删除合并结果：只删合并记录，原素材恢复。
+    QVERIFY2(repo.removeSource(merged, &error), qPrintable(error));
+    QCOMPARE(repo.sources(&error).size(), 3);
+    QVERIFY(repo.mergeChildIds(merged, &error).isEmpty());
+
+    // 失败 -> 重试 -> 取消：失败记录保留，取消删除后恢复原素材。
+    const qint64 failed = repo.createMergeSource(
+        QStringLiteral("A + B 2"), {a, b}, dir.filePath("m3.mp4"), 2000, &error);
+    QVERIFY(failed > 0);
+    QVERIFY(repo.failMergeSource(failed, QStringLiteral("ffmpeg 失败"), &error));
+    QVERIFY(repo.source(failed, &error).isMergeFailed());
+    QVERIFY(!repo.source(failed, &error).isReady());
+    QVERIFY(repo.restartMergeSource(failed, &error));
+    QVERIFY(repo.source(failed, &error).isMerging());
+    QVERIFY(repo.discardMergeSource(failed, &error));
+    QCOMPARE(repo.sources(&error).size(), 3);
+
+    // 中断恢复：遗留的合并中记录标记为失败，可重试。
+    const qint64 interrupted = repo.createMergeSource(
+        QStringLiteral("A + B 3"), {a, b}, dir.filePath("m4.mp4"), 3000, &error);
+    QVERIFY(interrupted > 0);
+    QVERIFY(repo.recoverInterruptedMerges(&error));
+    const MediaSource recovered = repo.source(interrupted, &error);
+    QVERIFY(recovered.isMergeFailed());
+    QVERIFY(recovered.errorMessage.contains(QStringLiteral("中断")));
+    QVERIFY(repo.discardMergeSource(interrupted, &error));
+
+    // 嵌套合并：合并结果可继续作为输入；删除外层恢复直接子素材。
+    const qint64 inner = repo.createMergeSource(
+        QStringLiteral("A + B 4"), {a, b}, dir.filePath("m5.mp4"), 4000, &error);
+    QVERIFY(inner > 0);
+    QVERIFY(repo.finishMergeSource(inner, 10000, 1500, QString(), &error));
+    const qint64 outer = repo.createMergeSource(
+        QStringLiteral("AB + C"), {inner, c}, dir.filePath("m6.mp4"), 5000, &error);
+    QVERIFY2(outer > 0, qPrintable(error));
+    QCOMPARE(repo.sources(&error).size(), 1);
+    QCOMPARE(repo.source(outer, &error).mergedFrom, (QVector<qint64>{inner, c}));
+    QVERIFY(repo.finishMergeSource(outer, 15000, 2500, QString(), &error));
+    QVERIFY(repo.removeSource(outer, &error));
+    QStringList restored;
+    const QVector<MediaSource> afterRestore = repo.sources(&error);
+    for (const MediaSource &source : afterRestore) {
+        restored.append(source.title);
+    }
+    QCOMPARE(restored.size(), 2);
+    QVERIFY(restored.contains(QStringLiteral("A + B 4")));
+    QVERIFY(restored.contains(QStringLiteral("素材 C")));
+    QCOMPARE(repo.source(inner, &error).mergedFrom, (QVector<qint64>{a, b}));
+}
+
 void TestLiveMixPersistence::repositoryClipDraftsAndExportedPath()
 {
     if (!ensureSqliteAvailable()) {
@@ -1745,7 +1875,7 @@ void TestLiveMixPersistence::repositoryV7ToV8Migration()
     QSqlQuery versionQuery(raw.db);
     QVERIFY(versionQuery.exec(QStringLiteral("PRAGMA user_version")));
     QVERIFY(versionQuery.next());
-    QCOMPARE(versionQuery.value(0).toInt(), 8);
+    QCOMPARE(versionQuery.value(0).toInt(), 9);
     QSqlQuery columns(raw.db);
     QVERIFY(columns.exec(QStringLiteral("PRAGMA table_info(clip_tasks)")));
     bool hasOptions = false;
@@ -2050,7 +2180,7 @@ void TestLiveMixPersistence::repositoryOldSchemaMigration()
     QVERIFY(repo.markDraftExported(1, QStringLiteral("/tmp/out.mp4"), &error));
     QCOMPARE(repo.clipDraft(1, &error).exportedPath, QStringLiteral("/tmp/out.mp4"));
 
-    // 迁移后再次打开应直接通过（user_version 已更新为 7）。
+    // 迁移后再次打开应直接通过（user_version 已更新为最新版本）。
     repo.close();
     MediaRepository reopened(dbPath);
     QVERIFY2(reopened.open(&error), qPrintable(error));
