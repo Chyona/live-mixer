@@ -1,16 +1,11 @@
 name: Mobile HarmonyOS CI
 
+# 仅在推送 v* tag 时触发。
+
 on:
   push:
-    branches: [main, dev]
-    paths:
-      - 'clients/mobile/harmony/**'
-      - '.github/workflows/mobile-harmony.yml'
-  pull_request:
-    paths:
-      - 'clients/mobile/harmony/**'
-      - '.github/workflows/mobile-harmony.yml'
-  workflow_dispatch:
+    tags:
+      - 'v*'
 
 permissions:
   contents: read
@@ -20,8 +15,42 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect HarmonyOS Changes
+    runs-on: ubuntu-latest
+    outputs:
+      harmony: ${{ steps.filter.outputs.harmony }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect HarmonyOS changes
+        id: filter
+        run: |
+          CURRENT="${GITHUB_REF_NAME}"
+          PREV="$(git tag -l 'v*' --sort=-v:refname | awk -v cur="$CURRENT" '$0 != cur { print; exit }')"
+
+          if [ -z "$PREV" ]; then
+            echo "无上一版本 tag，将构建 HarmonyOS"
+            echo "harmony=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "对比范围: $PREV -> $CURRENT (clients/mobile/harmony/)"
+          if git diff --quiet "$PREV" "$CURRENT" -- clients/mobile/harmony; then
+            echo "clients/mobile/harmony/ 无变更，跳过 HarmonyOS 构建"
+            echo "harmony=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "clients/mobile/harmony/ 有变更，需要构建 HarmonyOS"
+            echo "harmony=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build HarmonyOS HAP
+    needs: changes
+    if: needs.changes.outputs.harmony == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
