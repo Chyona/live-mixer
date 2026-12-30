@@ -1,6 +1,6 @@
 name: Build Desktop Installers
 
-# 仅在推送 v* tag 时触发；并且只有 LiveMix/ 目录相对上一个 v* tag 有变更时才打包。
+# 仅在推送 v* tag 时触发；并且只有 clients/desktop/ 目录相对上一个 v* tag 有变更时才打包。
 # 打包成功后会把 DMG / 安装包发布到该 tag 对应的 GitHub Release，供直接下载。
 # macOS 产物使用 Developer ID 证书签名，并通过 App Store Connect API Key 公证。
 on:
@@ -17,7 +17,7 @@ permissions:
 
 env:
   QT_VERSION: '6.12.0'
-  PROJECT_DIR: LiveMix
+  PROJECT_DIR: clients/desktop
   # FFmpeg 打包资产镜像前缀（其下需有 b6.1.1/<platform>/）。
   # 默认使用项目 COS；需要切换时在仓库 Variables 中设置 LIVEMIX_FFMPEG_MIRROR。
   LIVEMIX_FFMPEG_MIRROR: "${{ vars.LIVEMIX_FFMPEG_MIRROR || 'https://ffmpeg-1426793176.cos.ap-guangzhou.myqcloud.com/ffmpeg' }}"
@@ -71,7 +71,7 @@ jobs:
             arch: arm64
     defaults:
       run:
-        working-directory: LiveMix
+        working-directory: clients/desktop
     steps:
       - name: 准备代码
         uses: actions/checkout@v4
@@ -213,8 +213,8 @@ jobs:
         with:
           name: LiveMixStudio-macos-${{ matrix.arch }}-setup
           path: |
-            LiveMix/dist/*-setup.dmg
-            LiveMix/dist/*-setup.dmg.sha256
+            clients/desktop/dist/*-setup.dmg
+            clients/desktop/dist/*-setup.dmg.sha256
           if-no-files-found: error
           # 仅用于同一次 run 的 release job，发布后即被删除，留存时间保持最短
           retention-days: 1
@@ -227,7 +227,7 @@ jobs:
     timeout-minutes: 90
     defaults:
       run:
-        working-directory: LiveMix
+        working-directory: clients/desktop
     steps:
       - name: 准备代码
         uses: actions/checkout@v4
@@ -273,8 +273,8 @@ jobs:
         with:
           name: LiveMixStudio-windows-x64-setup
           path: |
-            LiveMix/dist/*-setup.exe
-            LiveMix/dist/*-setup.exe.sha256
+            clients/desktop/dist/*-setup.exe
+            clients/desktop/dist/*-setup.exe.sha256
           if-no-files-found: error
           retention-days: 1
 

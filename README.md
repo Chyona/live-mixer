@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://gogoshine.com" title="官方网站" aria-label="LiveMix Studio 官方网站">
-    <img src="LiveMix/resources/brand/logo.png" width="88" alt="LiveMix Studio 官方网站">
+    <img src="clients/desktop/resources/brand/logo.png" width="88" alt="LiveMix Studio 官方网站">
   </a>
 </p>
 
@@ -44,7 +44,7 @@ LiveMix Studio 把最耗时的部分交给 AI：**自动转写整场内容 → �
 适合 **直播电商、知识分享、游戏娱乐** 等内容团队。
 
 <p align="center">
-  <img src="LiveMix/help.gif" width="880" alt="LiveMix Studio 使用演示">
+  <img src="clients/desktop/help.gif" width="880" alt="LiveMix Studio 使用演示">
 </p>
 
 ## 三步出片
@@ -158,7 +158,7 @@ docker exec -it live-mixer /app/envinit reset-password -p 'YourStrongPassword'
 
 > 部署到新环境时，请按实际 IP / 域名调整 `docker-compose.yaml` 中的 `DRAFT_URL` 与 `PROXY_*`，否则草稿下载或代理可能失败。
 >
-> 完整配置项见 [backend/docker/.env.example](backend/docker/.env.example)；客户端构建与打包见 [LiveMix/README.md](LiveMix/README.md)。
+> 完整配置项见 [backend/docker/.env.example](backend/docker/.env.example)；客户端构建与打包见 [clients/desktop/README.md](clients/desktop/README.md)。
 >
 > 如需「导出成片」，在 `.env` 中设置 `APP_CAPCUT_MATE_ENABLE_GEN_VIDEO=true`。
 

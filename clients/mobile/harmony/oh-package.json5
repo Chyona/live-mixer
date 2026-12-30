@@ -1,0 +1,11 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "yihuijian-mobile",
+  "version": "1.0.0",
+  "description": "宜慧剪移动端 HarmonyOS 原生应用",
+  "main": "",
+  "author": "LiveMix Studio",
+  "license": "Apache-2.0",
+  "dependencies": {},
+  "devDependencies": {}
+}

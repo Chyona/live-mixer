@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "宜慧剪移动端入口模块",
+  "main": "",
+  "author": "LiveMix Studio",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

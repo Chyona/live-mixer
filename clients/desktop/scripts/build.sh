@@ -183,6 +183,31 @@ mkdir -p "$BUILD_DIR"
 # generated relative include paths remain valid.
 BUILD_DIR="$(cd "$BUILD_DIR" && pwd -P)"
 
+# 仓库或构建目录移动后，旧 CMakeCache 仍指向原路径，CMake 会拒绝配置。
+# 这里识别这种缓存并自动重建，避免必须手动删除 build 目录。
+CACHE_FILE="$BUILD_DIR/CMakeCache.txt"
+if [ -f "$CACHE_FILE" ]; then
+    ROOT_REAL="$(cd "$ROOT_DIR" && pwd -P)"
+    CACHED_SOURCE="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$CACHE_FILE" | head -n 1)"
+    CACHED_BUILD="$(sed -n 's/^CMAKE_CACHEFILE_DIR:INTERNAL=//p' "$CACHE_FILE" | head -n 1)"
+    STALE_CACHE=0
+    if [ -n "$CACHED_SOURCE" ] && [ "$CACHED_SOURCE" != "$ROOT_DIR" ] && [ "$CACHED_SOURCE" != "$ROOT_REAL" ]; then
+        STALE_CACHE=1
+    fi
+    if [ -n "$CACHED_BUILD" ] && [ "$CACHED_BUILD" != "$BUILD_DIR" ]; then
+        STALE_CACHE=1
+    fi
+    if [ "$STALE_CACHE" -eq 1 ]; then
+        case "$BUILD_DIR" in
+            ""|"/"|"$ROOT_DIR"|"$ROOT_REAL") fail "拒绝清理不安全的构建目录: $BUILD_DIR" ;;
+        esac
+        info "检测到构建目录来自旧的源码路径，自动清理旧缓存: $BUILD_DIR"
+        rm -rf "$BUILD_DIR"
+        mkdir -p "$BUILD_DIR"
+        BUILD_DIR="$(cd "$BUILD_DIR" && pwd -P)"
+    fi
+fi
+
 is_qt_prefix() {
     [ -n "${1:-}" ] && [ -f "$1/lib/cmake/Qt6/Qt6Config.cmake" ]
 }

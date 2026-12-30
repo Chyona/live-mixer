@@ -1,0 +1,79 @@
+name: Mobile iOS CI
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'clients/mobile/ios/**'
+      - '.github/workflows/mobile-ios.yml'
+  pull_request:
+    paths:
+      - 'clients/mobile/ios/**'
+      - '.github/workflows/mobile-ios.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and Test iOS Simulator
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: clients/mobile/ios
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build and run unit tests
+        run: |
+          set -euo pipefail
+
+          DEVICE_ID="$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          for runtime in sorted(devices):
+              for device in devices[runtime]:
+                  if device.get('isAvailable') and 'iPhone' in device.get('name', ''):
+                      print(device['udid'])
+                      raise SystemExit
+          raise SystemExit('No available iPhone simulator found')
+          ")"
+
+          echo "Using iPhone simulator: ${DEVICE_ID}"
+          rm -rf build/TestResults.xcresult
+
+          xcodebuild test \
+            -project LiveMix.xcodeproj \
+            -scheme LiveMix \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${DEVICE_ID}" \
+            -derivedDataPath build/DerivedData \
+            -resultBundlePath build/TestResults.xcresult
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yihuijian-ios-test-results
+          path: clients/mobile/ios/build/TestResults.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: yihuijian-ios-simulator-app
+          path: clients/mobile/ios/build/DerivedData/Build/Products/Debug-iphonesimulator/LiveMix.app
+          if-no-files-found: error
+          retention-days: 7

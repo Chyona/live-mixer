@@ -15,7 +15,7 @@ endif()
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Svg Test Widgets
                                       OpenGLWidgets Multimedia MultimediaWidgets)
 
-set(LIVEMIX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../LiveMix/src")
+set(LIVEMIX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../clients/desktop/src")
 
 # 含 Q_OBJECT 的服务头文件手动用 moc 生成：AUTOMOC 对源码树外的绝对路径会生成
 # 不可用的相对 include。每个目标输出到独立的 moc 文件名，避免多个目标并行构建

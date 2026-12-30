@@ -1,0 +1,37 @@
+package com.yihuijian.mobile
+
+import android.graphics.Color
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.yihuijian.mobile.core.data.AppController
+import com.yihuijian.mobile.core.ui.YihuijianTheme
+import com.yihuijian.mobile.feature.YihuijianApp
+
+class AppViewModel : ViewModel() {
+    val controller = AppController()
+
+    override fun onCleared() {
+        controller.dispose()
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+        )
+        super.onCreate(savedInstanceState)
+        setContent {
+            YihuijianTheme {
+                val vm: AppViewModel = viewModel()
+                YihuijianApp(vm.controller)
+            }
+        }
+    }
+}

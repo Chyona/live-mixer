@@ -3,7 +3,7 @@
 # LiveMix 客户端离线测试入口（0 积分）：
 #   1. 防扣费环境检查
 #   2. 启动本地 mock 网关（仅监听 127.0.0.1，模拟 LLM/ASR/后台/更新/生图接口）
-#   3. 独立 CMake 工程编译 Qt Test，直接编译 LiveMix/src 纯逻辑与 API 客户端
+#   3. 独立 CMake 工程编译 Qt Test，直接编译 clients/desktop/src 纯逻辑与 API 客户端
 #   4. 运行全部客户端测试套件
 #   5. 防扣费 postcheck + 累计账本审计（含非回环 Host 检查）
 #

@@ -1,0 +1,70 @@
+name: Mobile HarmonyOS CI
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'clients/mobile/harmony/**'
+      - '.github/workflows/mobile-harmony.yml'
+  pull_request:
+    paths:
+      - 'clients/mobile/harmony/**'
+      - '.github/workflows/mobile-harmony.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-harmony-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build HarmonyOS HAP
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: clients/mobile/harmony
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install HarmonyOS CLI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev
+
+      - name: Set up HarmonyOS command line tools
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: 5.0.13.200
+          cache: true
+
+      - name: Show toolchain versions
+        run: |
+          hvigorw -v
+          ohpm -v
+
+      - name: Install project dependencies
+        run: ohpm install --all
+
+      - name: Build unsigned debug HAP
+        run: |
+          hvigorw assembleHap \
+            --mode module \
+            -p product=default \
+            -p module=entry@default \
+            -p buildMode=debug \
+            --no-daemon \
+            --stacktrace
+
+      - name: Upload HAP
+        uses: actions/upload-artifact@v4
+        with:
+          name: yihuijian-harmony-debug-hap
+          path: clients/mobile/harmony/entry/build/default/outputs/default/*.hap
+          if-no-files-found: error
+          retention-days: 7

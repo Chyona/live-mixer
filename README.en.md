@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://gogoshine.com" title="Official website" aria-label="LiveMix Studio official website">
-    <img src="LiveMix/resources/brand/logo.png" width="88" alt="LiveMix Studio official website">
+    <img src="clients/desktop/resources/brand/logo.png" width="88" alt="LiveMix Studio official website">
   </a>
 </p>
 
@@ -44,7 +44,7 @@ LiveMix Studio hands the tedious work to AI: **transcribe the whole session → 
 Built for **live commerce, knowledge sharing, and gaming & entertainment** teams.
 
 <p align="center">
-  <img src="LiveMix/help.gif" width="880" alt="LiveMix Studio demo">
+  <img src="clients/desktop/help.gif" width="880" alt="LiveMix Studio demo">
 </p>
 
 ## Three steps to clips
@@ -158,7 +158,7 @@ docker exec -it live-mixer /app/envinit reset-password -p 'YourStrongPassword'
 
 > When deploying to a new environment, update `DRAFT_URL` and `PROXY_*` in `docker-compose.yaml` to match your IP / domain, or draft downloads and proxying may fail.
 >
-> See [backend/docker/.env.example](backend/docker/.env.example) for all options and [LiveMix/README.md](LiveMix/README.md) for client build and packaging.
+> See [backend/docker/.env.example](backend/docker/.env.example) for all options and [clients/desktop/README.md](clients/desktop/README.md) for client build and packaging.
 >
 > To enable final video rendering, set `APP_CAPCUT_MATE_ENABLE_GEN_VIDEO=true` in `.env`.
 

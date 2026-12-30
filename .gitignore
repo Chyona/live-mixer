@@ -60,7 +60,23 @@ frontend/.vite/
 /backend/docker/.env
 
 # LiveMix 本地音效数据（音效目录参数已内置到代码）
-/LiveMix/sfx.json
+/clients/desktop/sfx.json
+
+# 移动端本地构建产物
+clients/mobile/android/.gradle/
+clients/mobile/android/.kotlin/
+clients/mobile/android/local.properties
+clients/mobile/android/**/build/
+clients/mobile/android/.idea/
+clients/mobile/ios/build/
+clients/mobile/ios/DerivedData/
+clients/mobile/ios/**/xcuserdata/
+clients/mobile/ios/*.xcworkspace/xcuserdata/
+clients/mobile/harmony/.hvigor/
+clients/mobile/harmony/oh_modules/
+clients/mobile/harmony/**/oh_modules/
+clients/mobile/harmony/**/build/
+clients/mobile/harmony/local.properties
 
 # 本地测试报告（禁止入库，仅本地留存）
 tests/livemix-client/reports/
