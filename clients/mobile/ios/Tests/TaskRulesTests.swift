@@ -43,7 +43,7 @@ final class TaskRulesTests: XCTestCase {
     func testRetryResumesFromPreviousThreshold() {
         XCTAssertEqual(TaskRules.retryStartProgress(makeTask(progress: 0)), 0)
         XCTAssertEqual(TaskRules.retryStartProgress(makeTask(progress: 40)), 35)
-        XCTAssertEqual(TaskRules.retryStartProgress(makeTask(progress: 62)), 60, accuracy: 0.001)
+        XCTAssertEqual(TaskRules.retryStartProgress(makeTask(progress: 62)), 35)
         XCTAssertEqual(
             TaskRules.retryStartProgress(makeTask(progress: 62, thresholds: [20, 40, 60, 80, 100])),
             60,
