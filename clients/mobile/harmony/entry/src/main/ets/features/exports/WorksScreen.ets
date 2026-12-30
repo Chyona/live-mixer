@@ -2,7 +2,7 @@ import { TASK_TYPE_LABEL } from '../../core/data/MockData';
 import { Work } from '../../core/model/Models';
 import { AppStore } from '../../core/store/AppStore';
 import {
-  coverGradient,
+  coverColors,
   LmEmptyState,
   LmPageTitle,
   LmTabBar
@@ -25,7 +25,7 @@ export struct WorksScreen {
         Row()
           .width('100%')
           .height('100%')
-          .linearGradient(coverGradient(work.coverIndex))
+          .linearGradient({ angle: 135, colors: coverColors(work.coverIndex) })
 
         Column() {
           Row() {
@@ -60,7 +60,7 @@ export struct WorksScreen {
 
         Row() {
           Row() {
-            LmIcon({ name: 'play', size: 18, color: Theme.white })
+            LmIcon({ name: 'play', pixelSize: 18, color: Theme.white })
           }
           .width(40)
           .height(40)

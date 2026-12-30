@@ -14,7 +14,7 @@ import {
 import { AppStore } from '../../core/store/AppStore';
 import {
   ConfirmSheet,
-  coverGradient,
+  coverColors,
   LmButton,
   LmCard,
   LmFilterChip,
@@ -178,7 +178,7 @@ export struct MixcutScreen {
   @Builder
   outputLine(text: string) {
     Row({ space: 8 }) {
-      LmIcon({ name: 'check', size: 14, color: Theme.success, strokeWidth: 2.2 })
+      LmIcon({ name: 'check', pixelSize: 14, color: Theme.success, strokeWidth: 2.2 })
       Text(text)
         .fontSize(13)
         .lineHeight(19)
@@ -194,7 +194,7 @@ export struct MixcutScreen {
     Row({ space: 10 }) {
       Row({ space: 12 }) {
         Row() {
-          LmIcon({ name: 'volume', size: 17, color: Theme.ink2 })
+          LmIcon({ name: 'volume', pixelSize: 17, color: Theme.ink2 })
         }
         .width(36)
         .height(36)
@@ -211,7 +211,7 @@ export struct MixcutScreen {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             if (item.id === this.voiceId) {
-              LmIcon({ name: 'check', size: 14, color: Theme.primary })
+              LmIcon({ name: 'check', pixelSize: 14, color: Theme.primary })
             }
           }
           Text(`${item.lang} · ${item.gender} · ${item.scene}`)
@@ -233,7 +233,7 @@ export struct MixcutScreen {
       })
 
       Row() {
-        LmIcon({ name: 'play', size: 13, color: Theme.ink2 })
+        LmIcon({ name: 'play', pixelSize: 13, color: Theme.ink2 })
       }
       .width(32)
       .height(32)
@@ -278,7 +278,7 @@ export struct MixcutScreen {
               if (this.materials.length === 0) {
                 Column({ space: 8 }) {
                   Row() {
-                    LmIcon({ name: 'image', size: 22, color: Theme.ink3 })
+                    LmIcon({ name: 'image', pixelSize: 22, color: Theme.ink3 })
                   }
                   .width(44)
                   .height(44)
@@ -300,7 +300,7 @@ export struct MixcutScreen {
                       iconName: 'plus',
                       iconSize: 15,
                       variant: 'secondary',
-                      size: 'md',
+                      buttonSize: 'md',
                       onTap: () => {
                         this.addMaterial();
                       }
@@ -308,7 +308,7 @@ export struct MixcutScreen {
                     LmButton({
                       label: '用示例素材试剪',
                       variant: 'ghost',
-                      size: 'md',
+                      buttonSize: 'md',
                       onTap: () => {
                         this.addSampleMaterials();
                       }
@@ -328,13 +328,13 @@ export struct MixcutScreen {
                       Row()
                         .width('100%')
                         .height('100%')
-                        .linearGradient(coverGradient(item.coverIndex))
-                      LmIcon({ name: item.type === 'video' ? 'video' : 'image', size: 20, color: '#99FFFFFF' })
+                        .linearGradient({ angle: 135, colors: coverColors(item.coverIndex) })
+                      LmIcon({ name: item.type === 'video' ? 'video' : 'image', pixelSize: 20, color: '#99FFFFFF' })
                       Column() {
                         Row() {
                           Blank()
                           Row() {
-                            LmIcon({ name: 'close', size: 12, color: Theme.white })
+                            LmIcon({ name: 'close', pixelSize: 12, color: Theme.white })
                           }
                           .width(24)
                           .height(24)
@@ -373,7 +373,7 @@ export struct MixcutScreen {
 
                   if (this.materials.length < 24) {
                     Column({ space: 4 }) {
-                      LmIcon({ name: 'plus', size: 20, color: Theme.ink3 })
+                      LmIcon({ name: 'plus', pixelSize: 20, color: Theme.ink3 })
                       Text('添加素材')
                         .fontSize(11)
                         .fontColor(Theme.ink3)
@@ -442,7 +442,7 @@ export struct MixcutScreen {
                       iconName: 'sparkle',
                       iconSize: 15,
                       variant: 'ai',
-                      size: 'md',
+                      buttonSize: 'md',
                       disabled: this.generatingCopy,
                       onTap: () => {
                         this.requestGenerate();
@@ -521,10 +521,10 @@ export struct MixcutScreen {
             // Voice
             Column() {
               SectionHeader({ title: '音色' })
-              LmCard({ padding: 0 }) {
+              LmCard({ contentPadding: 0 }) {
                 Row({ space: 12 }) {
                   Row() {
-                    LmIcon({ name: 'volume', size: 19, color: Theme.ink2 })
+                    LmIcon({ name: 'volume', pixelSize: 19, color: Theme.ink2 })
                   }
                   .width(40)
                   .height(40)
@@ -636,7 +636,7 @@ export struct MixcutScreen {
                       this.voiceSearch = value;
                     })
                   Row() {
-                    LmIcon({ name: 'search', size: 17, color: Theme.ink3 })
+                    LmIcon({ name: 'search', pixelSize: 17, color: Theme.ink3 })
                   }
                   .margin({ left: 14 })
                 }

@@ -3,7 +3,7 @@ import { Theme } from './Theme';
 @Component
 export struct LmIcon {
   @Prop @Watch('onVisualChange') name: string = 'home';
-  @Prop @Watch('onVisualChange') size: number = 20;
+  @Prop @Watch('onVisualChange') pixelSize: number = 20;
   @Prop @Watch('onVisualChange') color: string = Theme.ink2;
   @Prop @Watch('onVisualChange') strokeWidth: number = 1.8;
 
@@ -19,8 +19,8 @@ export struct LmIcon {
 
   private draw(): void {
     const c: CanvasRenderingContext2D = this.ctx;
-    const scale: number = this.size / 24;
-    c.clearRect(0, 0, this.size, this.size);
+    const scale: number = this.pixelSize / 24;
+    c.clearRect(0, 0, this.pixelSize, this.pixelSize);
     c.save();
     c.scale(scale, scale);
     c.strokeStyle = this.color;
@@ -453,8 +453,8 @@ export struct LmIcon {
 
   build() {
     Canvas(this.ctx)
-      .width(this.size)
-      .height(this.size)
+      .width(this.pixelSize)
+      .height(this.pixelSize)
       .hitTestBehavior(HitTestMode.None)
       .onReady(() => {
         this.ready = true;

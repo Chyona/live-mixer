@@ -135,7 +135,7 @@ export struct TasksScreen {
         Row({ space: 8 }) {
           LmButton({
             label: task.status === 'running' ? '查看进度' : '查看排队',
-            size: 'md',
+            buttonSize: 'md',
             grow: true,
             onTap: () => {
               this.store.pushNamed('progress', task.id);
@@ -144,7 +144,7 @@ export struct TasksScreen {
           LmButton({
             label: task.status === 'running' ? '取消' : '取消排队',
             variant: 'danger',
-            size: 'md',
+            buttonSize: 'md',
             onTap: () => {
               this.cancelTarget = task;
             }
@@ -163,7 +163,7 @@ export struct TasksScreen {
         Row({ space: 12 }) {
           if (task.status === 'done') {
             Row() {
-              LmIcon({ name: 'check', size: 15, color: Theme.success, strokeWidth: 2.2 })
+              LmIcon({ name: 'check', pixelSize: 15, color: Theme.success, strokeWidth: 2.2 })
             }
             .width(28)
             .height(28)
@@ -172,7 +172,7 @@ export struct TasksScreen {
             .justifyContent(FlexAlign.Center)
           } else {
             Row() {
-              LmIcon({ name: 'alert', size: 15, color: Theme.danger, strokeWidth: 2.2 })
+              LmIcon({ name: 'alert', pixelSize: 15, color: Theme.danger, strokeWidth: 2.2 })
             }
             .width(28)
             .height(28)
@@ -229,7 +229,7 @@ export struct TasksScreen {
           LmButton({
             label: '查看成片',
             variant: 'secondary',
-            size: 'md',
+            buttonSize: 'md',
             fullWidth: true,
             onTap: () => {
               this.store.pushNamed('work', task.workId);
@@ -242,7 +242,7 @@ export struct TasksScreen {
             iconName: 'refresh',
             iconSize: 15,
             variant: 'secondary',
-            size: 'md',
+            buttonSize: 'md',
             fullWidth: true,
             onTap: () => {
               this.store.retryTask(task.id);

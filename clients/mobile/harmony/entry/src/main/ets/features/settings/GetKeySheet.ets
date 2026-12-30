@@ -27,7 +27,7 @@ export struct GetKeySheet {
             Column({ space: 16 }) {
               Row({ space: 12 }) {
                 Row() {
-                  LmIcon({ name: 'link', size: 19, color: Theme.primary })
+                  LmIcon({ name: 'link', pixelSize: 19, color: Theme.primary })
                 }
                 .width(40)
                 .height(40)

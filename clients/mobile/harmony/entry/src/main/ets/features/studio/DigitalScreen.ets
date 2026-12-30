@@ -181,7 +181,7 @@ export struct DigitalScreen {
 
       if (mine) {
         Row() {
-          LmIcon({ name: 'close', size: 11, color: Theme.ink2 })
+          LmIcon({ name: 'close', pixelSize: 11, color: Theme.ink2 })
         }
         .width(20)
         .height(20)
@@ -202,7 +202,7 @@ export struct DigitalScreen {
     Row({ space: 8 }) {
       Row({ space: 12 }) {
         Row() {
-          LmIcon({ name: 'volume', size: 17, color: Theme.ink2 })
+          LmIcon({ name: 'volume', pixelSize: 17, color: Theme.ink2 })
         }
         .width(36)
         .height(36)
@@ -220,7 +220,7 @@ export struct DigitalScreen {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             if (this.voiceId === voice.id) {
-              LmIcon({ name: 'check', size: 14, color: Theme.primary })
+              LmIcon({ name: 'check', pixelSize: 14, color: Theme.primary })
             }
           }
           Text(voice.tag)
@@ -238,7 +238,7 @@ export struct DigitalScreen {
       })
 
       Row() {
-        LmIcon({ name: 'play', size: 13, color: Theme.ink2 })
+        LmIcon({ name: 'play', pixelSize: 13, color: Theme.ink2 })
       }
       .width(32)
       .height(32)
@@ -251,7 +251,7 @@ export struct DigitalScreen {
 
       if (mine) {
         Row() {
-          LmIcon({ name: 'trash', size: 15, color: Theme.ink3 })
+          LmIcon({ name: 'trash', pixelSize: 15, color: Theme.ink3 })
         }
         .width(32)
         .height(32)
@@ -326,7 +326,7 @@ export struct DigitalScreen {
                     }, (avatar: DigitalAvatar) => `${avatar.id}-${avatar.id === this.avatarId}`)
                     Column({ space: 6 }) {
                       Row() {
-                        LmIcon({ name: 'plus', size: 20, color: Theme.ink3 })
+                        LmIcon({ name: 'plus', pixelSize: 20, color: Theme.ink3 })
                       }
                       .width(58)
                       .height(58)
@@ -498,7 +498,7 @@ export struct DigitalScreen {
                       Row().width('86%').height(14).borderRadius(7).backgroundColor(Theme.surface2)
                       Row().width('60%').height(14).borderRadius(7).backgroundColor(Theme.surface2)
                       Row({ space: 6 }) {
-                        LmIcon({ name: 'sparkle', size: 13, color: Theme.ai })
+                        LmIcon({ name: 'sparkle', pixelSize: 13, color: Theme.ai })
                         Text('AI 正在撰写口播稿…')
                           .fontSize(12)
                           .fontColor(Theme.ai)
@@ -544,7 +544,7 @@ export struct DigitalScreen {
                         iconName: 'refresh',
                         iconSize: 13,
                         variant: 'secondary',
-                        size: 'sm',
+                        buttonSize: 'sm',
                         disabled: this.generating,
                         onTap: () => {
                           this.generateScript(true);
@@ -559,7 +559,7 @@ export struct DigitalScreen {
                       iconName: 'sparkle',
                       iconSize: 15,
                       variant: 'ai',
-                      size: 'md',
+                      buttonSize: 'md',
                       fullWidth: true,
                       disabled: this.generating,
                       onTap: () => {

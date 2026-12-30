@@ -9,7 +9,7 @@ import {
 import { copyTextToClipboard } from '../../core/platform/Clipboard';
 import { AppStore } from '../../core/store/AppStore';
 import {
-  coverGradient,
+  coverColors,
   LmButton,
   LmCard,
   LmChip,
@@ -166,7 +166,7 @@ export struct WorkDetailScreen {
   @Builder
   actionButton(icon: string, label: string, onTap: () => void) {
     Column({ space: 6 }) {
-      LmIcon({ name: icon, size: 19, color: Theme.ink1 })
+      LmIcon({ name: icon, pixelSize: 19, color: Theme.ink1 })
       Text(label)
         .fontSize(11.5)
         .fontWeight(FontWeight.Medium)
@@ -188,7 +188,7 @@ export struct WorkDetailScreen {
     Row() {
       LmIcon({
         name: this.copiedField === field ? 'check' : 'copy',
-        size: 16,
+        pixelSize: 16,
         color: this.copiedField === field ? Theme.success : Theme.ink3
       })
     }
@@ -204,7 +204,7 @@ export struct WorkDetailScreen {
   @Builder
   detailLine(text: string) {
     Row({ space: 8 }) {
-      LmIcon({ name: 'check', size: 14, color: Theme.success, strokeWidth: 2.2 })
+      LmIcon({ name: 'check', pixelSize: 14, color: Theme.success, strokeWidth: 2.2 })
       Text(text)
         .fontSize(13)
         .lineHeight(19)
@@ -254,7 +254,7 @@ export struct WorkDetailScreen {
                   Row()
                     .width('100%')
                     .height('100%')
-                    .linearGradient(coverGradient(this.currentWork().coverIndex))
+                    .linearGradient({ angle: 135, colors: coverColors(this.currentWork().coverIndex) })
 
                   Column() {
                     Text(this.currentWork().caption.title)
@@ -288,7 +288,7 @@ export struct WorkDetailScreen {
                     Row() {
                       LmIcon({
                         name: this.playing ? 'pause' : 'play',
-                        size: 20,
+                        pixelSize: 20,
                         color: Theme.white
                       })
                     }
@@ -395,7 +395,7 @@ export struct WorkDetailScreen {
                 // Publish copy
                 Column() {
                   SectionHeader({ title: '发布文案' })
-                  LmCard({ padding: 0 }) {
+                  LmCard({ contentPadding: 0 }) {
                     Column() {
                       Row({ space: 8 }) {
                         Column({ space: 4 }) {
@@ -470,7 +470,7 @@ export struct WorkDetailScreen {
                     iconName: 'copy',
                     iconSize: 15,
                     variant: 'secondary',
-                    size: 'md',
+                    buttonSize: 'md',
                     fullWidth: true,
                     topMargin: 10,
                     onTap: () => {
@@ -531,7 +531,7 @@ export struct WorkDetailScreen {
                   ForEach(SHARE_TARGETS, (target: ShareTarget) => {
                     Column({ space: 8 }) {
                       Row() {
-                        LmIcon({ name: target.icon, size: 22, color: Theme.ink1 })
+                        LmIcon({ name: target.icon, pixelSize: 22, color: Theme.ink1 })
                       }
                       .width(48)
                       .height(48)

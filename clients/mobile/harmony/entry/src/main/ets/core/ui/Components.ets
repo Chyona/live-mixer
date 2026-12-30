@@ -67,7 +67,7 @@ function buttonBorder(variant: string): string {
 export struct LmButton {
   @Prop label: string = '';
   @Prop variant: string = 'primary';
-  @Prop size: string = 'lg';
+  @Prop buttonSize: string = 'lg';
   @Prop iconName: string = '';
   @Prop iconSize: number = 16;
   @Prop disabled: boolean = false;
@@ -78,30 +78,30 @@ export struct LmButton {
   onTap: () => void = () => {};
 
   private heightValue(): number {
-    if (this.size === 'sm') {
+    if (this.buttonSize === 'sm') {
       return 32;
     }
-    if (this.size === 'md') {
+    if (this.buttonSize === 'md') {
       return 40;
     }
     return 48;
   }
 
   private radiusValue(): number {
-    if (this.size === 'sm') {
+    if (this.buttonSize === 'sm') {
       return 9;
     }
-    if (this.size === 'md') {
+    if (this.buttonSize === 'md') {
       return 11;
     }
     return 12;
   }
 
   private fontSizeValue(): number {
-    if (this.size === 'sm') {
+    if (this.buttonSize === 'sm') {
       return 13;
     }
-    if (this.size === 'md') {
+    if (this.buttonSize === 'md') {
       return 14;
     }
     return 15;
@@ -118,7 +118,7 @@ export struct LmButton {
         } else if (this.iconName.length > 0) {
           LmIcon({
             name: this.iconName,
-            size: this.iconSize,
+            pixelSize: this.iconSize,
             color: buttonFg(this.variant),
             strokeWidth: 2
           })
@@ -133,7 +133,7 @@ export struct LmButton {
       .alignItems(VerticalAlign.Center)
     }
     .height(this.heightValue())
-    .padding({ left: this.size === 'sm' ? 12 : 14, right: this.size === 'sm' ? 12 : 14 })
+    .padding({ left: this.buttonSize === 'sm' ? 12 : 14, right: this.buttonSize === 'sm' ? 12 : 14 })
     .backgroundColor(buttonBg(this.variant))
     .borderRadius(this.radiusValue())
     .border({ width: buttonBorder(this.variant) === '#00000000' ? 0 : 1, color: buttonBorder(this.variant) })
@@ -159,7 +159,7 @@ export struct LmIconButton {
 
   build() {
     Row() {
-      LmIcon({ name: this.iconName, size: this.iconSize, color: this.color })
+      LmIcon({ name: this.iconName, pixelSize: this.iconSize, color: this.color })
     }
     .width(44)
     .height(44)
@@ -232,8 +232,8 @@ export struct LmChip {
 
 @Component
 export struct LmCard {
-  @Prop padding: number = 16;
-  @Prop clip: boolean = false;
+  @Prop contentPadding: number = 16;
+  @Prop clipContent: boolean = false;
   @Prop topMargin: number = 0;
   onTap: () => void = () => {};
   @BuilderParam content: () => void;
@@ -243,11 +243,11 @@ export struct LmCard {
       this.content()
     }
     .width('100%')
-    .padding(this.padding)
+    .padding(this.contentPadding)
     .backgroundColor(Theme.surface1)
     .borderRadius(Theme.radiusCard)
     .border({ width: 1, color: Theme.line })
-    .clip(this.clip)
+    .clip(this.clipContent)
     .margin({ top: this.topMargin })
     .onClick(() => {
       this.onTap();
@@ -444,7 +444,7 @@ export struct LmNavBar {
       Row() {
         if (this.showBack) {
           Row() {
-            LmIcon({ name: 'chevronLeft', size: 24, color: Theme.ink1 })
+            LmIcon({ name: 'chevronLeft', pixelSize: 24, color: Theme.ink1 })
           }
           .width(44)
           .height(44)
@@ -460,7 +460,7 @@ export struct LmNavBar {
         if (this.actionText.length > 0 || this.actionIcon.length > 0) {
           Row({ space: 2 }) {
             if (this.actionIcon.length > 0) {
-              LmIcon({ name: this.actionIcon, size: 18, color: Theme.primary })
+              LmIcon({ name: this.actionIcon, pixelSize: 18, color: Theme.primary })
             }
             if (this.actionText.length > 0) {
               Text(this.actionText)
@@ -524,7 +524,7 @@ export struct LmPageTitle {
       if (this.showBell) {
         Stack({ alignContent: Alignment.TopEnd }) {
           Row() {
-            LmIcon({ name: 'bell', size: 20, color: Theme.ink2 })
+            LmIcon({ name: 'bell', pixelSize: 20, color: Theme.ink2 })
           }
           .width(44)
           .height(44)
@@ -558,7 +558,7 @@ export struct LmEmptyState {
   build() {
     Column({ space: 0 }) {
       Row() {
-        LmIcon({ name: this.iconName, size: 26, color: Theme.ink3 })
+        LmIcon({ name: this.iconName, pixelSize: 26, color: Theme.ink3 })
       }
       .width(56)
       .height(56)
@@ -633,7 +633,7 @@ export struct SheetOverlay {
             .fontColor(Theme.ink1)
           Blank()
           Row() {
-            LmIcon({ name: 'close', size: 20, color: Theme.ink3 })
+            LmIcon({ name: 'close', pixelSize: 20, color: Theme.ink3 })
           }
           .width(44)
           .height(44)
@@ -806,7 +806,7 @@ export struct LmStageList {
           Column() {
             if (this.isDone(index)) {
               Row() {
-                LmIcon({ name: 'check', size: 14, color: Theme.success, strokeWidth: 2.4 })
+                LmIcon({ name: 'check', pixelSize: 14, color: Theme.success, strokeWidth: 2.4 })
               }
               .width(24)
               .height(24)
@@ -815,7 +815,7 @@ export struct LmStageList {
               .justifyContent(FlexAlign.Center)
             } else if (this.isFailed(index)) {
               Row() {
-                LmIcon({ name: 'alert', size: 13, color: Theme.danger })
+                LmIcon({ name: 'alert', pixelSize: 13, color: Theme.danger })
               }
               .width(24)
               .height(24)
@@ -934,7 +934,7 @@ export struct LmTabBar {
       Stack({ alignContent: Alignment.TopEnd }) {
         LmIcon({
           name: icon,
-          size: 24,
+          pixelSize: 24,
           color: this.store.tab === key ? Theme.primary : Theme.ink3,
           strokeWidth: this.store.tab === key ? 2.1 : 1.8
         })
@@ -1036,10 +1036,7 @@ export struct LmMiniStatusPill {
   }
 }
 
-export function coverGradient(index: number): LinearGradientOptions {
+export function coverColors(index: number): Array<[ResourceColor, number]> {
   const item = COVERS[index % COVERS.length];
-  return {
-    angle: 135,
-    colors: [[item.start, 0], [item.middle, 0.5], [item.end, 1]]
-  };
+  return [[item.start, 0], [item.middle, 0.5], [item.end, 1]];
 }

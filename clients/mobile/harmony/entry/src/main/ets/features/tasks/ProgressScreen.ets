@@ -272,7 +272,7 @@ export struct ProgressScreen {
 
                   if (this.currentTask().status === 'failed') {
                     Row({ space: 10 }) {
-                      LmIcon({ name: 'alert', size: 18, color: Theme.danger })
+                      LmIcon({ name: 'alert', pixelSize: 18, color: Theme.danger })
                       Text(this.currentTask().failReason)
                         .fontSize(12.5)
                         .lineHeight(19)

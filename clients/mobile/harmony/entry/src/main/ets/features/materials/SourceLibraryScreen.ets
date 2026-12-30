@@ -13,7 +13,7 @@ import {
 import { AppStore } from '../../core/store/AppStore';
 import {
   ConfirmSheet,
-  coverGradient,
+  coverColors,
   LmButton,
   LmCard,
   LmChip,
@@ -151,7 +151,7 @@ struct AddSourceSheet {
               Column({ space: 12 }) {
                 Column({ space: 8 }) {
                   Row() {
-                    LmIcon({ name: 'upload', size: 22, color: Theme.ink3 })
+                    LmIcon({ name: 'upload', pixelSize: 22, color: Theme.ink3 })
                   }
                   .width(44)
                   .height(44)
@@ -269,7 +269,7 @@ struct StartClipSheet {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
       if (selected) {
-        LmIcon({ name: 'check', size: 17, color: Theme.primary })
+        LmIcon({ name: 'check', pixelSize: 17, color: Theme.primary })
       }
     }
     .width('100%')
@@ -381,7 +381,7 @@ struct StartClipSheet {
               Column() {
                 Row({ space: 20 }) {
                   Row() {
-                    LmIcon({ name: 'minus', size: 18, color: Theme.ink1 })
+                    LmIcon({ name: 'minus', pixelSize: 18, color: Theme.ink1 })
                   }
                   .width(44)
                   .height(44)
@@ -411,7 +411,7 @@ struct StartClipSheet {
                   .justifyContent(FlexAlign.Center)
 
                   Row() {
-                    LmIcon({ name: 'plus', size: 18, color: Theme.ink1 })
+                    LmIcon({ name: 'plus', pixelSize: 18, color: Theme.ink1 })
                   }
                   .width(44)
                   .height(44)
@@ -566,17 +566,17 @@ export struct SourceLibraryScreen {
 
   @Builder
   sourceCard(source: Source) {
-    LmCard({ padding: 0, clip: true }) {
+    LmCard({ contentPadding: 0, clipContent: true }) {
       Column() {
         Stack() {
           Row()
             .width('100%')
             .height('100%')
-            .linearGradient(coverGradient(source.coverIndex))
+            .linearGradient({ angle: 135, colors: coverColors(source.coverIndex) })
 
           LmIcon({
             name: source.kind === 'live' ? 'video' : 'film',
-            size: 32,
+            pixelSize: 32,
             color: '#BFE9ECF4',
             strokeWidth: 1.4
           })
@@ -646,7 +646,7 @@ export struct SourceLibraryScreen {
             .alignItems(HorizontalAlign.Start)
 
             Row() {
-              LmIcon({ name: 'trash', size: 17, color: Theme.ink3 })
+              LmIcon({ name: 'trash', pixelSize: 17, color: Theme.ink3 })
             }
             .width(36)
             .height(36)
@@ -711,7 +711,7 @@ export struct SourceLibraryScreen {
               LmButton({
                 label: this.activeTask(source.id).status === 'queued' ? '查看排队' : '查看进度',
                 variant: 'secondary',
-                size: 'md',
+                buttonSize: 'md',
                 fullWidth: true,
                 onTap: () => {
                   this.store.pushNamed('progress', this.activeTask(source.id).id);
@@ -724,7 +724,7 @@ export struct SourceLibraryScreen {
               label: '一键成片',
               iconName: 'sparkle',
               variant: 'ai',
-              size: 'md',
+              buttonSize: 'md',
               fullWidth: true,
               onTap: () => {
                 this.startSource = source;

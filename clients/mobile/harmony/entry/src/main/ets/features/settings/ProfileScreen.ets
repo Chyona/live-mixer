@@ -60,7 +60,7 @@ export struct ProfileScreen {
 
   @Builder
   chevron() {
-    LmIcon({ name: 'chevronRight', size: 17, color: Theme.ink3 })
+    LmIcon({ name: 'chevronRight', pixelSize: 17, color: Theme.ink3 })
   }
 
   build() {
@@ -74,7 +74,7 @@ export struct ProfileScreen {
               // Service connection
               Column() {
                 SectionHeader({ title: '服务连接' })
-                LmCard({ padding: 0 }) {
+                LmCard({ contentPadding: 0 }) {
                   Column() {
                     Row({ space: 12 }) {
                       Column({ space: 2 }) {
@@ -140,7 +140,7 @@ export struct ProfileScreen {
               // Creation & export
               Column() {
                 SectionHeader({ title: '创作与导出' })
-                LmCard({ padding: 0 }) {
+                LmCard({ contentPadding: 0 }) {
                   Column() {
                     LmSwitchRow({
                       title: '自动保存到相册',
@@ -167,7 +167,7 @@ export struct ProfileScreen {
               // General
               Column() {
                 SectionHeader({ title: '通用' })
-                LmCard({ padding: 0 }) {
+                LmCard({ contentPadding: 0 }) {
                   Column() {
                     Column() {
                       LmSwitchRow({
@@ -298,7 +298,7 @@ export struct ProfileScreen {
                     .fontColor(Theme.ink3)
                   Blank()
                   Row({ space: 4 }) {
-                    LmIcon({ name: 'link', size: 13, color: Theme.primary })
+                    LmIcon({ name: 'link', pixelSize: 13, color: Theme.primary })
                     Text('获取密钥')
                       .fontSize(12.5)
                       .fontWeight(FontWeight.Medium)

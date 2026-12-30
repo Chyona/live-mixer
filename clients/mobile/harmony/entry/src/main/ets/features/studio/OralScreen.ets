@@ -6,7 +6,7 @@ import {
 import { OralTemplate } from '../../core/model/Models';
 import { AppStore } from '../../core/store/AppStore';
 import {
-  coverGradient,
+  coverColors,
   LmButton,
   LmCard,
   LmNavBar,
@@ -94,7 +94,7 @@ export struct OralScreen {
               .borderRadius(999)
           } else {
             Row({ space: 3 }) {
-              LmIcon({ name: 'lock', size: 10, color: '#BFFFFFFF' })
+              LmIcon({ name: 'lock', pixelSize: 10, color: '#BFFFFFFF' })
               Text('即将上线')
                 .fontSize(9.5)
                 .fontColor('#BFFFFFFF')
@@ -106,7 +106,7 @@ export struct OralScreen {
           Blank()
           if (template.id === this.templateId) {
             Row() {
-              LmIcon({ name: 'check', size: 12, color: Theme.primaryForeground, strokeWidth: 2.6 })
+              LmIcon({ name: 'check', pixelSize: 12, color: Theme.primaryForeground, strokeWidth: 2.6 })
             }
             .width(20)
             .height(20)
@@ -178,7 +178,7 @@ export struct OralScreen {
           Column() {
             SectionHeader({ title: '口播视频' })
             if (this.videoName.length > 0) {
-              LmCard({ padding: 12 }) {
+              LmCard({ contentPadding: 12 }) {
                 Row({ space: 12 }) {
                   Stack() {
                     Row()
@@ -190,7 +190,7 @@ export struct OralScreen {
                       })
                     Row() {
                       Row() {
-                        LmIcon({ name: 'play', size: 13, color: Theme.white })
+                        LmIcon({ name: 'play', pixelSize: 13, color: Theme.white })
                       }
                       .width(28)
                       .height(28)
@@ -229,7 +229,7 @@ export struct OralScreen {
                       LmButton({
                         label: '替换',
                         variant: 'secondary',
-                        size: 'sm',
+                        buttonSize: 'sm',
                         onTap: () => {
                           this.uploadVideo();
                         }
@@ -237,7 +237,7 @@ export struct OralScreen {
                       LmButton({
                         label: '移除',
                         variant: 'ghost',
-                        size: 'sm',
+                        buttonSize: 'sm',
                         onTap: () => {
                           this.videoName = '';
                           this.videoDuration = '';
@@ -255,7 +255,7 @@ export struct OralScreen {
             } else {
               Column({ space: 8 }) {
                 Row() {
-                  LmIcon({ name: 'upload', size: 22, color: Theme.ink2 })
+                  LmIcon({ name: 'upload', pixelSize: 22, color: Theme.ink2 })
                 }
                 .width(44)
                 .height(44)
@@ -304,7 +304,7 @@ export struct OralScreen {
             if (this.materials.length === 0) {
               Column({ space: 8 }) {
                 Row() {
-                  LmIcon({ name: 'image', size: 22, color: Theme.ink3 })
+                  LmIcon({ name: 'image', pixelSize: 22, color: Theme.ink3 })
                 }
                 .width(44)
                 .height(44)
@@ -336,13 +336,13 @@ export struct OralScreen {
                     Row()
                       .width('100%')
                       .height('100%')
-                      .linearGradient(coverGradient(index))
-                    LmIcon({ name: 'image', size: 20, color: '#99FFFFFF' })
+                      .linearGradient({ angle: 135, colors: coverColors(index) })
+                    LmIcon({ name: 'image', pixelSize: 20, color: '#99FFFFFF' })
                     Column() {
                       Row() {
                         Blank()
                         Row() {
-                          LmIcon({ name: 'close', size: 12, color: Theme.white })
+                          LmIcon({ name: 'close', pixelSize: 12, color: Theme.white })
                         }
                         .width(24)
                         .height(24)
@@ -370,7 +370,7 @@ export struct OralScreen {
 
                 if (this.materials.length < 24) {
                   Column({ space: 4 }) {
-                    LmIcon({ name: 'image', size: 20, color: Theme.ink3 })
+                    LmIcon({ name: 'image', pixelSize: 20, color: Theme.ink3 })
                     Text('添加素材')
                       .fontSize(11)
                       .fontColor(Theme.ink3)
@@ -396,7 +396,7 @@ export struct OralScreen {
           // 4. Sound
           Column() {
             SectionHeader({ title: '声音包装' })
-            LmCard({ padding: 0 }) {
+            LmCard({ contentPadding: 0 }) {
               Column() {
                 LmSwitchRow({
                   title: 'BGM',

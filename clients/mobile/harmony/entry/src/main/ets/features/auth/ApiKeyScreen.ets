@@ -20,7 +20,7 @@ const FEATURE_PILLS: FeaturePill[] = [
 @Component
 export struct ApiKeyScreen {
   @ObjectLink store: AppStore;
-  @State key: string = '';
+  @State apiKeyInput: string = '';
   @State hasError: boolean = false;
   @State saving: boolean = false;
   @State getKeyOpen: boolean = false;
@@ -51,7 +51,7 @@ export struct ApiKeyScreen {
     if (this.saving) {
       return;
     }
-    const trimmed: string = this.key.trim();
+    const trimmed: string = this.apiKeyInput.trim();
     if (trimmed.length === 0) {
       this.hasError = true;
       this.shake();
@@ -102,7 +102,7 @@ export struct ApiKeyScreen {
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
               ForEach(FEATURE_PILLS, (feature: FeaturePill) => {
                 Row({ space: 6 }) {
-                  LmIcon({ name: feature.icon, size: 15, color: feature.color })
+                  LmIcon({ name: feature.icon, pixelSize: 15, color: feature.color })
                   Text(feature.label)
                     .fontSize(12.5)
                     .fontColor(Theme.ink2)
@@ -144,7 +144,7 @@ export struct ApiKeyScreen {
               .fontColor(Theme.ink2)
             Blank()
             Row({ space: 4 }) {
-              LmIcon({ name: 'link', size: 13, color: Theme.primary })
+              LmIcon({ name: 'link', pixelSize: 13, color: Theme.primary })
               Text('获取密钥')
                 .fontSize(12.5)
                 .fontWeight(FontWeight.Medium)
@@ -159,7 +159,7 @@ export struct ApiKeyScreen {
           .padding({ left: 4, right: 4 })
           .margin({ bottom: 8 })
 
-          TextInput({ text: this.key, placeholder: 'sk-...' })
+          TextInput({ text: this.apiKeyInput, placeholder: 'sk-...' })
             .type(InputType.Password)
             .height(48)
             .width('100%')
@@ -173,7 +173,7 @@ export struct ApiKeyScreen {
             .padding({ left: 14, right: 14 })
             .translate({ x: this.nudgeX })
             .onChange((value: string) => {
-              this.key = value;
+              this.apiKeyInput = value;
               if (this.hasError) {
                 this.hasError = false;
               }

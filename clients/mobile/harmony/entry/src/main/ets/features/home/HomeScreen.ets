@@ -2,7 +2,7 @@ import { TASK_TYPE_LABEL } from '../../core/data/MockData';
 import { RouteName, Task, Work } from '../../core/model/Models';
 import { AppStore } from '../../core/store/AppStore';
 import {
-  coverGradient,
+  coverColors,
   LmCard,
   LmChip,
   LmMiniStatusPill,
@@ -103,7 +103,7 @@ export struct HomeScreen {
   quickAction(action: QuickAction) {
     Column({ space: 0 }) {
       Row() {
-        LmIcon({ name: action.icon, size: 20, color: action.color })
+        LmIcon({ name: action.icon, pixelSize: 20, color: action.color })
       }
       .width(40)
       .height(40)
@@ -141,10 +141,10 @@ export struct HomeScreen {
         Row()
           .width('100%')
           .height('100%')
-          .linearGradient(coverGradient(work.coverIndex))
+          .linearGradient({ angle: 135, colors: coverColors(work.coverIndex) })
         Row() {
           Row() {
-            LmIcon({ name: 'play', size: 16, color: Theme.white })
+            LmIcon({ name: 'play', pixelSize: 16, color: Theme.white })
           }
           .width(36)
           .height(36)
@@ -294,7 +294,7 @@ export struct HomeScreen {
                           .layoutWeight(1)
                       }
                       .layoutWeight(1)
-                      LmIcon({ name: 'chevronRight', size: 18, color: Theme.ink3 })
+                      LmIcon({ name: 'chevronRight', pixelSize: 18, color: Theme.ink3 })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)

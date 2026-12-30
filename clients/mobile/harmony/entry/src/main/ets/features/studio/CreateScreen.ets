@@ -60,7 +60,7 @@ export struct CreateScreen {
             .backgroundColor(Theme.surface2)
             .borderRadius(999)
           if (index < steps.length - 1) {
-            LmIcon({ name: 'chevronRight', size: 12, color: Theme.ink3 })
+            LmIcon({ name: 'chevronRight', pixelSize: 12, color: Theme.ink3 })
           }
         }
         .alignItems(VerticalAlign.Center)
@@ -94,7 +94,7 @@ export struct CreateScreen {
                 Column({ space: 14 }) {
                   Row({ space: 12 }) {
                     Row() {
-                      LmIcon({ name: module.icon, size: 22, color: module.color })
+                      LmIcon({ name: module.icon, pixelSize: 22, color: module.color })
                     }
                     .width(44)
                     .height(44)
@@ -122,7 +122,7 @@ export struct CreateScreen {
 
                   LmButton({
                     label: '开始',
-                    size: 'md',
+                    buttonSize: 'md',
                     fullWidth: true,
                     onTap: () => {
                       this.store.pushNamed(module.route);
