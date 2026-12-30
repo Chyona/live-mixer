@@ -3,15 +3,15 @@
 # 防积分守卫：在离线测试前后校验不会意外调用真实付费服务。
 #
 # 用法：
-#   tests/livemix-client/guard-no-billing.sh check-env
-#   tests/livemix-client/guard-no-billing.sh audit-config <config.json>
-#   tests/livemix-client/guard-no-billing.sh preflight [--mock-url URL] [--config PATH]
-#   tests/livemix-client/guard-no-billing.sh postcheck [--mock-url URL] [--allow-unmatched] [--assert FILE]
-#   tests/livemix-client/guard-no-billing.sh ledger    [--mock-url URL]
+#   clients/desktop/tests/guard-no-billing.sh check-env
+#   clients/desktop/tests/guard-no-billing.sh audit-config <config.json>
+#   clients/desktop/tests/guard-no-billing.sh preflight [--mock-url URL] [--config PATH]
+#   clients/desktop/tests/guard-no-billing.sh postcheck [--mock-url URL] [--allow-unmatched] [--assert FILE]
+#   clients/desktop/tests/guard-no-billing.sh ledger    [--mock-url URL]
 #
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 MOCK_URL="${MOCK_URL:-http://127.0.0.1:18080}"
 
 usage() {

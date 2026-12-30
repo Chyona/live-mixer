@@ -7,7 +7,7 @@
 # 临时目录、构建目录与 Qt 测试命名空间），适合高配置机器加速多轮验证。
 #
 # 用法：
-#   tests/livemix-client/run-soak.sh [--iterations N] [--parallel P] [--keep-logs DIR]
+#   clients/desktop/tests/run-soak.sh [--iterations N] [--parallel P] [--keep-logs DIR]
 #
 set -euo pipefail
 

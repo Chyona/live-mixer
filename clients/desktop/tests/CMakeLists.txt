@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(LiveMixClientTests LANGUAGES CXX)
 
-# 独立的客户端测试工程：只读取 LiveMix/src 下的源码文件，不修改 LiveMix 的
+# 独立的客户端测试工程：只读取 clients/desktop/src 下的源码文件，不修改 LiveMix 的
 # CMakeLists.txt 或任何产品代码。
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,7 +15,7 @@ endif()
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Sql Svg Test Widgets
                                       OpenGLWidgets Multimedia MultimediaWidgets)
 
-set(LIVEMIX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../../clients/desktop/src")
+set(LIVEMIX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
 # 含 Q_OBJECT 的服务头文件手动用 moc 生成：AUTOMOC 对源码树外的绝对路径会生成
 # 不可用的相对 include。每个目标输出到独立的 moc 文件名，避免多个目标并行构建

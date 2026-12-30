@@ -1,5 +1,5 @@
 // LiveMix 客户端纯逻辑单元测试（Qt Test）。
-// 直接编译 LiveMix/src 中的纯逻辑实现文件；不修改客户端源码。
+// 直接编译 clients/desktop/src 中的纯逻辑实现文件；不修改客户端源码。
 
 #include <QtTest>
 #include <QFile>

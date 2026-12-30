@@ -2,14 +2,14 @@
 
 仅面向桌面客户端 **LiveMix** 的测试代码。**不修改 LiveMix 的任何源码、CMakeLists 或构建产物，也不涉及 backend / frontend / skills 的代码。**
 
-测试工程是一个独立的 CMake 项目，直接编译 `LiveMix/src` 中的纯逻辑、持久化、网络客户端与
+测试工程是一个独立的 CMake 项目，直接编译 `clients/desktop/src` 中的纯逻辑、持久化、网络客户端与
 服务源码进行验证；完整的多维度测试方案见 [TEST-PLAN.md](TEST-PLAN.md)。
 
 ## 目录
 
 ```text
-tests/livemix-client/
-  CMakeLists.txt              # 独立 Qt Test 工程（不接入 LiveMix/CMakeLists.txt）
+clients/desktop/tests/
+  CMakeLists.txt              # 独立 Qt Test 工程（不接入 clients/desktop/CMakeLists.txt）
   TEST-PLAN.md                # 可靠性/稳定性测试方案、维度矩阵、手工与端到端清单
   tst_livemix_core.cpp        # 客户端纯逻辑单元测试
   tst_livemix_api.cpp         # API 客户端 + 本地 mock 集成测试
@@ -34,7 +34,7 @@ tests/livemix-client/
 ## 一键运行
 
 ```bash
-tests/livemix-client/run-tests.sh
+clients/desktop/tests/run-tests.sh
 ```
 
 依赖：CMake ≥ 3.21、Qt 6（Core / Gui / Network / Sql / Widgets / Test）、Go ≥ 1.22、python3、curl。
@@ -42,7 +42,7 @@ macOS 上脚本会自动通过 `brew --prefix qt` 查找 Qt；Windows（Git Bash
 `C:\Qt\<version>\msvc*_64` 并使用 Visual Studio 生成器的 `Debug` 配置；也可显式设置：
 
 ```bash
-CMAKE_PREFIX_PATH=/path/to/qt tests/livemix-client/run-tests.sh
+CMAKE_PREFIX_PATH=/path/to/qt clients/desktop/tests/run-tests.sh
 ```
 
 脚本会自动：检查环境无私钥 → 清理测试专属标准路径 → 在随机空闲端口启动本地 mock 网关与
@@ -53,11 +53,11 @@ CMAKE_PREFIX_PATH=/path/to/qt tests/livemix-client/run-tests.sh
 稳定性循环验证：
 
 ```bash
-tests/livemix-client/run-soak.sh --iterations 3
+clients/desktop/tests/run-soak.sh --iterations 3
 # 高配置机器并行加速（每个 worker 独立 mock/代理/标准路径/构建目录）
-tests/livemix-client/run-soak.sh --iterations 10 --parallel 4
+clients/desktop/tests/run-soak.sh --iterations 10 --parallel 4
 # 可选：保留每轮原始日志用于报告
-tests/livemix-client/run-soak.sh --iterations 20 --parallel 4 --keep-logs /tmp/livemix-soak-logs
+clients/desktop/tests/run-soak.sh --iterations 20 --parallel 4 --keep-logs /tmp/livemix-soak-logs
 ```
 
 每轮执行完整套件，并检查临时目录不增长、无残留 `livemix_probe` / `mock-service-plane` 进程。
@@ -75,7 +75,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_core（21 个函数，纯逻辑，无网络）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `data/ClipTypes` | `verbose_json` 分句/逐词时间线/说话人（含 `additions.speaker` 与对象包装）/置信度解析、无分句兜底、空结果、缓存 JSON 往返、旧缓存逐词推导、任务步骤名 |
 | `services/CaptionTiming` | 均衡拆条、词级时间对齐、词流对不上时回退、数字/英文不被拆开、Unicode 标点清理 |
@@ -87,7 +87,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_api（13 个函数，需本地 mock）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `api/HttpClient` | GET `/v1/models`、JSON 解析、`Retry-After` 解析与上限、连接被拒绝、注入 503 的状态/响应头保留、一次性故障恢复 |
 | `api/AsrClient` | 异步 ASR 提交 → 轮询 → `verbose_json` 解析；提交 401 立即失败；轮询 500 按 `Retry-After` 退避重试 |
@@ -96,7 +96,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_persistence（33 个函数，无网络）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `core/AppConfig` | 默认值与归一化边界、缺失文件自动创建（0600 权限）、全字段往返、损坏/截断 JSON 回退且不覆盖原文件、缺段/错类型回退、v1/v4 旧配置迁移、保存失败、`LIVEMIX_CONFIG_PATH`、草稿目录探测 |
 | `core/ServiceEndpoints` | 内置地址拼接、`LIVEMIX_BACKEND_URL` 覆盖与末尾斜杠清理、`backendApiUrl` 前导斜杠 |
@@ -107,13 +107,13 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_clip_queue（12 个函数，无网络，需 SQLite）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `services/ClipTaskManager` / `ClipTaskRunner` | FIFO 排队与自动续跑、并发上限与同源互斥、参数快照与运行时配置、进度/事件/草稿归属、失败与重试、取消排队与取消运行、退出中断恢复、参数校验、事件缓存任务隔离、队列位置更新、并发度归一化与全局并发预算 |
 
 ### tst_livemix_logic（30 个函数，ffmpeg 缺失时媒体用例自动跳过）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `core/MediaUtils` | 6 线程并发 `ensureDirectory` 创建共享父目录下子目录 50 轮全部成功（Windows `mkpath` 竞态回归） |
 | `media/AudioDenoiser` | 非法输入/参数拒绝、静音保持、原地与异地一致、噪声抑制与语音保留、随机长度/声道数值稳定、30 秒长音频性能 |
@@ -127,7 +127,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_resilience（25 个函数，需本地 mock）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `api/HttpClient` | hang 超时恢复、连续断连失败、截断响应、非 JSON 响应、`Retry-After` 秒/HTTP-date/边界、取消挂起请求、脱敏诊断、8 线程并发、6 线程并发下载、`downloadToFile` 成功/404/截断/取消/不可写 |
 | `api/AsrClient` | 缺 `task_id` 不轮询且不重复提交、200 错误包裹、提交 429 透传 `Retry-After`、等待阶段取消无二次提交、空参数保护 |
@@ -137,14 +137,14 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_telemetry（11 个函数，需本地 mock）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `services/TelemetryService` | 关闭自动上报时仅手动反馈发送、取消/已取消消息过滤、同签名去重与不同 detail 区分、降级事件去重、API Key/Bearer/sk 脱敏、日志压缩 ≤60KB 且 UTF-8 安全、离线队列落盘与恢复补发、400 移入 rejected、500 离线并保留待发、429 按 Retry-After 重试、队列上限 50、损坏待发文件丢弃、心跳负载字段、心跳 400/500 行为、崩溃/升级失败记录消费与禁用开关、8 线程并发提交 |
 | `services/BackendConnectivity` | `isUnreachableReply` 对 200/404/503/连接拒绝/null 的判定、状态切换与信号去重、重复 start 幂等 |
 
 ### tst_livemix_process（10 个函数，子进程探针）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `core/Logger` | 分日落盘/格式/源码位置、stderr 镜像、`recentLog` 字节上限与 0/负值、历史日期日志轮转保留 30 份且保留非日期文件、不可写目录降级仍保留内存日志、`setFatalHook` 在 abort 前执行 |
 | `core/CrashHandler` | 真实 SIGSEGV / SIGABRT / 未捕获异常 / qFatal 写出崩溃文件、字段校验、fatal 附带近期日志、qFatal 不重复生成 SIGABRT 记录 |
@@ -152,7 +152,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_update（23 个函数，需本地 mock，offscreen）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `services/UpdateService` | 静默检查携带指纹、新版本静默下载与 SHA256 落盘待安装元数据/安装包、重复检查幂等、同/旧/预发布/跳过版本、带 `v` 前缀版本下载与展示去重（发现新版本/缺少安装包/检查失败/下载进度/安装提示）、SHA 不匹配、HTTP 500、截断下载、404/坏 JSON/非 0 code/缺版本/缺平台包/500 响应处理、待安装元数据损坏/平台不符/版本不新/非法文件名/非法 SHA/冷却期/尝试次数上限、`pendingUpdateVersion` 过滤非法/旧版本/其他平台元数据、安装包缺失/篡改/空包、达到最大尝试次数放弃、启动时孤儿清理（保留有效待安装包，清理旧安装包/半成品 `.part`/解压目录/临时状态/损坏元数据/手动下载残留） |
 | `UpdateService`（Windows 升级模拟，`fake_installer.exe`） | 暂存目录 zip 更新包解压并优先选择 setup 安装器、损坏 zip / 缺少安装器包的官网兜底与清理、未知格式包丢弃、伪装 MZ 启动失败保留待安装状态、命名事件就绪握手后返回退出并全程保持更新提示、安装器失败握手恢复为可重试状态、安装器异常退出弹出官网兜底弹窗并上报、残留 ready/failed 握手事件先重置、冷却期跳过与过期重试、系统时间回拨、上次安装进程异常中断恢复、安装进程存活时等待不并发、检测到 `LiveMixStudio.exe` 旧实例时推迟安装且退出后重试、`install.lock` 释放 |
@@ -166,7 +166,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_remote_services（12 个函数，需本地 mock + TLS 代理）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `api/AssetsClient` | `randomBgm`/`listSfx`/`randomImages`/`resourceUrl` 解析、坏数据过滤、数字 ID、查询参数、401/403/业务 code/500 错误保留状态与 body |
 | `api/CapCutMateClient` | `uploadFile` multipart 与缺失文件、`createDraft` 递增 ID 与参数、`addVideos`（`video_infos`/`scene_timelines`/转场/缩放）、`addCaptions`/`addAudios`/`addImages` 请求体、`genVideo`/`genVideoStatus`、业务码错误、429 Retry-After 与 503 退避重试、`fetchDraftFiles` 空列表/按草稿注入失败 |
@@ -177,7 +177,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### tst_livemix_ui（9 个函数，offscreen）
 
-| 模块（LiveMix/src） | 覆盖内容 |
+| 模块（clients/desktop/src） | 覆盖内容 |
 |---|---|
 | `ui/Overlays` | `ModalCard` 展开状态、重复设置不发信号、不可展开卡片忽略、宽度属性 |
 | `ui/VideoPreview` | 全屏/还原按钮文案/tooltip/accessibleName/布局策略切换与按钮点击；`InvalidMedia` 提示并禁用播放/进度条；权限错误提示含“完全磁盘访问权限”；通用播放失败显示错误消息；`EndOfMedia` 保留末帧蒙层、重播入口与 `replayFromStart` 状态恢复 |
@@ -185,7 +185,7 @@ TLS 代理端口、独立临时目录；构建目录通过 `LIVEMIX_TEST_BUILD_D
 
 ### mock-service-plane
 
-`tests/livemix-client/mock-service-plane/` 是客户端测试的本地服务替身，模拟：
+`clients/desktop/tests/mock-service-plane/` 是客户端测试的本地服务替身，模拟：
 `/v1/models`、豆包 ASR 异步任务/轮询与同步识别、Chat Completions（普通 + SSE）、
 `/v1/images/generations`、后台版本检查 `/openapi/webui/v1/client-versions/latest`、
 更新包下载 `/downloads/*`、心跳与问题上报、剪映小助手 `/openapi/capcut-mate/v1/*`、

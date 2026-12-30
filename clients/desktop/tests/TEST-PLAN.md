@@ -1,6 +1,6 @@
 # LiveMix 客户端稳定性与可靠性测试方案
 
-> 范围：仅桌面客户端 **LiveMix**（`LiveMix/src`）。测试代码全部位于 `tests/livemix-client/`，
+> 范围：仅桌面客户端 **LiveMix**（`clients/desktop/src`）。测试代码全部位于 `clients/desktop/tests/`，
 > 不修改 LiveMix 源码 / CMakeLists / 构建产物，也不涉及 `skills`、`backend`、`frontend`。
 > 全程 0 积分：所有网络请求只发往本地回环 mock 网关（含本地 TLS MITM 代理），
 > 不使用真实 API Key 或付费接口，也不修改系统 hosts / 证书信任设置。
@@ -123,7 +123,7 @@ mock-service-plane 支持 `status / delay / hang / disconnect / malformed / trun
 5. 测试只写临时目录与 `LiveMixTests/LiveMixClientTests` 专属 Qt 标准路径，`run-tests.sh`
    前后清理这些路径，不触碰正式应用 `LiveMix/LiveMix Studio` 的配置/缓存/日志。
 6. 固定内置域名：mock 随测试启动本地 TLS MITM 代理（`-proxy-listen` + 仓库内测试证书
-   `tests/livemix-client/fixtures/`），测试进程通过 `QNetworkProxy` 把请求导向该代理并用
+   `clients/desktop/tests/fixtures/`），测试进程通过 `QNetworkProxy` 把请求导向该代理并用
    `QSslConfiguration::setDefaultConfiguration` 信任测试 CA；代理只允许 3 个固定测试域名，
    终止 TLS 后将请求交给 mock 路由并把 Host 规范为回环地址，不修改系统 hosts、不安装系统证书、
    不访问外网；`MOCK_HTTPS_PROXY` / `MOCK_CA_CERT` 未提供时相关用例自动跳过。
@@ -132,16 +132,16 @@ mock-service-plane 支持 `status / delay / hang / disconnect / malformed / trun
 
 ```bash
 # 全量离线测试（推荐）
-tests/livemix-client/run-tests.sh
+clients/desktop/tests/run-tests.sh
 
 # 稳定性循环（默认 3 轮）
-tests/livemix-client/run-soak.sh --iterations 3
+clients/desktop/tests/run-soak.sh --iterations 3
 
 # 并行加速：4 个 worker 同时跑 10 轮（每个 worker 独立 mock/代理/标准路径/构建目录）
-tests/livemix-client/run-soak.sh --iterations 10 --parallel 4
+clients/desktop/tests/run-soak.sh --iterations 10 --parallel 4
 
 # 单独运行（需先启动 mock，或设置 MOCK_URL；固定域名用例还需代理环境变量）
-cmake -S tests/livemix-client -B /tmp/livemix-client-tests -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt
+cmake -S clients/desktop/tests -B /tmp/livemix-client-tests -DCMAKE_PREFIX_PATH=/opt/homebrew/opt/qt
 cmake --build /tmp/livemix-client-tests -j 8
 MOCK_URL=http://127.0.0.1:18080 /tmp/livemix-client-tests/tst_livemix_resilience
 ```

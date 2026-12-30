@@ -1,6 +1,6 @@
 // LiveMix 客户端 API 客户端集成测试（Qt Test）。
 //
-// 直接编译 LiveMix/src 中的 HttpClient / AsrClient / LlmClient / OralAsrClient，
+// 直接编译 clients/desktop/src 中的 HttpClient / AsrClient / LlmClient / OralAsrClient，
 // 通过本地 mock-service-plane（MOCK_URL）验证真实请求、流式解析、重试与错误处理。
 // 不会访问任何真实付费接口；MOCK_URL 未设置时网络用例自动跳过。
 

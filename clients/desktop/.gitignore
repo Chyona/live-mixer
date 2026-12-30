@@ -47,6 +47,7 @@ CMakeUserPresets.json
 
 # Fortran module files
 *.mod
+!tests/mock-service-plane/go.mod
 *.smod
 
 # Compiled Static libraries

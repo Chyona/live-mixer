@@ -47,8 +47,8 @@ jobs:
           fi
 
           echo "对比范围: $PREV -> $CURRENT (${PROJECT_DIR}/)"
-          if git diff --quiet "$PREV" "$CURRENT" -- "$PROJECT_DIR"; then
-            echo "${PROJECT_DIR}/ 无变更，跳过打包"
+          if git diff --quiet "$PREV" "$CURRENT" -- "$PROJECT_DIR" ":(exclude)${PROJECT_DIR}/tests"; then
+            echo "${PROJECT_DIR}/ 无产品代码变更，跳过打包"
             echo "desktop=false" >> "$GITHUB_OUTPUT"
           else
             echo "${PROJECT_DIR}/ 有变更，需要打包"

@@ -7,7 +7,7 @@ LiveMix 客户端测试专用的**本地 mock 网关**（Go 标准库，无第�
 ## 启动
 
 ```bash
-cd tests/livemix-client/mock-service-plane
+cd clients/desktop/tests/mock-service-plane
 go run . -listen 127.0.0.1:18080 -asr-polls 0 -verbose
 ```
 
@@ -19,10 +19,10 @@ go run . -listen 127.0.0.1:18080 -asr-polls 0 -verbose
 | `-llm-content` | 空 | 覆盖 chat/completions 返回内容 |
 | `-verbose` | `false` | 打印每个业务请求 |
 | `-proxy-listen` | 空 | 本地 TLS MITM 代理监听地址（如 `127.0.0.1:18081`）；留空关闭 |
-| `-tls-cert` | 空 | 代理 TLS 证书（测试用 `tests/livemix-client/fixtures/server.crt`） |
-| `-tls-key` | 空 | 代理 TLS 私钥（测试用 `tests/livemix-client/fixtures/server.key`） |
+| `-tls-cert` | 空 | 代理 TLS 证书（测试用 `clients/desktop/tests/fixtures/server.crt`） |
+| `-tls-key` | 空 | 代理 TLS 私钥（测试用 `clients/desktop/tests/fixtures/server.key`） |
 
-通常由 `tests/livemix-client/run-tests.sh` 自动在随机空闲端口启动，并同时开启 TLS 代理与
+通常由 `clients/desktop/tests/run-tests.sh` 自动在随机空闲端口启动，并同时开启 TLS 代理与
 导出 `MOCK_HTTPS_PROXY` / `MOCK_CA_CERT`。
 
 ## 模拟的接口

@@ -79,7 +79,7 @@ clients/mobile/harmony/**/build/
 clients/mobile/harmony/local.properties
 
 # 本地测试报告（禁止入库，仅本地留存）
-tests/livemix-client/reports/
+clients/desktop/tests/reports/
 
 # 本地测试视频与模板素材（BGM/音效已改为素材服务 AK/SK 在线获取）
 /29-升学规划.mp4

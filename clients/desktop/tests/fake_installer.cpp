@@ -10,7 +10,7 @@
 // 其余键：delay_ms（动作前延迟）、hold_ms（动作后保持存活时间）、exit_code、
 // marker（每次运行追加一行 run=<pid> 及运行信息，供测试断言）。
 //
-// 事件名必须与 LiveMix/src/services/UpdateService.cpp 及 scripts/LiveMixStudio.nsi
+// 事件名必须与 clients/desktop/src/services/UpdateService.cpp 及 scripts/LiveMixStudio.nsi
 // 中的约定保持一致。
 
 #ifdef _WIN32

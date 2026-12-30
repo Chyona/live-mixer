@@ -7,13 +7,13 @@
 #   4. 运行全部客户端测试套件
 #   5. 防扣费 postcheck + 累计账本审计（含非回环 Host 检查）
 #
-# 只读写 tests/livemix-client、临时目录与 LiveMixTests/LiveMixClientTests
+# 只读写 clients/desktop/tests、临时目录与 LiveMixTests/LiveMixClientTests
 # 专属的 Qt 标准路径，不修改 LiveMix 源码或构建文件。
 #
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
 MOCK_SRC="$HERE/mock-service-plane"
 GUARD="$HERE/guard-no-billing.sh"
 
