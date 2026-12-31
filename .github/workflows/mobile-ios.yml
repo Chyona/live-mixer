@@ -1,6 +1,7 @@
 name: Mobile iOS CI
 
 # 仅在推送 v* tag 时触发。
+# 构建成功后把模拟器应用压缩包发布到该 tag 对应的 GitHub Release，不再上传 Actions Artifact。
 
 on:
   push:
@@ -53,6 +54,8 @@ jobs:
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-15
     timeout-minutes: 40
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: clients/mobile/ios
@@ -90,19 +93,51 @@ jobs:
             -derivedDataPath build/DerivedData \
             -resultBundlePath build/TestResults.xcresult
 
-      - name: Upload test results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: yihuijian-ios-test-results
-          path: clients/mobile/ios/build/TestResults.xcresult
-          if-no-files-found: ignore
-          retention-days: 7
+      - name: 准备发布产物
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Debug-iphonesimulator/LiveMix.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "错误: 未找到模拟器应用 ${APP_PATH}" >&2
+            exit 1
+          fi
 
-      - name: Upload simulator app
-        uses: actions/upload-artifact@v4
-        with:
-          name: yihuijian-ios-simulator-app
-          path: clients/mobile/ios/build/DerivedData/Build/Products/Debug-iphonesimulator/LiveMix.app
-          if-no-files-found: error
-          retention-days: 7
+          STAGE_DIR="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$STAGE_DIR"
+          ASSET_NAME="yihuijian-${GITHUB_REF_NAME#v}-ios-simulator.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "${STAGE_DIR}/${ASSET_NAME}"
+          (cd "$STAGE_DIR" && shasum -a 256 "$ASSET_NAME" | awk '{print $1}' > "${ASSET_NAME}.sha256")
+
+          echo "STAGE_DIR=$STAGE_DIR" >> "$GITHUB_ENV"
+          echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
+
+      - name: 发布到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$STAGE_DIR"
+          assets=("$ASSET_NAME" "$ASSET_NAME.sha256")
+          tag="$GITHUB_REF_NAME"
+
+          # tag 推送时桌面端与三个移动端 workflow 会同时发布到同一个 Release，
+          # 创建时若被其他 workflow 抢先，稍后重试并改为追加上传。
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$tag" >/dev/null 2>&1; then
+              if gh release upload "$tag" "${assets[@]}" --clobber; then
+                echo "已发布 ${#assets[@]} 个文件到 Release $tag"
+                exit 0
+              fi
+            elif gh release create "$tag" "${assets[@]}" \
+                --title "LiveMix Studio $tag" \
+                --generate-notes; then
+              echo "已创建 Release $tag 并发布 ${#assets[@]} 个文件"
+              exit 0
+            fi
+            echo "发布 Release $tag 失败（第 ${attempt} 次），5 秒后重试..." >&2
+            sleep 5
+          done
+
+          echo "错误: 发布 Release $tag 失败" >&2
+          exit 1
