@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum SourceFilter: Hashable {
     case all
@@ -179,7 +180,7 @@ struct SourceLibraryView: View {
                                 .font(.lm(15, .semibold))
                                 .foregroundStyle(LMColor.ink1)
                                 .lineLimit(1)
-                            Text("\(source.duration ?? "时长解析中") · \(source.resolution ?? "清晰度解析中") · \(Formatters.relative(source.createdAt))")
+                            Text("\(source.duration ?? "时长解析中") · \(source.resolution ?? "清晰度未知") · \(Formatters.relative(source.createdAt))")
                                 .font(.lm(12))
                                 .foregroundStyle(LMColor.ink3)
                                 .lineLimit(1)
@@ -198,15 +199,19 @@ struct SourceLibraryView: View {
 
                     if !isReady {
                         VStack(alignment: .leading, spacing: 8) {
-                            LMProgressBar(
-                                value: source.progress,
-                                tone: source.status == .recording ? .ai : .primary
-                            )
+                            if source.progress >= 0 {
+                                LMProgressBar(
+                                    value: source.progress,
+                                    tone: source.status == .recording ? .ai : .primary
+                                )
+                            }
                             HStack(spacing: 12) {
                                 Text(
                                     source.status == .connecting
                                         ? "正在解析直播地址，随后开始录制"
-                                        : "直播录制中 · \(Int(source.progress.rounded()))%"
+                                        : (source.progress >= 0
+                                            ? "正在下载直播源 · \(Int(source.progress.rounded()))%"
+                                            : "直播录制中 · 已录制 \(Formatters.hms(source.recordedSec))")
                                 )
                                 .font(.lm(12))
                                 .foregroundStyle(LMColor.ink3)
@@ -290,7 +295,12 @@ struct SourceLibraryView: View {
                 } else if source.status == .connecting {
                     LMChip("正在连接直播", tone: .primary)
                 } else {
-                    LMChip("直播录制中 · \(Int(source.progress.rounded()))%", tone: .danger)
+                    LMChip(
+                        source.progress >= 0
+                            ? "直播录制中 · \(Int(source.progress.rounded()))%"
+                            : "直播录制中 · 已录制 \(Formatters.hms(source.recordedSec))",
+                        tone: .danger
+                    )
                 }
             }
             .padding(10)
@@ -320,6 +330,7 @@ private struct AddSourceSheet: View {
 
     @State private var tab: AddSourceTab = .link
     @State private var link = ""
+    @State private var showFilePicker = false
 
     private func submitLink() {
         let value = link.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -339,7 +350,7 @@ private struct AddSourceSheet: View {
             store.showToast("该直播地址已在录制或下载中，无需重复添加")
             return
         }
-        store.addLiveSource(title)
+        store.addLiveSource(value)
         onClose()
     }
 
@@ -414,12 +425,27 @@ private struct AddSourceSheet: View {
                     LMButton(title: "开始录制", fullWidth: true, action: submitLink)
                 } else {
                     LMButton(title: "选择本地视频", fullWidth: true) {
-                        store.addLocalSource()
-                        onClose()
+                        showFilePicker = true
                     }
                 }
             }
         )
+        .fileImporter(
+            isPresented: $showFilePicker,
+            allowedContentTypes: {
+                var types: [UTType] = [.movie, .video, .audio]
+                if let m3u8 = UTType(filenameExtension: "m3u8") { types.append(m3u8) }
+                return types
+            }(),
+            allowsMultipleSelection: true
+        ) { result in
+            if case .success(let urls) = result, !urls.isEmpty {
+                store.addLocalSources(urls)
+                onClose()
+            } else if case .failure = result {
+                store.showToast("无法读取所选文件")
+            }
+        }
     }
 }
 
@@ -428,8 +454,8 @@ private struct StartClipSheet: View {
     let source: SourceItem
     let onClose: () -> Void
 
-    @State private var promptId = MockData.pipelinePrompts[0].id
-    @State private var modelId = MockData.pipelineModels[0].id
+    @State private var promptId: String = ""
+    @State private var modelId = ModelCatalog.models[0].id
     @State private var count: Int
 
     private let minCount: Int
@@ -448,8 +474,13 @@ private struct StartClipSheet: View {
         _count = State(initialValue: initial)
     }
 
+    private var resolvedPromptId: String {
+        if !promptId.isEmpty { return promptId }
+        return (store.prompts.first(where: { $0.name == "默认提示词" }) ?? store.prompts.first)?.id ?? ""
+    }
+
     private var model: PipelineModel {
-        MockData.pipelineModels.first(where: { $0.id == modelId }) ?? MockData.pipelineModels[0]
+        ModelCatalog.models.first(where: { $0.id == modelId }) ?? ModelCatalog.models[0]
     }
 
     private func step(_ delta: Int) {
@@ -457,12 +488,16 @@ private struct StartClipSheet: View {
     }
 
     private func start() {
-        let prompt = MockData.pipelinePrompts.first(where: { $0.id == promptId }) ?? MockData.pipelinePrompts[0]
+        guard let prompt = store.prompts.first(where: { $0.id == resolvedPromptId }) ?? store.prompts.first else {
+            store.showToast("未找到选片提示词")
+            return
+        }
         let taskId = store.startClipTask(
             sourceId: source.id,
             options: StartClipOptions(
                 promptId: prompt.id,
                 promptName: prompt.name,
+                modelId: model.id,
                 modelName: model.name,
                 count: count
             )
@@ -483,11 +518,11 @@ private struct StartClipSheet: View {
                         Text("使用提示词")
                             .font(.lm(13, .medium))
                             .foregroundStyle(LMColor.ink2)
-                        ForEach(MockData.pipelinePrompts) { prompt in
+                        ForEach(store.prompts) { prompt in
                             selectionRow(
                                 title: prompt.name,
                                 desc: prompt.desc,
-                                active: prompt.id == promptId
+                                active: prompt.id == resolvedPromptId
                             ) {
                                 promptId = prompt.id
                             }
@@ -498,7 +533,7 @@ private struct StartClipSheet: View {
                         Text("AI 模型")
                             .font(.lm(13, .medium))
                             .foregroundStyle(LMColor.ink2)
-                        ForEach(MockData.pipelineModels) { item in
+                        ForEach(ModelCatalog.models) { item in
                             selectionRow(
                                 title: item.name,
                                 desc: item.desc,

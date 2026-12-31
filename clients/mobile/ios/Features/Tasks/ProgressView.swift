@@ -128,9 +128,9 @@ struct TaskProgressView: View {
         let failed = task.status == .failed
         let done = task.status == .done
 
-        let remaining: Double = (running || queued)
+        let remaining: Double = ((running || queued) && task.type != .clip)
             ? max(0, task.type.simulatedDuration * (1 - task.progress / 100))
-            : 0
+            : -1
 
         let progressColor: Color = done
             ? LMColor.success
@@ -198,7 +198,7 @@ struct TaskProgressView: View {
                         Spacer(minLength: 0)
                         VStack(alignment: .trailing, spacing: 0) {
                             Text("已用 \(Formatters.clock(task.elapsed))")
-                            if running {
+                            if running && remaining >= 0 {
                                 Text("预计剩余约 \(Formatters.clock(remaining))")
                             }
                         }

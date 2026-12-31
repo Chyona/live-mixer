@@ -1,5 +1,7 @@
+import AVFoundation
 import Combine
 import SwiftUI
+import UIKit
 
 private struct ShareTarget: Identifiable {
     let id = UUID()
@@ -44,6 +46,27 @@ private struct CopyChip: View {
     }
 }
 
+private final class PlayerContainerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+private struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let view = PlayerContainerView()
+        view.backgroundColor = .black
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspect
+        return view
+    }
+
+    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.playerLayer.player = player
+    }
+}
+
 struct WorkDetailView: View {
     @EnvironmentObject private var store: AppStore
     let workId: String
@@ -51,11 +74,17 @@ struct WorkDetailView: View {
     @State private var playing = false
     @State private var current = 0
     @State private var showShare = false
-
-    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    @State private var player: AVPlayer?
+    @State private var timeObserver: Any?
+    @State private var endObserver: NSObjectProtocol?
 
     private var work: WorkItem? {
         store.work(withId: workId)
+    }
+
+    private var hasVideoFile: Bool {
+        guard let work, !work.localPath.isEmpty else { return false }
+        return FileManager.default.fileExists(atPath: work.localPath)
     }
 
     var body: some View {
@@ -67,8 +96,11 @@ struct WorkDetailView: View {
             }
         }
         .background(LMColor.window)
-        .onReceive(ticker) { _ in
-            tick()
+        .onAppear {
+            setupPlayer()
+        }
+        .onDisappear {
+            teardownPlayer()
         }
         .sheet(isPresented: $showShare) {
             shareSheet
@@ -131,7 +163,7 @@ struct WorkDetailView: View {
                             .padding(.top, 8)
                     }
 
-                    actionRow(caption: caption, allCopy: allCopy)
+                    actionRow(work: work, caption: caption, allCopy: allCopy)
 
                     publishCopySection(work: work, caption: caption, allCopy: allCopy)
                     detailSection(work)
@@ -157,28 +189,33 @@ struct WorkDetailView: View {
     private func previewPlayer(_ work: WorkItem) -> some View {
         let previewHeight = 196.0 * 16.0 / 9.0
         return ZStack {
-            LMGradient.cover(work.cover)
+            if let player, hasVideoFile {
+                PlayerLayerView(player: player)
+                    .frame(width: 196, height: previewHeight)
+            } else {
+                LMGradient.cover(work.cover)
 
-            Circle()
-                .fill(.white.opacity(0.1))
-                .frame(width: 160, height: 160)
-                .blur(radius: 28)
-                .offset(x: 70, y: -90)
-            Circle()
-                .fill(LMColor.primary.opacity(0.2))
-                .frame(width: 176, height: 176)
-                .blur(radius: 28)
-                .offset(x: -80, y: 110)
+                Circle()
+                    .fill(.white.opacity(0.1))
+                    .frame(width: 160, height: 160)
+                    .blur(radius: 28)
+                    .offset(x: 70, y: -90)
+                Circle()
+                    .fill(LMColor.primary.opacity(0.2))
+                    .frame(width: 176, height: 176)
+                    .blur(radius: 28)
+                    .offset(x: -80, y: 110)
 
-            Text(work.caption.title)
-                .font(.lm(15, .semibold))
-                .foregroundStyle(.white.opacity(0.9))
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .padding(.horizontal, 16)
-                .frame(maxWidth: .infinity)
-                .padding(.top, previewHeight * 0.18)
-                .frame(maxHeight: .infinity, alignment: .top)
+                Text(work.caption.title)
+                    .font(.lm(15, .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, previewHeight * 0.18)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            }
 
             if ended {
                 Text("点击重播")
@@ -246,10 +283,18 @@ struct WorkDetailView: View {
 
     // MARK: - Actions
 
-    private func actionRow(caption: WorkCaption, allCopy: String) -> some View {
+    private func actionRow(work: WorkItem, caption: WorkCaption, allCopy: String) -> some View {
         HStack(spacing: 8) {
             actionButton(icon: .download, label: "保存到相册") {
-                store.showToast(SimulatedMediaService.saveToAlbum())
+                guard hasVideoFile else {
+                    store.showToast("成片文件不存在")
+                    return
+                }
+                let fileURL = URL(fileURLWithPath: work.localPath)
+                Task { @MainActor in
+                    let ok = await MediaTools.saveVideoToAlbum(file: fileURL)
+                    store.showToast(ok ? "已保存到系统相册" : "保存失败，请检查相册权限")
+                }
             }
             actionButton(icon: .share, label: "分享") {
                 showShare = true
@@ -410,7 +455,19 @@ struct WorkDetailView: View {
                     ForEach(shareTargets) { target in
                         Button {
                             showShare = false
-                            store.showToast(SimulatedMediaService.shareMessage(for: target.label))
+                            if target.label == "复制链接" {
+                                guard let work, !work.videoUrl.isEmpty else {
+                                    store.showToast("暂无成片链接")
+                                    return
+                                }
+                                PlatformActions.copyToClipboard(work.videoUrl)
+                                store.showToast("链接已复制")
+                            } else if let work {
+                                var text = work.caption.title
+                                if !work.caption.desc.isEmpty { text += "\n" + work.caption.desc }
+                                if !work.videoUrl.isEmpty { text += "\n" + work.videoUrl }
+                                presentSystemShare(text)
+                            }
                         } label: {
                             VStack(spacing: 8) {
                                 LMIconView(name: target.icon, size: 22, color: LMColor.ink1)
@@ -443,20 +500,85 @@ struct WorkDetailView: View {
 
     // MARK: - Playback
 
-    private func tick() {
-        guard playing, duration > 0 else { return }
-        current = min(duration, current + 1)
-        if current >= duration {
+    private func setupPlayer() {
+        guard let work, hasVideoFile else { return }
+        let url = URL(fileURLWithPath: work.localPath)
+        let item = AVPlayerItem(url: url)
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.playback, mode: .moviePlayback)
+        try? audioSession.setActive(true)
+        let newPlayer = AVPlayer(playerItem: item)
+        player = newPlayer
+        current = 0
+        playing = false
+        timeObserver = newPlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(value: 1, timescale: 4),
+            queue: .main
+        ) { time in
+            let seconds = CMTimeGetSeconds(time)
+            if seconds.isFinite {
+                let value = min(duration, max(0, Int(seconds)))
+                if value != current { current = value }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { _ in
             playing = false
+            current = duration
         }
     }
 
+    private func teardownPlayer() {
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        player?.pause()
+        player = nil
+        playing = false
+    }
+
+    private func presentSystemShare(_ text: String) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+            let root = (scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first)?.rootViewController else {
+            store.showToast("无法打开系统分享")
+            return
+        }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        let controller = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        top.present(controller, animated: true)
+    }
+
     private func togglePlay() {
+        guard hasVideoFile, let player else {
+            store.showToast("成片文件不存在")
+            return
+        }
         if ended {
+            player.seek(to: .zero)
+            player.play()
             current = 0
             playing = true
             return
         }
-        playing.toggle()
+        if playing {
+            player.pause()
+            playing = false
+        } else {
+            player.play()
+            playing = true
+        }
     }
 }

@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +52,7 @@ import com.yihuijian.mobile.core.ui.LmColors
 import com.yihuijian.mobile.core.ui.LmConfirmSheet
 import com.yihuijian.mobile.core.ui.LmHorizontalDivider
 import com.yihuijian.mobile.core.ui.LmMono
+import kotlinx.coroutines.launch
 import com.yihuijian.mobile.core.ui.LmSwitchRow
 import com.yihuijian.mobile.core.ui.LmTextField
 import com.yihuijian.mobile.core.ui.PageTitle
@@ -79,16 +81,33 @@ fun ProfileScreen(controller: AppController) {
         keyOpen = true
     }
 
+    var keySaving by remember { mutableStateOf(false) }
+    val keyScope = rememberCoroutineScope()
     fun saveKey() {
+        if (keySaving) return
         val trimmed = keyDraft.trim()
         if (trimmed.isEmpty()) {
             keyError = true
             controller.showToast("请输入 API 密钥")
             return
         }
-        controller.saveApiKey(trimmed)
-        keyOpen = false
-        controller.showToast("API 密钥已保存")
+        keySaving = true
+        keyScope.launch {
+            val message = try {
+                controller.verifyApiKey(trimmed)
+            } catch (e: Exception) {
+                "连接失败：${e.message ?: "网络错误"}"
+            }
+            keySaving = false
+            if (message != null) {
+                keyError = true
+                controller.showToast(message)
+            } else {
+                controller.saveApiKey(trimmed)
+                keyOpen = false
+                controller.showToast("API 密钥已保存")
+            }
+        }
     }
 
     Column(
@@ -188,7 +207,7 @@ fun ProfileScreen(controller: AppController) {
         onClose = { keyOpen = false },
         title = "API 密钥",
         footer = {
-            LmButton("保存", { saveKey() }, Modifier.fillMaxWidth())
+            LmButton(if (keySaving) "验证中…" else "保存", { saveKey() }, Modifier.fillMaxWidth(), enabled = !keySaving)
         },
     ) {
         Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

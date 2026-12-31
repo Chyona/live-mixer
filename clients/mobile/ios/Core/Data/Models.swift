@@ -5,6 +5,7 @@ enum LMAppInfo {
     static let version = "1.0.0"
     static let apiAddress = "https://api.jcaigc.cn/v1"
     static let apiKeyURL = "https://jcaigc.cn"
+    static let capcutBase = "https://capcut-mate.jcaigc.cn/openapi/capcut-mate/v1"
     static let outputLabel = "9:16 竖屏"
     static let outputResolution = "1080 × 1920"
 }
@@ -84,6 +85,8 @@ struct SourceItem: Identifiable, Equatable {
     var resolution: String?
     var createdAt: Date
     var cover: Int
+    var localPath: String = ""
+    var recordedSec: Int = 0
 }
 
 struct WorkCaption: Equatable {
@@ -101,6 +104,8 @@ struct WorkItem: Identifiable, Equatable {
     var cover: Int
     var caption: WorkCaption
     var detail: [String]
+    var localPath: String = ""
+    var videoUrl: String = ""
 }
 
 enum TaskStatus: String, Hashable {
@@ -132,6 +137,9 @@ struct CreationTask: Identifiable, Equatable {
     var workId: String?
     var sourceId: String?
     var resultCount: Int?
+    var promptId: String?
+    var modelId: String?
+    var workIds: [String] = []
 }
 
 struct ToastItem: Identifiable, Equatable {
@@ -166,8 +174,33 @@ enum Route: Hashable {
 struct StartClipOptions: Equatable {
     var promptId: String
     var promptName: String
+    var modelId: String
     var modelName: String
     var count: Int
+}
+
+struct PromptEntry: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let desc: String
+    let content: String
+}
+
+enum ModelCatalog {
+    static let autoModel = "qwen3.8-flash"
+
+    static let models: [PipelineModel] = [
+        PipelineModel(id: "auto", name: "自动", desc: "默认 qwen3.8-flash · 阿里百炼"),
+        PipelineModel(id: "qwen3.8-flash", name: "qwen3.8-flash", desc: "阿里百炼 · 输入 ¥0.8 / 输出 ¥2.7（元/百万 token）"),
+        PipelineModel(id: "qwen3.8-max", name: "qwen3.8-max", desc: "阿里百炼 · 输入 ¥12 / 输出 ¥36（元/百万 token）"),
+        PipelineModel(id: "deepseek-flash", name: "deepseek-flash", desc: "深度求索 · 输入 ¥0.04 / 输出 ¥8（元/百万 token）"),
+        PipelineModel(id: "doubao-seed-2.1-pro", name: "doubao-seed-2.1-pro", desc: "火山方舟 · 输入 ¥3 / 输出 ¥15（元/百万 token）")
+    ]
+
+    static func modelId(_ optionId: String?) -> String {
+        guard let optionId, !optionId.isEmpty, optionId != "auto" else { return autoModel }
+        return optionId
+    }
 }
 
 enum TaskRules {
@@ -217,6 +250,12 @@ enum Formatters {
 
     static func clock(_ totalSec: Double) -> String {
         clock(Int(totalSec))
+    }
+
+    /// HH:MM:SS
+    static func hms(_ totalSec: Int) -> String {
+        let safe = max(0, totalSec)
+        return "\(pad2(safe / 3600)):\(pad2((safe % 3600) / 60)):\(pad2(safe % 60))"
     }
 
     static func parseDuration(_ label: String) -> Int {

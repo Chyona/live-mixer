@@ -86,9 +86,16 @@ struct ProfileView: View {
                 initialKey: store.apiKey ?? "",
                 onClose: { showKeyEdit = false },
                 onSave: { newKey in
-                    store.saveApiKey(newKey)
-                    showKeyEdit = false
-                    store.showToast("API 密钥已保存")
+                    Task { @MainActor in
+                        let message = await store.verifyApiKey(newKey)
+                        if let message {
+                            store.showToast(message)
+                        } else {
+                            store.saveApiKey(newKey)
+                            showKeyEdit = false
+                            store.showToast("API 密钥已保存")
+                        }
+                    }
                 }
             )
             .presentationDetents([.height(430)])

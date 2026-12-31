@@ -1,9 +1,9 @@
 import {
   OUTPUT_LABEL,
-  OUTPUT_RESOLUTION,
-  pipelineModels,
-  promptOptions
+  OUTPUT_RESOLUTION
 } from '../../core/data/MockData';
+import { MODEL_OPTIONS, ModelOption } from '../../core/net/Endpoints';
+import { pickLocalVideoUris } from '../../core/platform/MediaPlatform';
 import {
   ClipOptions,
   PromptOption,
@@ -26,6 +26,7 @@ import {
 } from '../../core/ui/Components';
 import { LmIcon } from '../../core/ui/Icons';
 import {
+  formatHms,
   formatRelative,
   stageIndexOf,
   Theme
@@ -83,7 +84,15 @@ struct AddSourceSheet {
       this.store.showToast('该直播地址已在录制或下载中，无需重复添加');
       return;
     }
-    this.store.addLiveSource(title);
+    this.store.addLiveSource(value);
+    this.onClose();
+  }
+
+  private async pickLocal(): Promise<void> {
+    const uris: string[] = await pickLocalVideoUris();
+    if (uris.length > 0) {
+      await this.store.addLocalSources(uris);
+    }
     this.onClose();
   }
 
@@ -204,8 +213,7 @@ struct AddSourceSheet {
               label: '选择本地视频',
               fullWidth: true,
               onTap: () => {
-                this.store.addLocalSource();
-                this.onClose();
+                this.pickLocal();
               }
             })
           }
@@ -224,15 +232,27 @@ struct StartClipSheet {
   @ObjectLink store: AppStore;
   @Prop source: Source;
   onClose: () => void = () => {};
-  @State promptId: string = 'default';
+  @State promptId: string = '';
   @State modelId: string = 'auto';
   @State count: number = 1;
   @State minCount: number = 1;
   @State maxCount: number = 1;
-  private prompts: PromptOption[] = promptOptions();
-  private models: PromptOption[] = pipelineModels();
+  private prompts: PromptOption[] = [];
+  private models: ModelOption[] = MODEL_OPTIONS;
 
   aboutToAppear(): void {
+    this.prompts = this.store.prompts;
+    let defaultId = '';
+    for (let i = 0; i < this.prompts.length; i++) {
+      if (this.prompts[i].name === '默认提示词') {
+        defaultId = this.prompts[i].id;
+        break;
+      }
+    }
+    if (defaultId.length === 0 && this.prompts.length > 0) {
+      defaultId = this.prompts[0].id;
+    }
+    this.promptId = defaultId;
     const totalMinutes: number = Math.max(0, this.source.durationSec) / 60;
     this.minCount = Math.max(1, Math.ceil(totalMinutes / 60));
     this.maxCount = Math.max(this.minCount, Math.floor(totalMinutes / 5));
@@ -240,11 +260,16 @@ struct StartClipSheet {
   }
 
   private start(): void {
+    if (this.prompts.length === 0) {
+      this.store.showToast('未找到选片提示词');
+      return;
+    }
     const prompt: PromptOption = this.prompts.find((item: PromptOption) => item.id === this.promptId) ?? this.prompts[0];
-    const model: PromptOption = this.models.find((item: PromptOption) => item.id === this.modelId) ?? this.models[0];
+    const model: ModelOption = this.models.find((item: ModelOption) => item.id === this.modelId) ?? this.models[0];
     const options: ClipOptions = {
       promptId: prompt.id,
       promptName: prompt.name,
+      modelId: model.id,
       modelName: model.name,
       count: this.count
     };
@@ -361,11 +386,11 @@ struct StartClipSheet {
                 .width('100%')
                 .margin({ bottom: 8 })
               Column({ space: 8 }) {
-                ForEach(this.models, (model: PromptOption) => {
+                ForEach(this.models, (model: ModelOption) => {
                   this.optionCard(model.id, model.name, model.desc, this.modelId === model.id, () => {
                     this.modelId = model.id;
                   })
-                }, (model: PromptOption) => model.id)
+                }, (model: ModelOption) => model.id)
               }
               .width('100%')
             }
@@ -548,7 +573,10 @@ export struct SourceLibraryScreen {
       failReason: '',
       workId: '',
       sourceId: sourceId,
-      resultCount: 0
+      resultCount: 0,
+      promptId: '',
+      modelId: '',
+      workIds: []
     };
   }
 
@@ -561,7 +589,7 @@ export struct SourceLibraryScreen {
     const activePart: string = active !== undefined
       ? `${active.status}-${Math.round(active.progress * 10)}-${active.elapsed}`
       : 'none';
-    return `${source.id}-${source.status}-${Math.round(source.progress * 10)}-${activePart}`;
+    return `${source.id}-${source.status}-${Math.round(source.progress * 10)}-${source.recordedSec}-${activePart}`;
   }
 
   @Builder
@@ -588,7 +616,12 @@ export struct SourceLibraryScreen {
               } else if (source.status === 'connecting') {
                 LmChip({ label: '正在连接直播', tone: 'primary' })
               } else {
-                LmChip({ label: `直播录制中 · ${Math.round(source.progress)}%`, tone: 'danger' })
+                LmChip({
+                  label: source.progress >= 0
+                    ? `直播录制中 · ${Math.round(source.progress)}%`
+                    : `直播录制中 · 已录制 ${formatHms(source.recordedSec)}`,
+                  tone: 'danger'
+                })
               }
               Blank()
               LmChip({
@@ -635,7 +668,7 @@ export struct SourceLibraryScreen {
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .width('100%')
-              Text(`${source.duration.length > 0 ? source.duration : '时长解析中'} · ${source.resolution.length > 0 ? source.resolution : '清晰度解析中'} · ${formatRelative(source.createdAt)}`)
+              Text(`${source.duration.length > 0 ? source.duration : '时长解析中'} · ${source.resolution.length > 0 ? source.resolution : '清晰度未知'} · ${formatRelative(source.createdAt)}`)
                 .fontSize(12)
                 .fontColor(Theme.ink3)
                 .maxLines(1)
@@ -661,14 +694,18 @@ export struct SourceLibraryScreen {
 
           if (source.status !== 'ready') {
             Column({ space: 8 }) {
-              LmProgressBar({
-                value: source.progress,
-                tone: source.status === 'recording' ? 'ai' : 'primary'
-              })
+              if (source.progress >= 0) {
+                LmProgressBar({
+                  value: source.progress,
+                  tone: source.status === 'recording' ? 'ai' : 'primary'
+                })
+              }
               Row() {
                 Text(source.status === 'connecting'
                   ? '正在解析直播地址，随后开始录制'
-                  : `直播录制中 · ${Math.round(source.progress)}%`)
+                  : (source.progress >= 0
+                    ? `正在下载直播源 · ${Math.round(source.progress)}%`
+                    : `直播录制中 · 已录制 ${formatHms(source.recordedSec)}`))
                   .fontSize(12)
                   .fontColor(Theme.ink3)
                 Blank()

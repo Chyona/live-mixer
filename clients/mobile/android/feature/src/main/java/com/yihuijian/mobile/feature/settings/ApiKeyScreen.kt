@@ -105,10 +105,20 @@ fun ApiKeyScreen(controller: AppController) {
         error = false
         saving = true
         scope.launch {
-            delay(700)
+            val message = try {
+                controller.verifyApiKey(trimmed)
+            } catch (e: Exception) {
+                "连接失败：${e.message ?: "网络错误"}"
+            }
             saving = false
-            controller.saveApiKey(trimmed)
-            controller.showToast("API 密钥已保存，欢迎使用宜慧剪")
+            if (message != null) {
+                error = true
+                nudge += 1
+                controller.showToast(message)
+            } else {
+                controller.saveApiKey(trimmed)
+                controller.showToast("API 密钥已保存，欢迎使用宜慧剪")
+            }
         }
     }
 

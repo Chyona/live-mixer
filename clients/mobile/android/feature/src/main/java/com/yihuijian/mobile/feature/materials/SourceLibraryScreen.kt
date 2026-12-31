@@ -1,5 +1,7 @@
 package com.yihuijian.mobile.feature.materials
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -49,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yihuijian.mobile.core.data.AppController
 import com.yihuijian.mobile.core.data.MockData
+import com.yihuijian.mobile.core.data.ModelCatalog
 import com.yihuijian.mobile.core.data.OutputSpec
 import com.yihuijian.mobile.core.data.Route
 import com.yihuijian.mobile.core.data.Source
@@ -57,6 +60,7 @@ import com.yihuijian.mobile.core.data.SourceStatus
 import com.yihuijian.mobile.core.data.Task
 import com.yihuijian.mobile.core.data.TaskStatus
 import com.yihuijian.mobile.core.data.currentStageLabel
+import com.yihuijian.mobile.core.data.formatHms
 import com.yihuijian.mobile.core.data.formatRelative
 import com.yihuijian.mobile.core.data.isActive
 import com.yihuijian.mobile.core.ui.ButtonSize
@@ -110,6 +114,9 @@ fun SourceLibraryScreen(controller: AppController) {
     var addOpen by remember { mutableStateOf(false) }
     var startSource by remember { mutableStateOf<Source?>(null) }
     var deleteTarget by remember { mutableStateOf<Source?>(null) }
+    val localPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) controller.addLocalSources(uris)
+    }
 
     val readyCount = state.sources.count { it.status == SourceStatus.Ready }
     val filtered = state.sources.filter {
@@ -192,7 +199,9 @@ fun SourceLibraryScreen(controller: AppController) {
     }
 
     if (addOpen) {
-        AddSourceSheet(controller) { addOpen = false }
+        AddSourceSheet(controller, onClose = { addOpen = false }, onPickLocal = {
+            localPicker.launch(arrayOf("*/*"))
+        })
     }
     startSource?.let { source ->
         StartClipSheet(
@@ -235,7 +244,14 @@ private fun SourceCard(
                 when (source.status) {
                     SourceStatus.Ready -> LmChip("已就绪", ChipTone.Success)
                     SourceStatus.Connecting -> LmChip("正在连接直播", ChipTone.Primary)
-                    SourceStatus.Recording -> LmChip("直播录制中 · ${source.progress.roundToInt()}%", ChipTone.Danger)
+                    SourceStatus.Recording -> LmChip(
+                        if (source.progress >= 0f) {
+                            "直播录制中 · ${source.progress.roundToInt()}%"
+                        } else {
+                            "直播录制中 · 已录制 ${formatHms(source.recordedSec)}"
+                        },
+                        ChipTone.Danger,
+                    )
                 }
             }
             Box(
@@ -281,7 +297,7 @@ private fun SourceCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        "${source.duration ?: "时长解析中"} · ${source.resolution ?: "清晰度解析中"} · ${formatRelative(source.createdAt)}",
+                        "${source.duration ?: "时长解析中"} · ${source.resolution ?: "清晰度未知"} · ${formatRelative(source.createdAt)}",
                         color = LmColors.Ink3,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(top = 4.dp),
@@ -297,20 +313,22 @@ private fun SourceCard(
 
             when {
                 !ready -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    LmProgressBar(
-                        source.progress,
-                        tone = if (source.status == SourceStatus.Recording) LmColors.Ai else LmColors.Primary,
-                    )
+                    if (source.progress >= 0f) {
+                        LmProgressBar(
+                            source.progress,
+                            tone = if (source.status == SourceStatus.Recording) LmColors.Ai else LmColors.Primary,
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            if (source.status == SourceStatus.Connecting) {
-                                "正在解析直播地址，随后开始录制"
-                            } else {
-                                "直播录制中 · ${source.progress.roundToInt()}%"
+                            when {
+                                source.status == SourceStatus.Connecting -> "正在解析直播地址，随后开始录制"
+                                source.progress >= 0f -> "正在下载直播源 · ${source.progress.roundToInt()}%"
+                                else -> "直播录制中 · 已录制 ${formatHms(source.recordedSec)}"
                             },
                             color = LmColors.Ink3,
                             fontSize = 12.sp,
@@ -371,7 +389,7 @@ private fun SourceCard(
 }
 
 @Composable
-private fun AddSourceSheet(controller: AppController, onClose: () -> Unit) {
+private fun AddSourceSheet(controller: AppController, onClose: () -> Unit, onPickLocal: () -> Unit) {
     var tab by remember { mutableStateOf("link") }
     var link by remember { mutableStateOf("") }
 
@@ -393,7 +411,7 @@ private fun AddSourceSheet(controller: AppController, onClose: () -> Unit) {
             controller.showToast("该直播地址已在录制或下载中，无需重复添加")
             return
         }
-        controller.addLiveSource(title)
+        controller.addLiveSource(value)
         onClose()
     }
 
@@ -408,8 +426,8 @@ private fun AddSourceSheet(controller: AppController, onClose: () -> Unit) {
                 LmButton(
                     "选择本地视频",
                     {
-                        controller.addLocalSource()
                         onClose()
+                        onPickLocal()
                     },
                     Modifier.fillMaxWidth(),
                 )
@@ -481,8 +499,12 @@ private fun StartClipSheet(controller: AppController, source: Source, onClose: (
     val max = max(min, floor(totalMinutes / 5.0).toInt())
     val initial = min(max, max(min, (totalMinutes / 30.0).roundToInt()))
 
-    var promptId by remember { mutableStateOf(MockData.prompts.first().id) }
-    var modelId by remember { mutableStateOf(MockData.models.first().id) }
+    val prompts = controller.state.prompts
+    val defaultPromptId = remember(prompts) {
+        (prompts.firstOrNull { it.name == "默认提示词" } ?: prompts.firstOrNull())?.id.orEmpty()
+    }
+    var promptId by remember(source.id) { mutableStateOf(defaultPromptId) }
+    var modelId by remember(source.id) { mutableStateOf(ModelCatalog.models.first().id) }
     var count by remember(source.id) { mutableIntStateOf(initial) }
 
     fun step(delta: Int) {
@@ -490,8 +512,8 @@ private fun StartClipSheet(controller: AppController, source: Source, onClose: (
     }
 
     fun start() {
-        val prompt = MockData.prompts.firstOrNull { it.id == promptId } ?: MockData.prompts.first()
-        val taskId = controller.startClipTask(source.id, prompt.name, count)
+        val prompt = prompts.firstOrNull { it.id == promptId } ?: prompts.firstOrNull() ?: return
+        val taskId = controller.startClipTask(source.id, prompt.id, prompt.name, modelId, count)
         onClose()
         controller.push(Route.Progress(taskId))
     }
@@ -546,7 +568,7 @@ private fun StartClipSheet(controller: AppController, source: Source, onClose: (
             Column {
                 Text("使用提示词", color = LmColors.Ink2, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MockData.prompts.forEach { prompt ->
+                    prompts.forEach { prompt ->
                         SelectableOption(
                             title = prompt.name,
                             desc = prompt.desc,
@@ -560,7 +582,7 @@ private fun StartClipSheet(controller: AppController, source: Source, onClose: (
             Column {
                 Text("AI 模型", color = LmColors.Ink2, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MockData.models.forEach { model ->
+                    ModelCatalog.models.forEach { model ->
                         SelectableOption(
                             title = model.name,
                             desc = model.desc,

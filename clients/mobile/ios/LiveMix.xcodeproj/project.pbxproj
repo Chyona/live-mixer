@@ -34,6 +34,17 @@
 		CA0000000000000000000053 /* TasksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0000000000000000000052 /* TasksView.swift */; };
 		CA0000000000000000000055 /* TaskRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0000000000000000000054 /* TaskRulesTests.swift */; };
 		CA0000000000000000000057 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CA0000000000000000000056 /* Assets.xcassets */; };
+		CB00000000000000000000CB11 /* StateStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB01 /* StateStore.swift */; };
+		CB00000000000000000000CB12 /* HTTP.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB02 /* HTTP.swift */; };
+		CB00000000000000000000CB13 /* Gateway.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB03 /* Gateway.swift */; };
+		CB00000000000000000000CB14 /* CapCut.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB04 /* CapCut.swift */; };
+		CB00000000000000000000CB15 /* MediaTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB05 /* MediaTools.swift */; };
+		CB00000000000000000000CB16 /* LinkResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB06 /* LinkResolver.swift */; };
+		CB00000000000000000000CB17 /* StreamRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB07 /* StreamRecorder.swift */; };
+		CB00000000000000000000CB18 /* Captioner.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB08 /* Captioner.swift */; };
+		CB00000000000000000000CB19 /* ClipPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB09 /* ClipPipeline.swift */; };
+		CB00000000000000000000CB1A /* prompts.json in Resources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000CB0A /* prompts.json */; };
+		CB0000000000000000000021 /* PipelineLogicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB0000000000000000000020 /* PipelineLogicTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -77,6 +88,17 @@
 		CA0000000000000000000058 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		CA0000000000000000000004 /* LiveMix.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LiveMix.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		CA0000000000000000000005 /* LiveMixTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LiveMixTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		CB00000000000000000000CB01 /* StateStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StateStore.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB02 /* HTTP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTP.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB03 /* Gateway.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Gateway.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB04 /* CapCut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CapCut.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB05 /* MediaTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaTools.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB06 /* LinkResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkResolver.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB07 /* StreamRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamRecorder.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB08 /* Captioner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Captioner.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB09 /* ClipPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipPipeline.swift; sourceTree = "<group>"; };
+		CB00000000000000000000CB0A /* prompts.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = prompts.json; sourceTree = "<group>"; };
+		CB0000000000000000000020 /* PipelineLogicTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PipelineLogicTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -135,6 +157,8 @@
 				CA000000000000000000001F /* UI */,
 				CA0000000000000000000020 /* Media */,
 				CA0000000000000000000021 /* Platform */,
+				CB00000000000000000000CB0B /* Net */,
+				CB00000000000000000000CB0C /* Pipeline */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -157,6 +181,7 @@
 			children = (
 				CA0000000000000000000056 /* Assets.xcassets */,
 				CA0000000000000000000058 /* Info.plist */,
+				CB00000000000000000000CB0A /* prompts.json */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -165,6 +190,7 @@
 			isa = PBXGroup;
 			children = (
 				CA0000000000000000000054 /* TaskRulesTests.swift */,
+				CB0000000000000000000020 /* PipelineLogicTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -175,6 +201,7 @@
 				CA0000000000000000000028 /* AppStore.swift */,
 				CA000000000000000000002A /* MockData.swift */,
 				CA000000000000000000002C /* Models.swift */,
+				CB00000000000000000000CB01 /* StateStore.swift */,
 			);
 			path = Data;
 			sourceTree = "<group>";
@@ -193,6 +220,9 @@
 			isa = PBXGroup;
 			children = (
 				CA000000000000000000002E /* SimulatedMediaService.swift */,
+				CB00000000000000000000CB05 /* MediaTools.swift */,
+				CB00000000000000000000CB06 /* LinkResolver.swift */,
+				CB00000000000000000000CB07 /* StreamRecorder.swift */,
 			);
 			path = Media;
 			sourceTree = "<group>";
@@ -259,6 +289,25 @@
 				CA0000000000000000000046 /* ProfileView.swift */,
 			);
 			path = Settings;
+			sourceTree = "<group>";
+		};
+		CB00000000000000000000CB0B /* Net */ = {
+			isa = PBXGroup;
+			children = (
+				CB00000000000000000000CB02 /* HTTP.swift */,
+				CB00000000000000000000CB03 /* Gateway.swift */,
+				CB00000000000000000000CB04 /* CapCut.swift */,
+			);
+			path = Net;
+			sourceTree = "<group>";
+		};
+		CB00000000000000000000CB0C /* Pipeline */ = {
+			isa = PBXGroup;
+			children = (
+				CB00000000000000000000CB08 /* Captioner.swift */,
+				CB00000000000000000000CB09 /* ClipPipeline.swift */,
+			);
+			path = Pipeline;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -344,6 +393,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				CA0000000000000000000057 /* Assets.xcassets in Resources */,
+				CB00000000000000000000CB1A /* prompts.json in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -386,6 +436,15 @@
 				CA000000000000000000004F /* OralView.swift in Sources */,
 				CA0000000000000000000051 /* ProgressView.swift in Sources */,
 				CA0000000000000000000053 /* TasksView.swift in Sources */,
+				CB00000000000000000000CB11 /* StateStore.swift in Sources */,
+				CB00000000000000000000CB12 /* HTTP.swift in Sources */,
+				CB00000000000000000000CB13 /* Gateway.swift in Sources */,
+				CB00000000000000000000CB14 /* CapCut.swift in Sources */,
+				CB00000000000000000000CB15 /* MediaTools.swift in Sources */,
+				CB00000000000000000000CB16 /* LinkResolver.swift in Sources */,
+				CB00000000000000000000CB17 /* StreamRecorder.swift in Sources */,
+				CB00000000000000000000CB18 /* Captioner.swift in Sources */,
+				CB00000000000000000000CB19 /* ClipPipeline.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -394,6 +453,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				CA0000000000000000000055 /* TaskRulesTests.swift in Sources */,
+				CB0000000000000000000021 /* PipelineLogicTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

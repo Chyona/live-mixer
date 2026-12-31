@@ -212,10 +212,17 @@ struct ApiKeyView: View {
         }
         hasError = false
         saving = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+        Task { @MainActor in
+            let message = await store.verifyApiKey(trimmed)
             saving = false
-            store.saveApiKey(trimmed)
-            store.showToast("API 密钥已保存，欢迎使用宜慧剪")
+            if let message {
+                hasError = true
+                nudge += 1
+                store.showToast(message)
+            } else {
+                store.saveApiKey(trimmed)
+                store.showToast("API 密钥已保存，欢迎使用宜慧剪")
+            }
         }
     }
 }
