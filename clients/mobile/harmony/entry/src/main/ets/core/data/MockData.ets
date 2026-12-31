@@ -50,17 +50,17 @@ export const TASK_DURATION_SEC: Record<TaskType, number> = {
 
 export function promptOptions(): PromptOption[] {
   return [
-    { id: 'default', name: '默认提示词', desc: '高光切片 · 每 30 分钟 1 条' },
-    { id: 'sales', name: '带货切片', desc: '突出卖点与转化话术' },
-    { id: 'knowledge', name: '知识干货', desc: '保留完整观点与结论' }
+    { id: 'default', name: '默认提示词', desc: '高光切片 · 每 30 分钟 1 条', content: '' },
+    { id: 'sales', name: '带货切片', desc: '突出卖点与转化话术', content: '' },
+    { id: 'knowledge', name: '知识干货', desc: '保留完整观点与结论', content: '' }
   ];
 }
 
 export function pipelineModels(): PromptOption[] {
   return [
-    { id: 'auto', name: '自动', desc: '沿用默认模型 qwen3.8-flash' },
-    { id: 'qwen', name: 'qwen3.8-flash', desc: '通义千问 · 输入 ¥0.8 / 输出 ¥2（元/百万 token）' },
-    { id: 'deepseek', name: 'deepseek-v3.2', desc: '深度求索 · 输入 ¥2 / 输出 ¥8（元/百万 token）' }
+    { id: 'auto', name: '自动', desc: '沿用默认模型 qwen3.8-flash', content: '' },
+    { id: 'qwen', name: 'qwen3.8-flash', desc: '通义千问 · 输入 ¥0.8 / 输出 ¥2（元/百万 token）', content: '' },
+    { id: 'deepseek', name: 'deepseek-v3.2', desc: '深度求索 · 输入 ¥2 / 输出 ¥8（元/百万 token）', content: '' }
   ];
 }
 
@@ -144,7 +144,9 @@ export function initialSources(now: number): Source[] {
       durationSec: 9968,
       resolution: '1080p · 60fps',
       createdAt: now - 60 * 60 * 1000,
-      coverIndex: 0
+      coverIndex: 0,
+      localPath: '',
+      recordedSec: 0
     },
     {
       id: 's2',
@@ -156,7 +158,9 @@ export function initialSources(now: number): Source[] {
       durationSec: 4350,
       resolution: '1080p · 30fps',
       createdAt: now - 5 * 60 * 60 * 1000,
-      coverIndex: 3
+      coverIndex: 3,
+      localPath: '',
+      recordedSec: 0
     }
   ];
 }
@@ -170,6 +174,8 @@ export function initialWorks(now: number): Work[] {
       durationSec: 42,
       createdAt: now - 15 * 60 * 1000,
       coverIndex: 0,
+      localPath: '',
+      videoUrl: '',
       caption: {
         title: '直播切片不是简单裁剪，选对片段才是关键',
         desc: '3 分钟讲透直播切片的核心逻辑：ASR 转写、AI 选片、成片一次生成。',
@@ -191,6 +197,8 @@ export function initialWorks(now: number): Work[] {
       durationSec: 58,
       createdAt: now - 2 * 60 * 60 * 1000,
       coverIndex: 1,
+      localPath: '',
+      videoUrl: '',
       caption: {
         title: '为什么你的直播没有流量？先检查这三件事',
         desc: '一段真人口播，加上清透讲解模板与相关素材包装，3 分钟找到直播间冷启动的关键。',
@@ -210,6 +218,8 @@ export function initialWorks(now: number): Work[] {
       durationSec: 65,
       createdAt: now - 26 * 60 * 60 * 1000,
       coverIndex: 2,
+      localPath: '',
+      videoUrl: '',
       caption: {
         title: '知识付费口播开场，三分钟抓住听众注意力',
         desc: '用数字人形象与温柔知性音色生成的口播成片，适合课程与专栏开场。',
@@ -230,6 +240,8 @@ export function initialWorks(now: number): Work[] {
       durationSec: 36,
       createdAt: now - 3 * 24 * 60 * 60 * 1000,
       coverIndex: 3,
+      localPath: '',
+      videoUrl: '',
       caption: {
         title: '双十二数码好物清单，这三件值得入手',
         desc: '多段素材 + 口播文案 + 音色，一键生成带字幕、音效与 BGM 的混剪成片。',
@@ -249,6 +261,8 @@ export function initialWorks(now: number): Work[] {
       durationSec: 51,
       createdAt: now - 2 * 24 * 60 * 60 * 1000,
       coverIndex: 4,
+      localPath: '',
+      videoUrl: '',
       caption: {
         title: '连麦答疑名场面：一句话讲清楚直播间留存',
         desc: '直播切片自动选出的高互动片段，已导出为 9:16 竖屏成片。',
@@ -380,7 +394,10 @@ export function initialTasks(now: number): Task[] {
       failReason: '',
       workId: 'w1',
       sourceId: 's1',
-      resultCount: 6
+      resultCount: 6,
+      promptId: '',
+      modelId: '',
+      workIds: []
     },
     {
       id: 't-init-2',
@@ -396,7 +413,10 @@ export function initialTasks(now: number): Task[] {
       failReason: '',
       workId: 'w5',
       sourceId: '',
-      resultCount: 4
+      resultCount: 4,
+      promptId: '',
+      modelId: '',
+      workIds: []
     },
     {
       id: 't-init-3',
@@ -412,7 +432,10 @@ export function initialTasks(now: number): Task[] {
       failReason: '云端渲染超时（RENDER_TIMEOUT），已完成的配音与镜头匹配已保留，重试将从断点继续。',
       workId: '',
       sourceId: '',
-      resultCount: 0
+      resultCount: 0,
+      promptId: '',
+      modelId: '',
+      workIds: []
     }
   ];
 }
@@ -650,6 +673,8 @@ export function createWorkFromTask(task: Task, index: number, seq: number): Work
     createdAt: Date.now(),
     coverIndex: (index + 1) % COVERS.length,
     caption: captionFor(task.type, index),
-    detail: detailFor(task.type, task)
+    detail: detailFor(task.type, task),
+    localPath: '',
+    videoUrl: ''
   };
 }

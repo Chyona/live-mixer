@@ -39,6 +39,8 @@ data class Source(
     val resolution: String? = null,
     val createdAt: Long,
     val cover: Int,
+    val localPath: String = "",
+    val recordedSec: Int = 0,
 )
 
 data class WorkCaption(
@@ -56,6 +58,8 @@ data class Work(
     val cover: Int,
     val caption: WorkCaption,
     val detail: List<String>,
+    val localPath: String = "",
+    val videoUrl: String = "",
 )
 
 enum class TaskStatus { Queued, Running, Done, Failed }
@@ -80,6 +84,9 @@ data class Task(
     val workId: String? = null,
     val sourceId: String? = null,
     val resultCount: Int? = null,
+    val promptId: String? = null,
+    val modelId: String? = null,
+    val workIds: List<String> = emptyList(),
 )
 
 data class ToastMessage(
@@ -93,13 +100,19 @@ data class AppState(
     val apiKey: String? = null,
     val tab: Tab = Tab.Home,
     val stack: List<Route> = emptyList(),
-    val sources: List<Source>,
-    val works: List<Work>,
-    val tasks: List<Task>,
+    val sources: List<Source> = emptyList(),
+    val works: List<Work> = emptyList(),
+    val tasks: List<Task> = emptyList(),
+    val prompts: List<PromptOption> = emptyList(),
     val toast: ToastMessage? = null,
 )
 
-data class PromptOption(val id: String, val name: String, val desc: String)
+data class PromptOption(
+    val id: String,
+    val name: String,
+    val desc: String,
+    val content: String = "",
+)
 
 data class ModelOption(val id: String, val name: String, val desc: String)
 
@@ -144,12 +157,15 @@ data class GeneratedPreset(
 object Api {
     const val ADDRESS = "https://api.jcaigc.cn/v1"
     const val KEY_URL = "https://jcaigc.cn"
+    const val CAPCUT_BASE = "https://capcut-mate.jcaigc.cn/openapi/capcut-mate/v1"
 }
 
 object OutputSpec {
     const val RATIO = "9:16"
     const val RESOLUTION = "1080 × 1920"
     const val LABEL = "9:16 竖屏"
+    const val WIDTH = 1080
+    const val HEIGHT = 1920
 }
 
 object Covers {
@@ -163,4 +179,19 @@ object Covers {
     )
 
     fun colors(index: Int): Pair<Long, Long> = gradients[index.mod(gradients.size)]
+}
+
+object ModelCatalog {
+    const val AUTO_MODEL = "qwen3.8-flash"
+
+    val models: List<ModelOption> = listOf(
+        ModelOption("auto", "自动", "默认 qwen3.8-flash · 阿里百炼"),
+        ModelOption("qwen3.8-flash", "qwen3.8-flash", "阿里百炼 · 输入 ¥0.8 / 输出 ¥2.7（元/百万 token）"),
+        ModelOption("qwen3.8-max", "qwen3.8-max", "阿里百炼 · 输入 ¥12 / 输出 ¥36（元/百万 token）"),
+        ModelOption("deepseek-flash", "deepseek-flash", "深度求索 · 输入 ¥0.04 / 输出 ¥8（元/百万 token）"),
+        ModelOption("doubao-seed-2.1-pro", "doubao-seed-2.1-pro", "火山方舟 · 输入 ¥3 / 输出 ¥15（元/百万 token）"),
+    )
+
+    fun modelId(optionId: String?): String =
+        if (optionId.isNullOrBlank() || optionId == "auto") AUTO_MODEL else optionId
 }

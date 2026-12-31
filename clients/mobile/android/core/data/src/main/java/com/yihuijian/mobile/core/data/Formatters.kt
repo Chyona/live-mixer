@@ -10,6 +10,11 @@ fun formatClock(totalSec: Int): String {
     return "${pad2(safe / 60)}:${pad2(safe % 60)}"
 }
 
+fun formatHms(totalSec: Int): String {
+    val safe = totalSec.coerceAtLeast(0)
+    return "${pad2(safe / 3600)}:${pad2((safe % 3600) / 60)}:${pad2(safe % 60)}"
+}
+
 fun formatRelative(timestamp: Long, now: Long = System.currentTimeMillis()): String {
     val minutes = ((now - timestamp).coerceAtLeast(0) / 60_000).toInt()
     if (minutes < 1) return "刚刚"

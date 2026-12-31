@@ -60,11 +60,26 @@ export struct ApiKeyScreen {
     }
     this.hasError = false;
     this.saving = true;
-    setTimeout(() => {
-      this.saving = false;
+    this.verifyAndSave(trimmed);
+  }
+
+  private async verifyAndSave(trimmed: string): Promise<void> {
+    let message = '';
+    try {
+      message = await this.store.verifyApiKey(trimmed);
+    } catch (error) {
+      const err = error as Error;
+      message = '连接失败：' + (err.message !== undefined ? err.message : '网络错误');
+    }
+    this.saving = false;
+    if (message.length > 0) {
+      this.hasError = true;
+      this.shake();
+      this.store.showToast(message);
+    } else {
       this.store.saveApiKey(trimmed);
       this.store.showToast('API 密钥已保存，欢迎使用宜慧剪');
-    }, 700);
+    }
   }
 
   build() {

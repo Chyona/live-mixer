@@ -7,6 +7,8 @@ import {
   Work
 } from '../../core/model/Models';
 import { copyTextToClipboard } from '../../core/platform/Clipboard';
+import { saveVideoToAlbum } from '../../core/platform/MediaPlatform';
+import { fileSizeOf } from '../../core/media/MediaToolkit';
 import { AppStore } from '../../core/store/AppStore';
 import {
   coverColors,
@@ -64,8 +66,10 @@ export struct WorkDetailScreen {
   @Prop workId: string = '';
   @State playing: boolean = false;
   @State current: number = 0;
+  @State videoPrepared: boolean = false;
   @State shareOpen: boolean = false;
   @State copiedField: string = '';
+  private videoController: VideoController = new VideoController();
   private tickTimer: number = -1;
   private copiedTimer: number = -1;
 
@@ -76,6 +80,11 @@ export struct WorkDetailScreen {
   }
 
   aboutToDisappear(): void {
+    try {
+      this.videoController.pause();
+    } catch (e) {
+      // ignore
+    }
     if (this.tickTimer >= 0) {
       clearInterval(this.tickTimer);
       this.tickTimer = -1;
@@ -87,6 +96,9 @@ export struct WorkDetailScreen {
   }
 
   private tick(): void {
+    if (this.hasVideo()) {
+      return;
+    }
     if (this.playing) {
       const duration: number = this.duration();
       if (duration > 0 && this.current < duration) {
@@ -115,8 +127,15 @@ export struct WorkDetailScreen {
       createdAt: 0,
       coverIndex: 0,
       caption: { title: '', desc: '', topics: [] },
-      detail: []
+      detail: [],
+      localPath: '',
+      videoUrl: ''
     };
+  }
+
+  private hasVideo(): boolean {
+    const work: Work | undefined = this.work();
+    return work !== undefined && work.localPath.length > 0 && fileSizeOf(work.localPath) > 0;
   }
 
   private duration(): number {
@@ -129,12 +148,24 @@ export struct WorkDetailScreen {
   }
 
   private togglePlay(): void {
-    if (this.ended()) {
-      this.current = 0;
-      this.playing = true;
+    if (this.hasVideo()) {
+      if (this.ended()) {
+        this.videoController.setCurrentTime(0);
+        this.videoController.start();
+        this.current = 0;
+        this.playing = true;
+        return;
+      }
+      if (this.playing) {
+        this.videoController.pause();
+        this.playing = false;
+      } else {
+        this.videoController.start();
+        this.playing = true;
+      }
       return;
     }
-    this.playing = !this.playing;
+    this.store.showToast('成片文件不存在');
   }
 
   private copyValue(field: string, text: string, toast: string): void {
@@ -251,24 +282,54 @@ export struct WorkDetailScreen {
               // Preview player
               Row() {
                 Stack() {
-                  Row()
+                  if (this.hasVideo()) {
+                    Video({
+                      src: 'file://' + this.currentWork().localPath,
+                      controller: this.videoController
+                    })
+                      .width('100%')
+                      .height('100%')
+                      .objectFit(ImageFit.Cover)
+                      .controls(false)
+                      .autoPlay(false)
+                      .loop(false)
+                      .onPrepared((event) => {
+                        this.videoPrepared = true;
+                      })
+                      .onUpdate((event) => {
+                        const seconds = Math.floor(event.time);
+                        if (seconds >= 0 && this.playing) {
+                          this.current = Math.min(this.duration(), seconds);
+                        }
+                      })
+                      .onFinish(() => {
+                        this.playing = false;
+                        this.current = this.duration();
+                      })
+                      .onError(() => {
+                        this.playing = false;
+                        this.videoPrepared = false;
+                      })
+                  } else {
+                    Row()
+                      .width('100%')
+                      .height('100%')
+                      .linearGradient({ angle: 135, colors: coverColors(this.currentWork().coverIndex) })
+
+                    Column() {
+                      Text(this.currentWork().caption.title)
+                        .fontSize(15)
+                        .lineHeight(22)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor('#E6FFFFFF')
+                        .textAlign(TextAlign.Center)
+                        .width('100%')
+                    }
                     .width('100%')
                     .height('100%')
-                    .linearGradient({ angle: 135, colors: coverColors(this.currentWork().coverIndex) })
-
-                  Column() {
-                    Text(this.currentWork().caption.title)
-                      .fontSize(15)
-                      .lineHeight(22)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor('#E6FFFFFF')
-                      .textAlign(TextAlign.Center)
-                      .width('100%')
+                    .padding({ left: 16, right: 16, top: 62 })
+                    .hitTestBehavior(HitTestMode.None)
                   }
-                  .width('100%')
-                  .height('100%')
-                  .padding({ left: 16, right: 16, top: 62 })
-                  .hitTestBehavior(HitTestMode.None)
 
                   if (this.ended()) {
                     Column() {
@@ -381,7 +442,7 @@ export struct WorkDetailScreen {
                 // Action row
                 Row({ space: 8 }) {
                   this.actionButton('download', '保存到相册', () => {
-                    this.store.showToast('已保存到系统相册');
+                    this.saveToAlbum();
                   })
                   this.actionButton('share', '分享', () => {
                     this.shareOpen = true;
@@ -546,7 +607,17 @@ export struct WorkDetailScreen {
                     .padding({ top: 12, bottom: 12 })
                     .onClick(() => {
                       this.shareOpen = false;
-                      this.store.showToast(target.label === '复制链接' ? '链接已复制' : `已分享到「${target.label}」`);
+                      if (target.label === '复制链接') {
+                        const work: Work | undefined = this.work();
+                        if (work === undefined || work.videoUrl.length === 0) {
+                          this.store.showToast('暂无成片链接');
+                        } else {
+                          copyTextToClipboard(work.videoUrl);
+                          this.store.showToast('链接已复制');
+                        }
+                      } else {
+                        this.store.showToast(`已分享到「${target.label}」`);
+                      }
                     })
                   }, (target: ShareTarget) => target.label)
                 }
@@ -575,5 +646,15 @@ export struct WorkDetailScreen {
     .width('100%')
     .height('100%')
     .backgroundColor(Theme.window)
+  }
+
+  private async saveToAlbum(): Promise<void> {
+    const work: Work | undefined = this.work();
+    if (work === undefined || !this.hasVideo()) {
+      this.store.showToast('成片文件不存在');
+      return;
+    }
+    const ok: boolean = await saveVideoToAlbum(work.localPath, work.title);
+    this.store.showToast(ok ? '已保存到系统相册' : '保存失败，请重试');
   }
 }

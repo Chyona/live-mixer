@@ -28,6 +28,8 @@ export interface Source {
   resolution: string;
   createdAt: number;
   coverIndex: number;
+  localPath: string;
+  recordedSec: number;
 }
 
 export interface WorkCaption {
@@ -45,6 +47,8 @@ export interface Work {
   coverIndex: number;
   caption: WorkCaption;
   detail: string[];
+  localPath: string;
+  videoUrl: string;
 }
 
 export interface TaskStage {
@@ -67,6 +71,9 @@ export interface Task {
   workId: string;
   sourceId: string;
   resultCount: number;
+  promptId: string;
+  modelId: string;
+  workIds: string[];
 }
 
 export interface Route {
@@ -84,6 +91,7 @@ export interface ToastItem {
 export interface ClipOptions {
   promptId: string;
   promptName: string;
+  modelId: string;
   modelName: string;
   count: number;
 }
@@ -92,6 +100,7 @@ export interface PromptOption {
   id: string;
   name: string;
   desc: string;
+  content: string;
 }
 
 export interface OralTemplate {
@@ -155,7 +164,9 @@ export function copySource(source: Source): Source {
     durationSec: source.durationSec,
     resolution: source.resolution,
     createdAt: source.createdAt,
-    coverIndex: source.coverIndex
+    coverIndex: source.coverIndex,
+    localPath: source.localPath,
+    recordedSec: source.recordedSec
   };
 }
 
@@ -174,7 +185,10 @@ export function copyTask(task: Task): Task {
     failReason: task.failReason,
     workId: task.workId,
     sourceId: task.sourceId,
-    resultCount: task.resultCount
+    resultCount: task.resultCount,
+    promptId: task.promptId,
+    modelId: task.modelId,
+    workIds: task.workIds.slice()
   };
 }
 
@@ -191,7 +205,9 @@ export function copyWork(work: Work): Work {
       desc: work.caption.desc,
       topics: work.caption.topics.slice()
     },
-    detail: work.detail.slice()
+    detail: work.detail.slice(),
+    localPath: work.localPath,
+    videoUrl: work.videoUrl
   };
 }
 

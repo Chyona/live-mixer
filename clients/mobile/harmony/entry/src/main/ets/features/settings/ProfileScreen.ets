@@ -53,6 +53,22 @@ export struct ProfileScreen {
       this.store.showToast('请输入 API 密钥');
       return;
     }
+    this.verifyAndSaveKey(trimmed);
+  }
+
+  private async verifyAndSaveKey(trimmed: string): Promise<void> {
+    let message = '';
+    try {
+      message = await this.store.verifyApiKey(trimmed);
+    } catch (error) {
+      const err = error as Error;
+      message = '连接失败：' + (err.message !== undefined ? err.message : '网络错误');
+    }
+    if (message.length > 0) {
+      this.keyError = true;
+      this.store.showToast(message);
+      return;
+    }
     this.store.saveApiKey(trimmed);
     this.keyOpen = false;
     this.store.showToast('API 密钥已保存');

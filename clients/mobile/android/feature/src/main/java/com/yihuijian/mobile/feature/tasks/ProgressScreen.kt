@@ -37,6 +37,7 @@ import com.yihuijian.mobile.core.data.MockData
 import com.yihuijian.mobile.core.data.Route
 import com.yihuijian.mobile.core.data.Tab
 import com.yihuijian.mobile.core.data.TaskStatus
+import com.yihuijian.mobile.core.data.TaskType
 import com.yihuijian.mobile.core.data.currentStageLabel
 import com.yihuijian.mobile.core.data.formatClock
 import com.yihuijian.mobile.core.ui.ButtonVariant
@@ -84,10 +85,10 @@ fun ProgressScreen(controller: AppController, taskId: String) {
     val running = task.status == TaskStatus.Running
     val queued = task.status == TaskStatus.Queued
     val failed = task.status == TaskStatus.Failed
-    val remaining = if (running || queued) {
+    val remaining = if ((running || queued) && task.type != TaskType.Clip) {
         max(0, (MockData.taskDurationSec.getValue(task.type) * (1 - task.progress / 100f)).roundToInt())
     } else {
-        0
+        -1
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -197,7 +198,7 @@ fun ProgressScreen(controller: AppController, taskId: String) {
                             }
                             Column(horizontalAlignment = Alignment.End, modifier = Modifier.padding(bottom = 4.dp)) {
                                 Text("已用 ${formatClock(task.elapsed.toInt())}", color = LmColors.Ink3, fontSize = 11.sp, lineHeight = 16.sp, fontFamily = LmMono)
-                                if (running) {
+                                if (running && remaining >= 0) {
                                     Text("预计剩余约 ${formatClock(remaining)}", color = LmColors.Ink3, fontSize = 11.sp, lineHeight = 16.sp, fontFamily = LmMono)
                                 }
                             }

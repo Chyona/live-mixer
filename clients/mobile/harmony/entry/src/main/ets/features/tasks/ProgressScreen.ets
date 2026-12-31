@@ -89,7 +89,10 @@ export struct ProgressScreen {
       failReason: '',
       workId: '',
       sourceId: '',
-      resultCount: 0
+      resultCount: 0,
+      promptId: '',
+      modelId: '',
+      workIds: []
     };
   }
 
@@ -100,6 +103,9 @@ export struct ProgressScreen {
   private remaining(task: Task): number {
     if (task.status !== 'running' && task.status !== 'queued') {
       return 0;
+    }
+    if (task.type === 'clip') {
+      return -1;
     }
     return Math.max(0, TASK_DURATION_SEC[task.type] * (1 - task.progress / 100));
   }
@@ -243,7 +249,7 @@ export struct ProgressScreen {
                           .lineHeight(16)
                           .fontFamily('monospace')
                           .fontColor(Theme.ink3)
-                        if (this.currentTask().status === 'running') {
+                        if (this.currentTask().status === 'running' && this.remaining(this.currentTask()) >= 0) {
                           Text(`预计剩余约 ${formatClock(this.remaining(this.currentTask()))}`)
                             .fontSize(11)
                             .lineHeight(16)

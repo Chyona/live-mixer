@@ -1,5 +1,7 @@
 package com.yihuijian.mobile.feature.exports
 
+import android.content.Intent
+import android.widget.VideoView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,6 +52,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -60,6 +64,7 @@ import com.yihuijian.mobile.core.data.OutputSpec
 import com.yihuijian.mobile.core.data.Route
 import com.yihuijian.mobile.core.data.TaskType
 import com.yihuijian.mobile.core.data.Work
+import com.yihuijian.mobile.core.data.media.MediaTools
 import com.yihuijian.mobile.core.data.formatClock
 import com.yihuijian.mobile.core.data.formatDateTime
 import com.yihuijian.mobile.core.data.formatRelative
@@ -79,7 +84,11 @@ import com.yihuijian.mobile.core.ui.LmMono
 import com.yihuijian.mobile.core.ui.LmNavBar
 import com.yihuijian.mobile.core.ui.LmProgressBar
 import com.yihuijian.mobile.core.ui.SectionHeader
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.roundToInt
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -97,24 +106,30 @@ private val SHARE_TARGETS = listOf(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WorkDetailScreen(controller: AppController, workId: String) {
+    val context = LocalContext.current
     val work = controller.state.works.firstOrNull { it.id == workId }
     val duration = work?.durationSec ?: 0
     var playing by remember { mutableStateOf(false) }
     var current by remember { mutableIntStateOf(0) }
     var shareOpen by remember { mutableStateOf(false) }
+    var videoView by remember { mutableStateOf<VideoView?>(null) }
+    val videoPath = work?.localPath.orEmpty()
+    val hasVideo = videoPath.isNotEmpty() && File(videoPath).exists()
 
-    LaunchedEffect(playing, duration, workId) {
-        if (!playing || duration <= 0) return@LaunchedEffect
+    LaunchedEffect(playing, hasVideo, workId) {
+        if (!playing || !hasVideo) return@LaunchedEffect
         while (isActive) {
-            delay(1000)
-            if (current >= duration) {
-                playing = false
-                break
+            delay(200)
+            val view = videoView ?: break
+            if (view.duration > 0) {
+                current = ((view.currentPosition / 1000.0).roundToInt()).coerceAtMost(duration)
             }
-            current = (current + 1).coerceAtMost(duration)
-            if (current >= duration) {
+            if (view.isPlaying) {
+                continue
+            }
+            if (view.currentPosition >= view.duration && view.duration > 0) {
                 playing = false
-                break
+                current = duration
             }
         }
     }
@@ -143,12 +158,25 @@ fun WorkDetailScreen(controller: AppController, workId: String) {
     }
 
     fun togglePlay() {
+        val view = videoView
+        if (view == null || !hasVideo) {
+            controller.showToast("成片文件不存在")
+            return
+        }
         if (ended) {
+            view.seekTo(0)
+            view.start()
             current = 0
             playing = true
             return
         }
-        playing = !playing
+        if (playing) {
+            view.pause()
+            playing = false
+        } else {
+            view.start()
+            playing = true
+        }
     }
 
     val recreate = when (work.kind) {
@@ -189,15 +217,33 @@ fun WorkDetailScreen(controller: AppController, workId: String) {
                         .clip(RoundedCornerShape(16.dp))
                         .border(1.dp, LmColors.Line, RoundedCornerShape(16.dp)),
                 ) {
-                    Text(
-                        copy.title,
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.align(Alignment.TopCenter).padding(start = 16.dp, end = 16.dp, top = 62.dp),
-                    )
+                    if (hasVideo) {
+                        AndroidView(
+                            modifier = Modifier.matchParentSize(),
+                            factory = { ctx ->
+                                VideoView(ctx).apply {
+                                    setVideoPath(videoPath)
+                                    setOnPreparedListener { player ->
+                                        player.isLooping = false
+                                    }
+                                    setOnCompletionListener {
+                                        playing = false
+                                        current = duration
+                                    }
+                                }.also { videoView = it }
+                            },
+                        )
+                    } else {
+                        Text(
+                            copy.title,
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.align(Alignment.TopCenter).padding(start = 16.dp, end = 16.dp, top = 62.dp),
+                        )
+                    }
                     if (ended) {
                         Text(
                             "点击重播",
@@ -269,7 +315,17 @@ fun WorkDetailScreen(controller: AppController, workId: String) {
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DetailAction(Icons.Default.Download, "保存到相册", Modifier.weight(1f)) {
-                        controller.showToast("已保存到系统相册")
+                        if (!hasVideo) {
+                            controller.showToast("成片文件不存在")
+                        } else {
+                            scope.launch {
+                                val fileName = "宜慧剪_" + work.id.replace(Regex("[^A-Za-z0-9_-]"), "_") + ".mp4"
+                                val ok = withContext(Dispatchers.IO) {
+                                    MediaTools.saveVideoToAlbum(context, File(work.localPath), fileName)
+                                }
+                                controller.showToast(if (ok) "已保存到系统相册" else "保存失败，请检查存储权限")
+                            }
+                        }
                     }
                     DetailAction(Icons.Default.Share, "分享", Modifier.weight(1f)) { shareOpen = true }
                     DetailAction(Icons.Default.ContentCopy, "复制发布文案", Modifier.weight(1f)) { copyAll() }
@@ -358,7 +414,23 @@ fun WorkDetailScreen(controller: AppController, workId: String) {
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable {
                                     shareOpen = false
-                                    controller.showToast(if (target.label == "复制链接") "链接已复制" else "已分享到「${target.label}」")
+                                    if (target.label == "复制链接") {
+                                        writeClipboard(work.videoUrl.ifEmpty { work.caption.title })
+                                        controller.showToast(if (work.videoUrl.isNotEmpty()) "链接已复制" else "暂无成片链接")
+                                    } else {
+                                        val shareText = buildString {
+                                            append(work.caption.title)
+                                            if (work.caption.desc.isNotBlank()) append("\n").append(work.caption.desc)
+                                            if (work.videoUrl.isNotBlank()) append("\n").append(work.videoUrl)
+                                        }
+                                        runCatching {
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_TEXT, shareText)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "分享到"))
+                                        }
+                                    }
                                 }
                                 .padding(vertical = 12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,

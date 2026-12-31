@@ -49,6 +49,14 @@ export function formatClock(totalSec: number): string {
   return `${pad2(m)}:${pad2(s)}`;
 }
 
+export function formatHms(totalSec: number): string {
+  const safe: number = Math.max(0, Math.floor(totalSec));
+  const h: number = Math.floor(safe / 3600);
+  const m: number = Math.floor((safe % 3600) / 60);
+  const sec: number = safe % 60;
+  return `${pad2(h)}:${pad2(m)}:${pad2(sec)}`;
+}
+
 export function formatRelative(ts: number): string {
   const diff: number = Math.max(0, Date.now() - ts);
   const minutes: number = Math.floor(diff / 60000);
