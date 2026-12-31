@@ -157,12 +157,31 @@ class ChatPayload {
   model: string = '';
   messages: ChatMessage[] = [];
   temperature: number = 0.2;
-  max_tokens: number = 4000;
   stream: boolean = false;
+  max_tokens?: number;
 
   constructor(model: string, messages: ChatMessage[]) {
     this.model = model;
     this.messages = messages;
+  }
+}
+
+class ChatCompletionSnapshot {
+  content: string = '';
+  reasoning: string = '';
+  finishReason: string = '';
+  promptTokens: number = 0;
+  completionTokens: number = 0;
+  totalTokens: number = 0;
+
+  constructor(content: string, reasoning: string, finishReason: string,
+              promptTokens: number, completionTokens: number, totalTokens: number) {
+    this.content = content;
+    this.reasoning = reasoning;
+    this.finishReason = finishReason;
+    this.promptTokens = promptTokens;
+    this.completionTokens = completionTokens;
+    this.totalTokens = totalTokens;
   }
 }
 
@@ -175,6 +194,15 @@ const OUTPUT_FORMAT: string = '## 输出格式\n' +
   '  - topics：短视频话题字符串数组，共 2～6 个；每个话题 2～12 个汉字，不要带 # 号。\n' +
   '- 标题、介绍与话题须依据选中句段撰写，不得编造 ASR 未出现的事实。\n' +
   '- 示例：{"indices":[2,5,9,13],"title":"利率上行的真相","description":"用公开数据拆解本轮加息如何影响资产价格与配置思路。","topics":["宏观经济","利率周期","资产配置"]}';
+
+// 选片请求默认不传 max_tokens，让模型/网关使用自身的默认输出上限；
+// 若上游仍以 finish_reason=length 截断（例如思考模型思考过长），
+// 再用这个显式上限兜底重试一次，避免完全无界地重试与生成。
+const SELECTION_FALLBACK_MAX_TOKENS: number = 16000;
+const MAX_SELECTION_ATTEMPTS: number = 3;
+const SELECTION_TRUNCATION_ERROR: string =
+  '模型输出达到长度上限（finishReason=length），未生成完整选片结果，请换用其他模型或减少选片段数后重试。';
+const SELECTION_TRUNCATION_RETRY_STATUS: string = '模型思考内容过长，正在扩大输出上限重试…';
 
 function trimBase(baseUrl: string): string {
   let value = baseUrl.trim();
@@ -380,39 +408,58 @@ export async function selectProject(key: string, modelId: string, systemPrompt: 
   const headers = new Map<string, string>();
   headers.set('Authorization', 'Bearer ' + key);
   let lastError = '';
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // 0 表示不传 max_tokens（使用上游默认上限）；>0 为截断兜底时的显式上限。
+  let explicitMaxTokens = 0;
+  let truncationFallbackUsed = false;
+  for (let attempt = 0; attempt < MAX_SELECTION_ATTEMPTS; attempt++) {
     if (cancel !== null) {
       cancel.throwIfCancelled();
     }
+    if (explicitMaxTokens > 0) {
+      payload.max_tokens = explicitMaxTokens;
+    }
     const response = await httpPostJson(url, payload as Object, headers, 5 * 60 * 1000, 4 * 1024 * 1024);
     if (response.ok()) {
-      let content = '';
-      const json = parseJsonObject(response.text());
-      if (json !== null) {
-        const choices = getArray(json, 'choices');
-        if (choices !== null && choices.length > 0) {
-          const first = asRecordValue(choices[0]);
-          if (first !== null) {
-            const message = getObject(first, 'message');
-            if (message !== null) {
-              content = contentText(message['content']).trim();
-            }
-            if (content.length === 0) {
-              const delta = getObject(first, 'delta');
-              if (delta !== null) {
-                content = contentText(delta['content']).trim();
-              }
-            }
-          }
-        }
-      }
-      if (content.length === 0 && response.text().trim().startsWith('data:')) {
-        content = parseSse(response.text()).trim();
-      }
+      const snapshot = parseChatCompletion(response.text());
+      const bodyBytes = response.buffer.byteLength;
+      const truncated = snapshot.finishReason.toLowerCase() === 'length';
+      const content = snapshot.content.trim();
+      const maxTokensLabel = explicitMaxTokens > 0 ? '' + explicitMaxTokens : 'default';
       if (content.length === 0) {
-        throw new GatewayError('LLM 未返回最终选片结果。');
+        logSelectionDiagnostics('empty content', modelId, attempt, response.code, snapshot,
+          'maxTokens=' + maxTokensLabel + ' bodyBytes=' + bodyBytes);
+        if (truncated && !truncationFallbackUsed && attempt + 1 < MAX_SELECTION_ATTEMPTS) {
+          truncationFallbackUsed = true;
+          explicitMaxTokens = SELECTION_FALLBACK_MAX_TOKENS;
+          onStatus(SELECTION_TRUNCATION_RETRY_STATUS);
+          logSelectionDiagnostics('selection truncated', modelId, attempt, response.code, snapshot,
+            'maxTokens=' + maxTokensLabel + ' bodyBytes=' + bodyBytes + '; retrying with maxTokens=' + SELECTION_FALLBACK_MAX_TOKENS);
+          continue;
+        }
+        throw new GatewayError(truncated ? SELECTION_TRUNCATION_ERROR : 'LLM 未返回最终选片结果。');
       }
-      return parseSelection(content);
+      try {
+        return parseSelection(content);
+      } catch (parseError) {
+        let parseMessage = '';
+        if (parseError instanceof Error) {
+          parseMessage = (parseError as Error).message;
+        }
+        logSelectionDiagnostics('unparsable response', modelId, attempt, response.code, snapshot,
+          'maxTokens=' + maxTokensLabel + ' bodyBytes=' + bodyBytes + ' parseError=' + parseMessage.slice(0, 160));
+        if (truncated && !truncationFallbackUsed && attempt + 1 < MAX_SELECTION_ATTEMPTS) {
+          truncationFallbackUsed = true;
+          explicitMaxTokens = SELECTION_FALLBACK_MAX_TOKENS;
+          onStatus(SELECTION_TRUNCATION_RETRY_STATUS);
+          logSelectionDiagnostics('selection truncated', modelId, attempt, response.code, snapshot,
+            'maxTokens=' + maxTokensLabel + ' bodyBytes=' + bodyBytes + '; retrying with maxTokens=' + SELECTION_FALLBACK_MAX_TOKENS);
+          continue;
+        }
+        if (truncated) {
+          throw new GatewayError(SELECTION_TRUNCATION_ERROR);
+        }
+        throw parseError;
+      }
     }
     lastError = 'LLM 请求失败：' + httpErrorMessage(response);
     const overloaded = response.code === 429 || (response.code >= 500 && response.code < 600);
@@ -437,8 +484,94 @@ export async function selectProject(key: string, modelId: string, systemPrompt: 
   throw new GatewayError(lastError.length > 0 ? lastError : 'LLM 请求失败。');
 }
 
-function parseSse(body: string): string {
+function logSelectionDiagnostics(kind: string, modelId: string, attempt: number, code: number,
+                                 snapshot: ChatCompletionSnapshot, extra: string = ''): void {
+  const finishReason = snapshot.finishReason.length > 0 ? snapshot.finishReason : '-';
+  let message = '[LiveMix][LLM] selection ' + kind + ': model=' + modelId +
+    ' attempt=' + (attempt + 1) + '/' + MAX_SELECTION_ATTEMPTS +
+    ' http=' + code +
+    ' finishReason=' + finishReason +
+    ' contentChars=' + snapshot.content.length +
+    ' reasoningChars=' + snapshot.reasoning.length +
+    ' promptTokens=' + snapshot.promptTokens +
+    ' completionTokens=' + snapshot.completionTokens +
+    ' totalTokens=' + snapshot.totalTokens;
+  if (extra.length > 0) {
+    message += ' ' + extra;
+  }
+  console.warn(message);
+}
+
+function reasoningText(obj: Record<string, Object>): string {
+  const primary = contentText(obj['reasoning_content']);
+  return primary.length > 0 ? primary : contentText(obj['reasoning']);
+}
+
+function parseChatCompletion(body: string): ChatCompletionSnapshot {
   let content = '';
+  let reasoning = '';
+  let finishReason = '';
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
+  const json = parseJsonObject(body);
+  if (json !== null) {
+    const choices = getArray(json, 'choices');
+    if (choices !== null && choices.length > 0) {
+      const first = asRecordValue(choices[0]);
+      if (first !== null) {
+        finishReason = getString(first, 'finish_reason').trim();
+        const message = getObject(first, 'message');
+        if (message !== null) {
+          content = contentText(message['content']);
+          reasoning = reasoningText(message);
+        }
+        if (content.trim().length === 0) {
+          const delta = getObject(first, 'delta');
+          if (delta !== null) {
+            content = contentText(delta['content']);
+            if (reasoning.length === 0) {
+              reasoning = reasoningText(delta);
+            }
+          }
+        }
+      }
+    }
+    const usage = getObject(json, 'usage');
+    if (usage !== null) {
+      promptTokens = getNumber(usage, 'prompt_tokens');
+      completionTokens = getNumber(usage, 'completion_tokens');
+      totalTokens = getNumber(usage, 'total_tokens');
+    }
+  }
+  if (content.trim().length === 0) {
+    const sse = parseChatSse(body);
+    if (sse.content.length > 0 || sse.finishReason.length > 0) {
+      content = sse.content;
+      if (reasoning.length === 0) {
+        reasoning = sse.reasoning;
+      }
+      if (sse.finishReason.length > 0) {
+        finishReason = sse.finishReason;
+      }
+      if (totalTokens === 0) {
+        promptTokens = sse.promptTokens;
+        completionTokens = sse.completionTokens;
+        totalTokens = sse.totalTokens;
+      }
+    }
+  }
+  return new ChatCompletionSnapshot(content.trim(), reasoning, finishReason,
+    promptTokens, completionTokens, totalTokens);
+}
+
+function parseChatSse(body: string): ChatCompletionSnapshot {
+  let content = '';
+  let reasoning = '';
+  let finishReason = '';
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
   const lines = body.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -454,19 +587,33 @@ function parseSse(body: string): string {
       continue;
     }
     const choices = getArray(obj, 'choices');
-    if (choices === null || choices.length === 0) {
-      continue;
+    if (choices !== null && choices.length > 0) {
+      const first = asRecordValue(choices[0]);
+      if (first !== null) {
+        const reason = getString(first, 'finish_reason').trim();
+        if (reason.length > 0) {
+          finishReason = reason;
+        }
+        const delta = getObject(first, 'delta');
+        if (delta !== null) {
+          content += contentText(delta['content']);
+          reasoning += reasoningText(delta);
+        }
+        const message = getObject(first, 'message');
+        if (message !== null) {
+          content += contentText(message['content']);
+          reasoning += reasoningText(message);
+        }
+      }
     }
-    const first = asRecordValue(choices[0]);
-    if (first === null) {
-      continue;
-    }
-    const delta = getObject(first, 'delta');
-    if (delta !== null) {
-      content += contentText(delta['content']);
+    const usage = getObject(obj, 'usage');
+    if (usage !== null) {
+      promptTokens = getNumber(usage, 'prompt_tokens');
+      completionTokens = getNumber(usage, 'completion_tokens');
+      totalTokens = getNumber(usage, 'total_tokens');
     }
   }
-  return content;
+  return new ChatCompletionSnapshot(content, reasoning, finishReason, promptTokens, completionTokens, totalTokens);
 }
 
 function stripMarkdownFence(content: string): string {

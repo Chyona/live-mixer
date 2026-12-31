@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 struct AsrWord {
     let text: String
@@ -194,6 +195,24 @@ enum GatewayClient {
         }
     }
 
+    // 选片请求默认不传 max_tokens，让模型/网关使用自身的默认输出上限；
+    // 若上游仍以 finish_reason=length 截断（例如思考模型思考过长），
+    // 再用这个显式上限兜底重试一次，避免完全无界地重试与生成。
+    private static let selectionFallbackMaxTokens = 16000
+    private static let maxSelectionAttempts = 3
+
+    static let selectionTruncationError = "模型输出达到长度上限（finishReason=length），未生成完整选片结果，请换用其他模型或减少选片段数后重试。"
+    static let selectionTruncationRetryStatus = "模型思考内容过长，正在扩大输出上限重试…"
+
+    struct ChatCompletionSnapshot {
+        let content: String
+        let reasoning: String
+        let finishReason: String
+        let promptTokens: Int
+        let completionTokens: Int
+        let totalTokens: Int
+    }
+
     static func selectProject(
         key: String,
         modelId: String,
@@ -209,36 +228,83 @@ enum GatewayClient {
             messages.append(["role": "system", "content": systemPrompt])
         }
         messages.append(["role": "user", "content": buildUserPrompt(segments: segments, strictJson: strictJson)])
-        let payload: [String: Any] = [
-            "model": modelId,
-            "messages": messages,
-            "temperature": 0.2,
-            "max_tokens": 4000,
-            "stream": false
-        ]
         var lastError = ""
-        for attempt in 0..<3 {
+        // 0 表示不传 max_tokens（使用上游默认上限）；>0 为截断兜底时的显式上限。
+        var explicitMaxTokens = 0
+        var truncationFallbackUsed = false
+        for attempt in 0..<maxSelectionAttempts {
             if Task.isCancelled { throw CancellationError() }
+            var payload: [String: Any] = [
+                "model": modelId,
+                "messages": messages,
+                "temperature": 0.2,
+                "stream": false
+            ]
+            if explicitMaxTokens > 0 {
+                payload["max_tokens"] = explicitMaxTokens
+            }
             let response = await HTTP.postJson(url: url, payload: payload, bearer: key, timeout: 5 * 60)
             if response.ok {
-                var content = ""
-                if let json = response.jsonObject() {
-                    if let choices = json["choices"] as? [[String: Any]], let first = choices.first {
-                        if let message = first["message"] as? [String: Any] {
-                            content = contentText(message["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
-                        if content.isEmpty, let delta = first["delta"] as? [String: Any] {
-                            content = contentText(delta["content"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
-                    }
-                }
-                if content.isEmpty && response.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("data:") {
-                    content = parseSSE(response.text).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
+                let snapshot = parseChatCompletion(response.text)
+                let bodyBytes = response.data.count
+                let truncated = snapshot.finishReason.caseInsensitiveCompare("length") == .orderedSame
+                let content = snapshot.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let maxTokensLabel = explicitMaxTokens > 0 ? String(explicitMaxTokens) : "default"
                 if content.isEmpty {
-                    throw LlmError("LLM 未返回最终选片结果。")
+                    logSelectionDiagnostics(
+                        "empty content",
+                        modelId: modelId,
+                        attempt: attempt,
+                        status: response.status,
+                        snapshot: snapshot,
+                        extra: "maxTokens=\(maxTokensLabel) bodyBytes=\(bodyBytes)"
+                    )
+                    if truncated && !truncationFallbackUsed && attempt + 1 < maxSelectionAttempts {
+                        truncationFallbackUsed = true
+                        explicitMaxTokens = selectionFallbackMaxTokens
+                        onStatus(selectionTruncationRetryStatus)
+                        logSelectionDiagnostics(
+                            "selection truncated",
+                            modelId: modelId,
+                            attempt: attempt,
+                            status: response.status,
+                            snapshot: snapshot,
+                            extra: "maxTokens=\(maxTokensLabel) bodyBytes=\(bodyBytes); retrying with maxTokens=\(selectionFallbackMaxTokens)"
+                        )
+                        continue
+                    }
+                    throw LlmError(truncated ? selectionTruncationError : "LLM 未返回最终选片结果。")
                 }
-                return try parseSelection(content)
+                do {
+                    return try parseSelection(content)
+                } catch let parseError as LlmParseError {
+                    logSelectionDiagnostics(
+                        "unparsable response",
+                        modelId: modelId,
+                        attempt: attempt,
+                        status: response.status,
+                        snapshot: snapshot,
+                        extra: "maxTokens=\(maxTokensLabel) bodyBytes=\(bodyBytes) parseError=\(parseError.localizedDescription.prefix(160))"
+                    )
+                    if truncated && !truncationFallbackUsed && attempt + 1 < maxSelectionAttempts {
+                        truncationFallbackUsed = true
+                        explicitMaxTokens = selectionFallbackMaxTokens
+                        onStatus(selectionTruncationRetryStatus)
+                        logSelectionDiagnostics(
+                            "selection truncated",
+                            modelId: modelId,
+                            attempt: attempt,
+                            status: response.status,
+                            snapshot: snapshot,
+                            extra: "maxTokens=\(maxTokensLabel) bodyBytes=\(bodyBytes); retrying with maxTokens=\(selectionFallbackMaxTokens)"
+                        )
+                        continue
+                    }
+                    if truncated {
+                        throw LlmError(selectionTruncationError)
+                    }
+                    throw parseError
+                }
             }
             lastError = "LLM 请求失败：\(HTTP.errorMessage(response))"
             let overloaded = response.status == 429 || (response.status >= 500 && response.status < 600)
@@ -265,6 +331,126 @@ enum GatewayClient {
         throw LlmError(lastError.isEmpty ? "LLM 请求失败。" : lastError)
     }
 
+    private static func logSelectionDiagnostics(
+        _ kind: String,
+        modelId: String,
+        attempt: Int,
+        status: Int,
+        snapshot: ChatCompletionSnapshot,
+        extra: String = ""
+    ) {
+        var message = "[LiveMix][LLM] selection \(kind): model=\(modelId) attempt=\(attempt + 1)/\(maxSelectionAttempts)"
+        message += " http=\(status) finishReason=\(snapshot.finishReason.isEmpty ? "-" : snapshot.finishReason)"
+        message += " contentChars=\(snapshot.content.count) reasoningChars=\(snapshot.reasoning.count)"
+        message += " promptTokens=\(snapshot.promptTokens) completionTokens=\(snapshot.completionTokens) totalTokens=\(snapshot.totalTokens)"
+        if !extra.isEmpty { message += " \(extra)" }
+        NSLog("%@", message)
+    }
+
+    private static func intValue(_ value: Any?) -> Int {
+        if let intValue = value as? Int { return intValue }
+        if let number = value as? NSNumber { return number.intValue }
+        if let text = value as? String { return Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0 }
+        return 0
+    }
+
+    private static func reasoningText(_ object: [String: Any]) -> String {
+        let primary = contentText(object["reasoning_content"])
+        return primary.isEmpty ? contentText(object["reasoning"]) : primary
+    }
+
+    static func parseChatCompletion(_ body: String) -> ChatCompletionSnapshot {
+        var content = ""
+        var reasoning = ""
+        var finishReason = ""
+        var promptTokens = 0
+        var completionTokens = 0
+        var totalTokens = 0
+        if let data = body.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let choices = json["choices"] as? [[String: Any]], let first = choices.first {
+                finishReason = (first["finish_reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if let message = first["message"] as? [String: Any] {
+                    content = contentText(message["content"])
+                    reasoning = reasoningText(message)
+                }
+                if content.isEmpty, let delta = first["delta"] as? [String: Any] {
+                    content = contentText(delta["content"])
+                    if reasoning.isEmpty { reasoning = reasoningText(delta) }
+                }
+            }
+            if let usage = json["usage"] as? [String: Any] {
+                promptTokens = intValue(usage["prompt_tokens"])
+                completionTokens = intValue(usage["completion_tokens"])
+                totalTokens = intValue(usage["total_tokens"])
+            }
+        }
+        if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let sse = parseChatSse(body)
+            if !sse.content.isEmpty || !sse.finishReason.isEmpty {
+                content = sse.content
+                if reasoning.isEmpty { reasoning = sse.reasoning }
+                if !sse.finishReason.isEmpty { finishReason = sse.finishReason }
+                if totalTokens == 0 {
+                    promptTokens = sse.promptTokens
+                    completionTokens = sse.completionTokens
+                    totalTokens = sse.totalTokens
+                }
+            }
+        }
+        return ChatCompletionSnapshot(
+            content: content.trimmingCharacters(in: .whitespacesAndNewlines),
+            reasoning: reasoning,
+            finishReason: finishReason,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            totalTokens: totalTokens
+        )
+    }
+
+    private static func parseChatSse(_ body: String) -> ChatCompletionSnapshot {
+        var content = ""
+        var reasoning = ""
+        var finishReason = ""
+        var promptTokens = 0
+        var completionTokens = 0
+        var totalTokens = 0
+        for rawLine in body.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("data:") else { continue }
+            let data = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+            if data.isEmpty || data == "[DONE]" { continue }
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any] else { continue }
+            if let choices = obj["choices"] as? [[String: Any]], let first = choices.first {
+                let reason = (first["finish_reason"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reason.isEmpty { finishReason = reason }
+                if let delta = first["delta"] as? [String: Any] {
+                    content += contentText(delta["content"])
+                    let piece = reasoningText(delta)
+                    if !piece.isEmpty { reasoning += piece }
+                }
+                if let message = first["message"] as? [String: Any] {
+                    content += contentText(message["content"])
+                    let piece = reasoningText(message)
+                    if !piece.isEmpty { reasoning += piece }
+                }
+            }
+            if let usage = obj["usage"] as? [String: Any] {
+                promptTokens = intValue(usage["prompt_tokens"])
+                completionTokens = intValue(usage["completion_tokens"])
+                totalTokens = intValue(usage["total_tokens"])
+            }
+        }
+        return ChatCompletionSnapshot(
+            content: content,
+            reasoning: reasoning,
+            finishReason: finishReason,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            totalTokens: totalTokens
+        )
+    }
+
     private static func contentText(_ value: Any?) -> String {
         if let text = value as? String { return text }
         if let parts = value as? [[String: Any]] {
@@ -274,22 +460,6 @@ enum GatewayClient {
             return part["text"] as? String ?? ""
         }
         return ""
-    }
-
-    private static func parseSSE(_ body: String) -> String {
-        var content = ""
-        for rawLine in body.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.hasPrefix("data:") else { continue }
-            let data = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
-            if data.isEmpty || data == "[DONE]" { continue }
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]],
-                  let first = choices.first,
-                  let delta = first["delta"] as? [String: Any] else { continue }
-            content += contentText(delta["content"])
-        }
-        return content
     }
 
     private static func buildUserPrompt(segments: [Utterance], strictJson: Bool) -> String {
@@ -361,7 +531,10 @@ enum GatewayClient {
         guard let array = value as? [Any] else { return [] }
         var result: [Int] = []
         for item in array {
-            if let number = item as? NSNumber, !(item is Bool) {
+            if let number = item as? NSNumber {
+                // JSONSerialization 的布尔值与 NSNumber 0/1 桥接后 "is Bool" 都会成立，
+                // 必须用 CFTypeID 区分，否则索引 0 / 1 会被误判为布尔值丢弃。
+                if CFGetTypeID(number) == CFBooleanGetTypeID() { continue }
                 result.append(number.intValue)
             } else if let text = item as? String, let parsed = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 result.append(parsed)
