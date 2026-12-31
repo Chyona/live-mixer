@@ -47,6 +47,13 @@ cd ios
 xcodebuild -project LiveMix.xcodeproj -scheme LiveMix -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' build
 ```
 
+本地模拟器运行最新代码（自动选择 iPhone 模拟器并打开模拟器界面、编译、安装并启动；加 `--test` 先跑单元测试，`--device "iPhone 18 Pro"` 指定设备）：
+
+```bash
+cd ios
+./scripts/run-simulator.sh --test
+```
+
 ### HarmonyOS
 
 使用 DevEco Studio 打开 `harmony/`，同步依赖后运行 `entry` 模块。
