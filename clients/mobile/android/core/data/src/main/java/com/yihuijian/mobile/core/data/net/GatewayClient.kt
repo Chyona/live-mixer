@@ -1,5 +1,6 @@
 package com.yihuijian.mobile.core.data.net
 
+import android.util.Log
 import com.yihuijian.mobile.core.data.Api
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -82,6 +83,24 @@ object GatewayClient {
     private const val ASR_SUBMIT_TIMEOUT_MS = 6 * 60 * 1000
     private const val ASR_POLL_TIMEOUT_MS = 60 * 1000
     private const val ASR_MAX_WAIT_MS = 60 * 60 * 1000
+
+    // 选片请求默认不传 max_tokens，让模型/网关使用自身的默认输出上限；
+    // 若上游仍以 finish_reason=length 截断（例如思考模型思考过长），
+    // 再用这个显式上限兜底重试一次，避免完全无界地重试与生成。
+    private const val SELECTION_FALLBACK_MAX_TOKENS = 16000
+    private const val MAX_SELECTION_ATTEMPTS = 3
+    private const val SELECTION_TRUNCATION_ERROR =
+        "模型输出达到长度上限（finishReason=length），未生成完整选片结果，请换用其他模型或减少选片段数后重试。"
+    private const val SELECTION_TRUNCATION_RETRY_STATUS = "模型思考内容过长，正在扩大输出上限重试…"
+
+    private data class ChatCompletionSnapshot(
+        val content: String,
+        val reasoning: String,
+        val finishReason: String,
+        val promptTokens: Int,
+        val completionTokens: Int,
+        val totalTokens: Int,
+    )
 
     private const val OUTPUT_FORMAT =
         "## 输出格式\n" +
@@ -233,16 +252,21 @@ object GatewayClient {
         messages.put(
             JSONObject().put("role", "user").put("content", buildUserPrompt(segments, strictJson)),
         )
-        val payload = JSONObject()
-            .put("model", modelId)
-            .put("messages", messages)
-            .put("temperature", 0.2)
-            .put("max_tokens", 4000)
-            .put("stream", false)
 
         var lastError = ""
-        for (attempt in 0 until 3) {
+        // 0 表示不传 max_tokens（使用上游默认上限）；>0 为截断兜底时的显式上限。
+        var explicitMaxTokens = 0
+        var truncationFallbackUsed = false
+        for (attempt in 0 until MAX_SELECTION_ATTEMPTS) {
             cancel?.throwIfCancelled()
+            val payload = JSONObject()
+                .put("model", modelId)
+                .put("messages", messages)
+                .put("temperature", 0.2)
+                .put("stream", false)
+            if (explicitMaxTokens > 0) {
+                payload.put("max_tokens", explicitMaxTokens)
+            }
             val response = withContext(Dispatchers.IO) {
                 Http.postJson(
                     url = url,
@@ -254,30 +278,53 @@ object GatewayClient {
                     maxBytes = 4 * 1024 * 1024,
                 )
             }
-            var content = ""
-            var reasoning = ""
             if (response.ok) {
-                val json = response.json()
-                if (json != null) {
-                    val choice = json.optJSONArray("choices")?.optJSONObject(0)
-                    val message = choice?.optJSONObject("message")
-                    content = contentText(message?.opt("content")).trim()
-                    reasoning = contentText(message?.opt("reasoning_content"))
-                    if (reasoning.isEmpty()) reasoning = contentText(message?.opt("reasoning"))
-                    if (content.isEmpty()) {
-                        val delta = choice?.optJSONObject("delta")
-                        content = contentText(delta?.opt("content")).trim()
-                    }
-                }
-                if (content.isEmpty() && response.text().trimStart().startsWith("data:")) {
-                    val parsed = parseSse(response.text())
-                    content = parsed.first.trim()
-                    reasoning = parsed.second
-                }
+                val snapshot = parseChatCompletion(response.text())
+                val bodyBytes = response.body.size
+                val truncated = snapshot.finishReason.equals("length", ignoreCase = true)
+                val content = snapshot.content.trim()
+                val maxTokensLabel = if (explicitMaxTokens > 0) explicitMaxTokens.toString() else "default"
                 if (content.isEmpty()) {
-                    throw LlmException("LLM 未返回最终选片结果。")
+                    logSelectionDiagnostics(
+                        "empty content", modelId, attempt, response.code, snapshot,
+                        "maxTokens=$maxTokensLabel bodyBytes=$bodyBytes",
+                    )
+                    if (truncated && !truncationFallbackUsed && attempt + 1 < MAX_SELECTION_ATTEMPTS) {
+                        truncationFallbackUsed = true
+                        explicitMaxTokens = SELECTION_FALLBACK_MAX_TOKENS
+                        onStatus(SELECTION_TRUNCATION_RETRY_STATUS)
+                        logSelectionDiagnostics(
+                            "selection truncated", modelId, attempt, response.code, snapshot,
+                            "maxTokens=$maxTokensLabel bodyBytes=$bodyBytes; retrying with maxTokens=$SELECTION_FALLBACK_MAX_TOKENS",
+                        )
+                        continue
+                    }
+                    throw LlmException(
+                        if (truncated) SELECTION_TRUNCATION_ERROR else "LLM 未返回最终选片结果。",
+                    )
                 }
-                return parseSelection(content)
+                try {
+                    return parseSelection(content)
+                } catch (parseError: LlmParseException) {
+                    logSelectionDiagnostics(
+                        "unparsable response", modelId, attempt, response.code, snapshot,
+                        "maxTokens=$maxTokensLabel bodyBytes=$bodyBytes parseError=${parseError.message.orEmpty().take(160)}",
+                    )
+                    if (truncated && !truncationFallbackUsed && attempt + 1 < MAX_SELECTION_ATTEMPTS) {
+                        truncationFallbackUsed = true
+                        explicitMaxTokens = SELECTION_FALLBACK_MAX_TOKENS
+                        onStatus(SELECTION_TRUNCATION_RETRY_STATUS)
+                        logSelectionDiagnostics(
+                            "selection truncated", modelId, attempt, response.code, snapshot,
+                            "maxTokens=$maxTokensLabel bodyBytes=$bodyBytes; retrying with maxTokens=$SELECTION_FALLBACK_MAX_TOKENS",
+                        )
+                        continue
+                    }
+                    if (truncated) {
+                        throw LlmException(SELECTION_TRUNCATION_ERROR)
+                    }
+                    throw parseError
+                }
             }
             lastError = "LLM 请求失败：${errorMessage(response)}"
             val overloaded = response.code == 429 || response.code in 500..599
@@ -302,6 +349,129 @@ object GatewayClient {
         throw LlmException(lastError.ifEmpty { "LLM 请求失败。" })
     }
 
+    private fun logSelectionDiagnostics(
+        kind: String,
+        modelId: String,
+        attempt: Int,
+        code: Int,
+        snapshot: ChatCompletionSnapshot,
+        extra: String = "",
+    ) {
+        val finishReason = snapshot.finishReason.ifEmpty { "-" }
+        var message = "[LiveMix][LLM] selection $kind: model=$modelId attempt=${attempt + 1}/$MAX_SELECTION_ATTEMPTS"
+        message += " http=$code finishReason=$finishReason"
+        message += " contentChars=${snapshot.content.length} reasoningChars=${snapshot.reasoning.length}"
+        message += " promptTokens=${snapshot.promptTokens} completionTokens=${snapshot.completionTokens} totalTokens=${snapshot.totalTokens}"
+        if (extra.isNotEmpty()) message += " $extra"
+        Log.w("LiveMixLlm", message)
+    }
+
+    private fun reasoningText(obj: JSONObject): String {
+        val primary = contentText(obj.opt("reasoning_content"))
+        return primary.ifEmpty { contentText(obj.opt("reasoning")) }
+    }
+
+    private fun parseChatCompletion(body: String): ChatCompletionSnapshot {
+        var content = ""
+        var reasoning = ""
+        var finishReason = ""
+        var promptTokens = 0
+        var completionTokens = 0
+        var totalTokens = 0
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        if (json != null) {
+            val choice = json.optJSONArray("choices")?.optJSONObject(0)
+            if (choice != null) {
+                val rawFinish = choice.opt("finish_reason")
+                finishReason = if (rawFinish is String) rawFinish.trim() else ""
+                val message = choice.optJSONObject("message")
+                if (message != null) {
+                    content = contentText(message.opt("content"))
+                    reasoning = reasoningText(message)
+                }
+                if (content.isEmpty()) {
+                    val delta = choice.optJSONObject("delta")
+                    if (delta != null) {
+                        content = contentText(delta.opt("content"))
+                        if (reasoning.isEmpty()) reasoning = reasoningText(delta)
+                    }
+                }
+            }
+            val usage = json.optJSONObject("usage")
+            if (usage != null) {
+                promptTokens = usage.optInt("prompt_tokens")
+                completionTokens = usage.optInt("completion_tokens")
+                totalTokens = usage.optInt("total_tokens")
+            }
+        }
+        if (content.trim().isEmpty()) {
+            val sse = parseChatSse(body)
+            if (sse.content.isNotEmpty() || sse.finishReason.isNotEmpty()) {
+                content = sse.content
+                if (reasoning.isEmpty()) reasoning = sse.reasoning
+                if (sse.finishReason.isNotEmpty()) finishReason = sse.finishReason
+                if (totalTokens == 0) {
+                    promptTokens = sse.promptTokens
+                    completionTokens = sse.completionTokens
+                    totalTokens = sse.totalTokens
+                }
+            }
+        }
+        return ChatCompletionSnapshot(
+            content = content.trim(),
+            reasoning = reasoning,
+            finishReason = finishReason,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            totalTokens = totalTokens,
+        )
+    }
+
+    private fun parseChatSse(body: String): ChatCompletionSnapshot {
+        val content = StringBuilder()
+        val reasoning = StringBuilder()
+        var finishReason = ""
+        var promptTokens = 0
+        var completionTokens = 0
+        var totalTokens = 0
+        body.lineSequence().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (!line.startsWith("data:")) return@forEach
+            val data = line.removePrefix("data:").trim()
+            if (data.isEmpty() || data == "[DONE]") return@forEach
+            val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@forEach
+            val choice = obj.optJSONArray("choices")?.optJSONObject(0)
+            if (choice != null) {
+                val rawFinish = choice.opt("finish_reason")
+                if (rawFinish is String && rawFinish.isNotBlank()) finishReason = rawFinish.trim()
+                val delta = choice.optJSONObject("delta")
+                if (delta != null) {
+                    content.append(contentText(delta.opt("content")))
+                    reasoning.append(reasoningText(delta))
+                }
+                val message = choice.optJSONObject("message")
+                if (message != null) {
+                    content.append(contentText(message.opt("content")))
+                    reasoning.append(reasoningText(message))
+                }
+            }
+            val usage = obj.optJSONObject("usage")
+            if (usage != null) {
+                promptTokens = usage.optInt("prompt_tokens")
+                completionTokens = usage.optInt("completion_tokens")
+                totalTokens = usage.optInt("total_tokens")
+            }
+        }
+        return ChatCompletionSnapshot(
+            content = content.toString(),
+            reasoning = reasoning.toString(),
+            finishReason = finishReason,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            totalTokens = totalTokens,
+        )
+    }
+
     private fun contentText(value: Any?): String {
         if (value is String) return value
         if (value is JSONArray) {
@@ -319,25 +489,6 @@ object GatewayClient {
             return value.optString("text")
         }
         return ""
-    }
-
-    private fun parseSse(body: String): Pair<String, String> {
-        val content = StringBuilder()
-        val reasoning = StringBuilder()
-        body.lineSequence().forEach { rawLine ->
-            val line = rawLine.trim()
-            if (!line.startsWith("data:")) return@forEach
-            val data = line.removePrefix("data:").trim()
-            if (data.isEmpty() || data == "[DONE]") return@forEach
-            val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@forEach
-            val choice = obj.optJSONArray("choices")?.optJSONObject(0) ?: return@forEach
-            val delta = choice.optJSONObject("delta") ?: return@forEach
-            content.append(contentText(delta.opt("content")))
-            var piece = contentText(delta.opt("reasoning_content"))
-            if (piece.isEmpty()) piece = contentText(delta.opt("reasoning"))
-            reasoning.append(piece)
-        }
-        return content.toString() to reasoning.toString()
     }
 
     private fun buildUserPrompt(segments: List<Utterance>, strictJson: Boolean): String {
