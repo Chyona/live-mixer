@@ -309,7 +309,7 @@ export async function recordHls(streamUrl: string, headers: Map<string, string>,
       throw new CancelledError();
     }
     if (error instanceof RecordError || error instanceof CancelledError) {
-      throw error;
+      throw error as Error;
     }
     const err = error as Error;
     throw new RecordError('直播录制失败：' + (err.message !== undefined ? err.message : '未知错误'));
@@ -345,6 +345,11 @@ export async function recordStream(streamUrl: string, headers: Map<string, strin
   let lastTickSec = -1;
   let settled = false;
   let streamHandle: HttpStream | null = null;
+  const destroyHandle = (handle: HttpStream | null): void => {
+    if (handle !== null) {
+      handle.destroy();
+    }
+  };
   const closeFile = (): void => {
     if (file !== null) {
       try {
@@ -424,22 +429,18 @@ export async function recordStream(streamUrl: string, headers: Map<string, strin
     });
   } catch (error) {
     closeFile();
-    if (streamHandle !== null) {
-      streamHandle.destroy();
-    }
+    destroyHandle(streamHandle);
     if (cancel !== null && cancel.cancelled) {
       throw new CancelledError();
     }
     if (error instanceof CancelledError || error instanceof RecordError) {
-      throw error;
+      throw error as Error;
     }
     const err = error as Error;
     throw new RecordError('直播录制失败：' + (err.message !== undefined ? err.message : '连接中断'));
   }
   closeFile();
-  if (streamHandle !== null) {
-    streamHandle.destroy();
-  }
+  destroyHandle(streamHandle);
   if (received <= 0) {
     try {
       fs.unlinkSync(outPath);

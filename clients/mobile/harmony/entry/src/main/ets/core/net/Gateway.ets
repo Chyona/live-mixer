@@ -458,7 +458,7 @@ export async function selectProject(key: string, modelId: string, systemPrompt: 
         if (truncated) {
           throw new GatewayError(SELECTION_TRUNCATION_ERROR);
         }
-        throw parseError;
+        throw parseError as Error;
       }
     }
     lastError = 'LLM 请求失败：' + httpErrorMessage(response);
