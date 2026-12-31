@@ -577,7 +577,7 @@ export async function probeUrl(
       },
       timeoutMs);
     handle = opened.handle;
-    result.code = opened.code;
+    result.status = opened.code;
     await waitDone();
   } catch (error) {
     if (cancel !== null && cancel.cancelled) {

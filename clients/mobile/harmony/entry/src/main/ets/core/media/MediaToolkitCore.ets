@@ -221,6 +221,10 @@ export class ByteBuilder {
     return this;
   }
 
+  get length(): number {
+    return this.len;
+  }
+
   toUint8Array(): Uint8Array {
     return this.buf.slice(0, this.len);
   }
